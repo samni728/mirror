@@ -16,3 +16,11 @@ test-results/
 # Generated coverage reports and V8 execution data
 coverage/
 .nyc_output_tmp/
+# H200 source-mode runtime state and private secrets; never commit
+/.data-src-dev/
+
+# H200 deployment backups and private local operator notes
+/compose.pre-*.yaml
+/compose.warp-original.yaml
+/SOURCE_DEV_NOTES.md
+/MIRROR_API_NEXUSDOCK.md

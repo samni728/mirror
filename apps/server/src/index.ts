@@ -93,6 +93,7 @@ function isPublicApiPath(url: string): boolean {
 
 export async function buildApp() {
 const app = Fastify({
+  trustProxy: process.env.MIRROR_TRUST_PROXY ? process.env.MIRROR_TRUST_PROXY.split(",").map(x => x.trim()).filter(Boolean) : false,
   logger: {
     redact: [
       "req.headers.authorization",

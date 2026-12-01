@@ -578,6 +578,90 @@ test("resolveAccountId: a thrown /backend-api/me request resolves to no account 
     },
   ));
 
+
+// --- New ChatGPT web initialization routes ------------------------------------
+
+test("authenticated __codex-api initialization forwards the session and original locale without duplicating query parameters", () =>
+  withFetch(
+    fetchRouter([
+      [/\/api\/auth\/session$/, () => Response.json({ accessToken: jwtWithExp(3600) })],
+      [/\/backend-api\/conversation\/init$/, (u, init) => {
+        assert.equal(init.headers.get("authorization")?.startsWith("Bearer "), true);
+        assert.equal(init.headers.get("cookie"), "__Secure-next-auth.session-token=session-token-codex-init");
+        assert.equal(init.headers.get("oai-device-id"), "device-codex-init");
+        assert.equal(init.headers.get("chatgpt-account-id"), "codex-init");
+        assert.equal(init.headers.get("accept-language"), "zh-CN,zh;q=0.9,en;q=0.8");
+        assert.equal(init.headers.get("x-openai-target-route"), "/backend-api/conversation/init");
+        assert.equal(init.headers.get("x-openai-target-path"), "/backend-api/conversation/init");
+        assert.equal(u.searchParams.getAll("locale").length, 1);
+        assert.deepEqual(JSON.parse(init.body), { initialization: "fixture", locale: "zh-CN" });
+        return Response.json({ ok: true });
+      }],
+    ]),
+    async () => {
+      useSession("codex-init");
+      const req = makeReq({
+        url: "/__codex-api/conversation/init?locale=zh-CN",
+        method: "POST",
+        headers: { "content-type": "application/json", "accept-language": "zh-CN,zh;q=0.9,en;q=0.8" },
+        body: { initialization: "fixture", locale: "zh-CN" },
+      });
+      const { reply, raw } = makeReply();
+      await proxyChatGpt(req, reply);
+      assert.equal(raw.writableEnded, true);
+    },
+  ));
+
+test("authenticated __codex-api sentinel prepare keeps the frontend-selected account and passes through a 400 without attempting a challenge bypass", () =>
+  withFetch(
+    fetchRouter([
+      [/\/api\/auth\/session$/, () => Response.json({ accessToken: jwtWithExp(3600) })],
+      [/\/backend-api\/sentinel\/chat-requirements\/prepare$/, (_u, init) => {
+        assert.equal(init.headers.get("authorization")?.startsWith("Bearer "), true);
+        assert.equal(init.headers.get("chatgpt-account-id"), "selected-workspace");
+        assert.equal(init.headers.get("x-openai-target-route"), "/backend-api/sentinel/chat-requirements/prepare");
+        assert.equal(init.headers.get("cookie"), "__Secure-next-auth.session-token=session-token-sentinel-init");
+        assert.deepEqual(JSON.parse(init.body), { input: "fixture" });
+        return Response.json({ error: "invalid fixture" }, { status: 400 });
+      }],
+    ]),
+    async () => {
+      useSession("sentinel-init");
+      const req = makeReq({
+        url: "/__codex-api/sentinel/chat-requirements/prepare",
+        method: "POST",
+        headers: { "content-type": "application/json", "chatgpt-account-id": "selected-workspace" },
+        body: { input: "fixture" },
+      });
+      const { reply, writes } = makeReply();
+      const head = makeReply();
+      await proxyChatGpt(req, reply);
+      assert.deepEqual(JSON.parse(writes.join("")), { error: "invalid fixture" });
+    },
+  ));
+
+
+test("mirrored business presence maps to the native /backend-api route and returns a successful response", () =>
+  withFetch(
+    fetchRouter([
+      [/\/api\/auth\/session$/, () => Response.json({ accessToken: jwtWithExp(3600) })],
+      [/\/backend-api\/chat\/frontend\/v1\/business-profiles\/presence$/, (u, init) => {
+        assert.equal(init.headers.get("authorization")?.startsWith("Bearer "), true);
+        assert.equal(init.headers.get("chatgpt-account-id"), "presence");
+        assert.equal(init.headers.get("x-openai-target-path"), "/backend-api/chat/frontend/v1/business-profiles/presence");
+        assert.equal(u.searchParams.getAll("locale").length, 1);
+        assert.equal(u.searchParams.get("locale"), "zh-CN");
+        return Response.json({ ok: true });
+      }],
+    ]),
+    async () => {
+      useSession("presence");
+      const { reply, writes } = makeReply();
+      await proxyChatGpt(makeReq({ url: "/__codex-api/chat/frontend/v1/business-profiles/presence?locale=zh-CN" }), reply);
+      assert.deepEqual(JSON.parse(writes.join("")), { ok: true });
+    },
+  ));
+
 // --- response processing edge cases ----------------------------------------------
 
 test("response processing: an upstream response with no body and no Content-Type ends the reply immediately, defaulting the forwarded content-type to application/octet-stream", () =>

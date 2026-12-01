@@ -4,15 +4,17 @@ export const injectionCss = decoderChallengeCss + `
 #mirror-launcher{font:13px/1.4 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#ececec;width:100%;position:relative;z-index:2147483647;pointer-events:auto}
 #mirror-launcher *{box-sizing:border-box}
 #mirror-launcher button{font:inherit}
-#mirror-launcher .mirror-row{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;color:#ececec;border-radius:8px;padding:8px 10px;cursor:pointer;text-align:left;overflow:hidden}
-#mirror-launcher .mirror-row:hover{background:rgba(255,255,255,.08)}
+#mirror-launcher .mirror-row{display:flex;align-items:center;gap:8px;width:100%;border:1px solid #d1d5db;background:#f3f4f6;color:#17212b;border-radius:8px;padding:8px 10px;cursor:pointer;text-align:left;overflow:hidden;white-space:nowrap}
+#mirror-launcher .mirror-row:hover{background:#e5e7eb}
+#mirror-launcher .mirror-row:focus-visible{outline:2px solid #0d9488;outline-offset:2px}
 #mirror-launcher .mirror-row span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #mirror-launcher.mirror-compact{width:36px}
 #mirror-launcher.mirror-compact .mirror-row{width:36px;height:36px;padding:0;justify-content:center;border-radius:50%}
 #mirror-launcher.mirror-compact .mirror-row span:last-child{display:none}
 #mirror-launcher .mirror-dot{width:8px;height:8px;border-radius:50%;background:#19c59a;flex:none}
-#mirror-launcher .mirror-panel{position:fixed;display:none;z-index:2147483646;width:236px;padding:13px;border:1px solid #404040;border-radius:14px;background:#202020;box-shadow:0 18px 55px #000a}
+#mirror-launcher .mirror-panel{position:fixed;display:none;z-index:2147483646;width:320px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow-y:auto;padding:13px;border:1px solid #404040;border-radius:14px;background:#202020;color:#ececec;box-shadow:0 18px 55px #000a}
 #mirror-launcher .mirror-panel.open{display:block}
+#mirror-launcher .mirror-locale{display:block;width:100%;margin-bottom:9px;padding:5px;border-radius:6px;border:1px solid #555;background:#303030;color:#fff;font:inherit}
 #mirror-launcher .mirror-panel strong,#mirror-launcher .mirror-panel label{display:block;margin-bottom:7px}
 #mirror-launcher .mirror-panel p{color:#aaa;font-size:11px}
 #mirror-launcher .mirror-panel p a{color:#ececec;text-decoration:underline;text-underline-offset:2px}
@@ -53,18 +55,55 @@ function buildWidget(){
   decoder.type='button';decoder.className='mirror-docs';decoder.textContent='Decoder challenges';
   decoder.onclick=function(){root.querySelector('.mirror-panel').classList.remove('open');window.dispatchEvent(new Event('mirror:decoder-open'));};
   root.querySelector('.mirror-actions').appendChild(decoder);
+  var locale=document.createElement('select');
+  locale.className='mirror-locale';
+  locale.setAttribute('aria-label','Mirror language / 镜像语言');
+  locale.innerHTML='<option value="auto">自动 / Auto</option><option value="zh-CN">中文</option><option value="en">English</option>';
+  try{locale.value=localStorage.getItem('mirror-ui-language')||'auto';}catch(e){locale.value='auto';}
+  root.querySelector('.mirror-panel').insertBefore(locale,root.querySelector('.mirror-panel').firstChild);
+  locale.onchange=function(){try{localStorage.setItem('mirror-ui-language',locale.value);}catch(e){}root.dataset.lang='';applyLanguage(root);};
+  applyLanguage(root);
   return root;
+}
+function applyLanguage(root){
+  var select=root.querySelector('.mirror-locale');
+  var pref=select.value==='auto'?(document.documentElement.lang||navigator.language||'en'):select.value;
+  var lang=/^zh/i.test(pref)?'zh':'en';
+  if(root.dataset.lang===lang)return;
+  root.dataset.lang=lang;
+  var zh=lang==='zh',title=zh?'Mirror 控制台':'Mirror controls';
+  root.querySelector('.mirror-row span:last-child').textContent=title;
+  root.querySelector('.mirror-panel strong').textContent=title;
+  root.querySelector('.mirror-panel p').innerHTML=zh
+    ?'使用 Session Token 连接。<a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">查看 ChatGPT 会话页面</a>。凭据仅在服务器上加密保存。'
+    :'Connect with a Session Token. <a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">ChatGPT session page</a>. The credential remains encrypted on this server.';
+  root.querySelector('.mirror-panel label').textContent='Session Token';
+  root.querySelector('textarea').placeholder=zh?'粘贴 Session Token':'Paste Session Token';
+  root.querySelector('.mirror-save').textContent=zh?'保存并重新加载':'Save & reload';
+  root.querySelector('.mirror-play').textContent=zh?'API 测试':'API tester';
+  root.querySelector('.mirror-docs').textContent=zh?'API 文档':'API docs';
+  root.querySelector('.mirror-actions button.mirror-docs').textContent=zh?'解码挑战':'Decoder challenges';
 }
 function getWidget(){if(!widgetRoot)widgetRoot=buildWidget();return widgetRoot;}
 function positionPanel(row,panel){
   var r=row.getBoundingClientRect();
-  panel.style.left=Math.max(8,Math.round(r.left))+'px';
-  panel.style.bottom=Math.round(window.innerHeight-r.top+8)+'px';
+  var gap=8,w=window.innerWidth,h=window.innerHeight;
+  panel.style.maxHeight=Math.max(0,h-gap*2)+'px';
+  var box=panel.getBoundingClientRect();
+  var below=r.bottom+gap,aboveSpace=Math.max(0,r.top-gap*2),belowSpace=Math.max(0,h-gap-below);
+  var down=box.height<=belowSpace||(box.height>aboveSpace&&belowSpace>=aboveSpace);
+  panel.style.maxHeight=(down?belowSpace:aboveSpace)+'px';
+  box=panel.getBoundingClientRect();
+  var x=Math.max(gap,Math.min(r.left,w-gap-box.width));
+  var y=down?below:Math.max(gap,r.top-gap-box.height);
+  panel.style.left=Math.round(x)+'px';
+  panel.style.top=Math.round(y)+'px';
+  panel.style.bottom='auto';
 }
 function openPanel(root){
   var row=root.querySelector('.mirror-row'),panel=root.querySelector('.mirror-panel');
-  positionPanel(row,panel);
   panel.classList.add('open');
+  positionPanel(row,panel);
   var area=root.querySelector('textarea');
   if(area)area.focus();
 }
@@ -75,8 +114,9 @@ function wireWidget(root){
       status=root.querySelector('.mirror-status'),area=root.querySelector('textarea');
   row.onclick=function(){
     var willOpen=!panel.classList.contains('open');
-    if(willOpen)positionPanel(row,panel);
     panel.classList.toggle('open',willOpen);
+    row.setAttribute('aria-expanded',String(willOpen));
+    if(willOpen)positionPanel(row,panel);
   };
   window.addEventListener('resize',function(){if(panel.classList.contains('open'))positionPanel(row,panel);});
   window.addEventListener('scroll',function(){if(panel.classList.contains('open'))positionPanel(row,panel);},true);
@@ -89,12 +129,12 @@ function wireWidget(root){
   })(apiLinks[li]);
   root.querySelector('.mirror-save').onclick=async function(){
     var token=area.value.trim();if(!token)return;
-    status.textContent='Verifying…';
+    status.textContent=root.dataset.lang==='zh'?'正在验证…':'Verifying…';
     try{
       var r=await fetch('/api/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({sessionToken:token})});
       var b=await r.json();
-      if(!r.ok)throw Error(b.error||'Could not connect');
-      area.value='';status.textContent='Connected. Reloading…';location.reload();
+      if(!r.ok)throw Error(typeof b.error==='string'?b.error:(b.error&&b.error.message)||'Could not connect');
+      area.value='';status.textContent=root.dataset.lang==='zh'?'已连接，正在重新加载…':'Connected. Reloading…';location.reload();
     }catch(e){status.textContent=e.message||String(e);}
   };
   fetch('/api/session').then(function(r){return r.json();}).then(function(s){
@@ -102,10 +142,10 @@ function wireWidget(root){
   }).catch(function(){});
   fetch('/api/health').then(function(r){return r.json();}).then(function(h){
     var e=h&&h.egress,el=root.querySelector('.mirror-egress');
-    if(!e){el.textContent='Egress: unavailable';return;}
-    el.textContent=e.mode==='warp'&&e.verified?'Egress: WARP verified':'Egress: direct';
+    if(!e){el.textContent=root.dataset.lang==='zh'?'出口状态不可用':'Egress: unavailable';return;}
+    el.textContent=e.mode==='warp'&&e.verified?(root.dataset.lang==='zh'?'网络出口已验证':'Egress: WARP verified'):(root.dataset.lang==='zh'?'网络直连':'Egress: direct');
     el.style.color=e.required&&!e.verified?'#f0a28a':'#aaa';
-  }).catch(function(){root.querySelector('.mirror-egress').textContent='Egress: unavailable';});
+  }).catch(function(){root.querySelector('.mirror-egress').textContent=root.dataset.lang==='zh'?'出口状态不可用':'Egress: unavailable';});
 }
 function isReallyVisible(el){
   if(el.offsetParent===null)return false;
@@ -184,6 +224,7 @@ function mountInSidebar(){
   }
   root.classList.toggle('mirror-compact',compact);
   wireWidget(root);
+  applyLanguage(root);
   return true;
 }
 function hideWidget(){

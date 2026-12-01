@@ -295,6 +295,13 @@ export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex
 export async function proxyChatGpt(req: FastifyRequest, reply: FastifyReply): Promise<void> {
   if (req.url.startsWith("/api/auth/session")) return mirrorAuthSession(reply);
 
+  // The upstream web app currently uses /backend-api, while some mirrored
+  // bundles request the same routes under /__codex-api. Forwarding the latter
+  // prefix unchanged returns 400 (initialization) or 404 (presence). Normalize
+  // only the path prefix; preserve the query string, method and request body.
+  const upstreamPath = req.url.startsWith("/__codex-api/")
+    ? `/backend-api/${req.url.slice("/__codex-api/".length)}`
+    : req.url;
   const headers = safeRequestHeaders(req);
 
   const wantsHtml = (req.headers.accept ?? "").includes("text/html");
@@ -303,7 +310,7 @@ export async function proxyChatGpt(req: FastifyRequest, reply: FastifyReply): Pr
 
   // Determine which paths need authentication headers
   const needsAuthHeaders =
-    req.url.startsWith("/backend-api/") ||
+    upstreamPath.startsWith("/backend-api/") ||
     req.url.startsWith("/ces/") ||           // Observation/telemetry endpoints
     req.url.startsWith("/api/") ||           // API endpoints (excluding /api/auth/session which is special-cased)
     req.url.startsWith("/realtime/");        // Real-time/Work Mode endpoints
@@ -322,10 +329,11 @@ export async function proxyChatGpt(req: FastifyRequest, reply: FastifyReply): Pr
     headers.set("authorization", `Bearer ${credentials.accessToken}`);
     headers.set("oai-device-id", credentials.deviceId);
 
-    // Backend-API specific headers
-    if (req.url.startsWith("/backend-api/")) {
-      headers.set("x-openai-target-path", req.url.split("?")[0]!);
-      headers.set("x-openai-target-route", req.url.split("?")[0]!);
+    // The rewritten route is a genuine backend-api call, including the
+    // native target-path and target-route headers expected by that API.
+    if (upstreamPath.startsWith("/backend-api/")) {
+      headers.set("x-openai-target-path", upstreamPath.split("?")[0]!);
+      headers.set("x-openai-target-route", upstreamPath.split("?")[0]!);
       // The real frontend already sends its own chatgpt-account-id header
       // (safeRequestHeaders forwards it via the "chatgpt-" prefix allowlist)
       // reflecting whatever workspace/org it currently has selected in its own
@@ -349,13 +357,54 @@ export async function proxyChatGpt(req: FastifyRequest, reply: FastifyReply): Pr
   reply.raw.once("close", () => { if (!reply.raw.writableEnded) abortUpstream(); });
 
   try {
-    upstream = await fetch(`${UPSTREAM}${req.url}`, {
+    upstream = await fetch(`${UPSTREAM}${upstreamPath}`, {
       method: req.method, headers, body: requestBody(req), redirect: "manual", signal: controller.signal,
     });
   } catch (error) {
     req.log.error({ error, path: req.url }, "mirror upstream request failed");
     reply.code(502).send({ error: "upstream_request_failed", path: req.url });
     return;
+  }
+  // Structured diagnostics for current ChatGPT initialization failures.
+  // Log only route category, status and whether expected headers were sent.
+  // Never log credential values, request/response bodies or account identifiers.
+  if (upstream.status >= 400 && (
+    req.url.startsWith("/__codex-api/conversation/init") ||
+    req.url.startsWith("/__codex-api/sentinel/chat-requirements/prepare")
+  )) {
+    const category = req.url.startsWith("/__codex-api/conversation/init")
+      ? "conversation-init" : "chat-requirements-prepare";
+    const bodyKeys = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? Object.keys(req.body as Record<string, unknown>).sort().filter((k) => /^[a-z][a-z0-9_]{0,42}$/i.test(k))
+      : [];
+    const contentTypeClass = (upstream.headers.get("content-type") ?? "").includes("json") ? "json"
+      : (upstream.headers.get("content-type") ?? "").includes("html") ? "html" : "other";
+    let responseFields: string[] = [];
+    let responseCode: string | null = null;
+    const length = Number(upstream.headers.get("content-length") ?? 0);
+    if (contentTypeClass === "json" && length > 0 && length <= 8192) {
+      try {
+        const response = await upstream.clone().json() as Record<string, unknown>;
+        if (response && typeof response === "object" && !Array.isArray(response)) {
+          responseFields = Object.keys(response).sort().filter(k => /^[a-z][a-z0-9_]{0,42}$/i.test(k));
+          const error = response.error && typeof response.error === "object"
+            ? response.error as Record<string, unknown> : response;
+          const code = error.code ?? error.type;
+          if (typeof code === "string" && /^[a-z0-9_-]{1,48}$/i.test(code)) responseCode = code;
+        }
+      } catch {}
+    }
+    req.log.warn?.({
+      category,
+      upstreamStatus: upstream.status,
+      contentTypeClass,
+      responseFields,
+      responseCode,
+      requestBodyKeys: bodyKeys,
+      authorizationPresent: headers.has("authorization"),
+      accountHeaderPresent: headers.has("chatgpt-account-id"),
+      localeHeaderPresent: headers.has("accept-language"),
+    }, "ChatGPT initialization returned an error");
   }
   const contentType = upstream.headers.get("content-type") ?? "application/octet-stream";
   const proxyOrigin = requestOrigin(req.protocol, req.headers.host);

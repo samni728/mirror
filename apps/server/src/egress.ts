@@ -12,7 +12,7 @@ export interface EgressStatus {
 
 let status: EgressStatus = {
   mode: "direct",
-  required: true,
+  required: process.env.MIRROR_REQUIRE_WARP !== "no",
   verified: false,
   checkedAt: null,
   error: null,
@@ -48,6 +48,13 @@ export function getEgressStatus(): EgressStatus {
  * also contains an IP and location; neither is retained or logged.
  */
 export async function verifyRequiredEgress(): Promise<EgressStatus> {
+  // The source-only local development service may use its existing host route
+  // when the operator explicitly opts out of WARP enforcement.
+  // Default behavior and the production Docker deployment are unchanged.
+  if (process.env.MIRROR_REQUIRE_WARP === "no") {
+    status = { mode: "direct", required: false, verified: false, checkedAt: new Date().toISOString(), error: null };
+    return getEgressStatus();
+  }
   try {
     const response = await fetch(CLOUDFLARE_TRACE_URL, {
       headers: { accept: "text/plain" },
@@ -77,6 +84,7 @@ export async function verifyRequiredEgress(): Promise<EgressStatus> {
 }
 
 export function monitorRequiredEgress(onFailure: (error: Error) => void, intervalMs = 30_000): () => void {
+  if (process.env.MIRROR_REQUIRE_WARP === "no") return () => {};
   let checking = false;
   const timer = setInterval(() => {
     if (checking) return;

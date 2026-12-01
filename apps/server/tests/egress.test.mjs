@@ -17,6 +17,30 @@ test("does not mistake malformed trace lines for fields", () => {
   });
 });
 
+test("explicit source-only direct route does not enforce WARP and does not call the trace endpoint", async () => {
+  const saved = process.env.MIRROR_REQUIRE_WARP;
+  const originalFetch = globalThis.fetch;
+  process.env.MIRROR_REQUIRE_WARP = "no";
+  let calls = 0;
+  try {
+    const egress = await import(`../dist/egress.js?direct-mode=${Date.now()}`);
+    globalThis.fetch = async () => { calls++; throw new Error("trace should not be called"); };
+    const status = await egress.verifyRequiredEgress();
+    assert.equal(status.mode, "direct");
+    assert.equal(status.required, false);
+    assert.equal(status.verified, false);
+    assert.equal(status.error, null);
+    const stop = egress.monitorRequiredEgress(() => { throw new Error("direct mode must not trigger WARP failure"); }, 1);
+    stop();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(calls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (saved === undefined) delete process.env.MIRROR_REQUIRE_WARP;
+    else process.env.MIRROR_REQUIRE_WARP = saved;
+  }
+});
+
 test("getEgressStatus reports a defensive copy of the current status", async () => {
   const egress = await import(`../dist/egress.js?egress-test=${Date.now()}`);
   const first = egress.getEgressStatus();
