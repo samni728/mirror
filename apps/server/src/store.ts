@@ -318,12 +318,105 @@ export function openAssetTicket(ticket: string, now = Date.now()): AssetTicket |
 
 /** Attach pre-account-key local data from earlier builds to the verified account. */
 export function claimDefaultAccountData(accountId: string): void {
-  db.prepare(
-    "UPDATE conversations SET account_id = ? WHERE account_id = 'default'",
-  ).run(accountId);
-  db.prepare(
-    "UPDATE files SET account_id = ? WHERE account_id = 'default'",
-  ).run(accountId);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("UPDATE conversations SET account_id = ? WHERE account_id = 'default'").run(accountId);
+    db.prepare("UPDATE files SET account_id = ? WHERE account_id = 'default'").run(accountId);
+    db.prepare("UPDATE workbench_projects SET account_id = ? WHERE account_id = 'default'").run(accountId);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface WorkbenchProject {
+  id: string;
+  name: string;
+  folder: string;
+  model: string;
+  instructions: string;
+  memory: string;
+}
+
+type ProjectSettings = Omit<WorkbenchProject, "id">;
+const projectFields = "id, name, folder, model, instructions, memory";
+
+export function getWorkbenchProject(accountId: string, id: string): WorkbenchProject | undefined {
+  return db.prepare(`SELECT ${projectFields} FROM workbench_projects WHERE account_id = ? AND id = ?`)
+    .get(accountId, id) as WorkbenchProject | undefined;
+}
+
+export function listWorkbenchProjects(accountId: string) {
+  const projects = db.prepare(`SELECT ${projectFields} FROM workbench_projects WHERE account_id = ? ORDER BY name, id`)
+    .all(accountId) as unknown as WorkbenchProject[];
+  const threads = db.prepare(`
+    SELECT t.project_id AS projectId, t.id, t.title
+    FROM workbench_threads t JOIN conversations c ON c.id = t.conversation_id
+    WHERE c.account_id = ? ORDER BY c.updated_at DESC, c.id
+  `).all(accountId) as Array<{ projectId: string; id: string; title: string }>;
+  const byProject = new Map<string, Array<{ id: string; title: string }>>();
+  for (const { projectId, id, title } of threads) {
+    const items = byProject.get(projectId) ?? [];
+    items.push({ id, title });
+    byProject.set(projectId, items);
+  }
+  return projects.map((project) => ({
+    ...project,
+    threads: byProject.get(project.id) ?? [],
+  }));
+}
+
+export function createWorkbenchProject(accountId: string, settings: ProjectSettings): WorkbenchProject {
+  const id = randomUUID();
+  db.prepare(`
+    INSERT INTO workbench_projects (id, account_id, name, folder, model, instructions, memory)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(id, accountId, settings.name, settings.folder, settings.model, settings.instructions, settings.memory);
+  return { id, ...settings };
+}
+
+export function updateWorkbenchProject(accountId: string, project: WorkbenchProject): WorkbenchProject {
+  db.prepare(`
+    UPDATE workbench_projects SET name = ?, folder = ?, model = ?, instructions = ?, memory = ?
+    WHERE account_id = ? AND id = ?
+  `).run(project.name, project.folder, project.model, project.instructions, project.memory, accountId, project.id);
+  return project;
+}
+
+export function createWorkbenchThread(accountId: string, projectId: string, title: string) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const project = getWorkbenchProject(accountId, projectId);
+    const conversation = project && createConversation({ accountId, title, model: project.model });
+    const thread = conversation && { id: randomUUID(), title };
+    if (conversation && thread) {
+      db.prepare("INSERT INTO workbench_threads (id, conversation_id, project_id, title) VALUES (?, ?, ?, ?)")
+        .run(thread.id, conversation.id, projectId, title);
+    }
+    db.exec("COMMIT");
+    return thread;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function getWorkbenchThread(accountId: string, id: string) {
+  const binding = db.prepare(`
+    SELECT t.project_id AS projectId, t.conversation_id AS conversationId, t.title FROM workbench_threads t
+    JOIN workbench_projects p ON p.id = t.project_id
+    JOIN conversations c ON c.id = t.conversation_id AND c.account_id = p.account_id
+    WHERE p.account_id = ? AND t.id = ?
+  `).get(accountId, id) as { projectId: string; conversationId: string; title: string } | undefined;
+  if (!binding) return undefined;
+  const conversation = getConversation(binding.conversationId)!;
+  return {
+    thread: { id, title: binding.title, projectId: binding.projectId },
+    conversationId: binding.conversationId,
+    model: conversation.model,
+    upstreamConversationId: conversation.conversationId,
+  };
 }
 
 export interface StoredConversation extends ConversationSessionState {

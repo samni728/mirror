@@ -30,6 +30,8 @@ export interface RunChatOptions {
   /** When creating a brand-new conversation (no conversationId given/found), use this as its id instead of a random one - lets an API caller pick their own conversation id up front. */
   newConversationId?: string;
   prompt: string;
+  /** A project-context envelope for this turn. Store only the user's prompt. */
+  upstreamPrompt?: string;
   model?: string;
   gizmoId?: string | null;
   timezone?: string;
@@ -179,7 +181,7 @@ export async function runChat(
             .catch(() => null), controller.signal)
         : null;
     const result = await abortable(client.sendMessage({
-      prompt: opts.prompt,
+      prompt: opts.upstreamPrompt ?? opts.prompt,
       model: conversation.model,
       conversationId: conversation.conversationId,
       parentMessageId: conversation.currentNodeId,

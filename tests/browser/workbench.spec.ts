@@ -1,0 +1,228 @@
+import { expect, test, type Page } from "@playwright/test";
+
+interface Project {
+  id: string;
+  name: string;
+  folder: string | null;
+  model: string;
+  instructions: string;
+  memory: string;
+  threads: Array<{ id: string; title: string }>;
+}
+
+interface Message {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  status: "done";
+}
+
+interface ChatRequest {
+  prompt: string;
+  includeContext: boolean;
+}
+
+async function stubWorkbench(
+  page: Page,
+  { initialProject, delayFirstTranscript, nexusEnabled = false }: {
+    initialProject?: Project;
+    delayFirstTranscript?: Promise<void>;
+    nexusEnabled?: boolean;
+  } = {},
+) {
+  let project = initialProject;
+  let threadModel = initialProject?.model;
+  const messages: Message[] = [];
+  const sends: ChatRequest[] = [];
+  const changes: Partial<Project>[] = [];
+
+  await page.route("**/api/workbench/**", async (route) => {
+    const request = route.request();
+    const method = request.method();
+    const endpoint = new URL(request.url()).pathname.replace("/api/workbench", "");
+
+    if (endpoint === "/projects" && method === "GET") {
+      return route.fulfill({
+        json: { projects: project ? [project] : [], folderEnabled: true, nexusEnabled },
+      });
+    }
+
+    if (endpoint === "/projects" && method === "POST") {
+      project = {
+        name: "",
+        folder: null,
+        model: "auto",
+        instructions: "",
+        memory: "",
+        ...request.postDataJSON(),
+        id: "project-a",
+        threads: [],
+      };
+      return route.fulfill({ status: 201, json: project });
+    }
+
+    if (project && endpoint === "/projects/project-a" && method === "PATCH") {
+      const change = request.postDataJSON();
+      changes.push(change);
+      project = { ...project, ...change };
+      return route.fulfill({ json: project });
+    }
+
+    if (project && endpoint === "/projects/project-a/threads" && method === "POST") {
+      const thread = { id: "thread-a", title: request.postDataJSON().title };
+      project.threads.push(thread);
+      threadModel = project.model;
+      return route.fulfill({ status: 201, json: thread });
+    }
+
+    if (project?.threads[0] && endpoint === "/threads/thread-a" && method === "GET") {
+      if (sends.length === 1) await delayFirstTranscript;
+      return route.fulfill({
+        json: {
+          thread: { ...project.threads[0], projectId: project.id },
+          model: threadModel,
+          messages,
+          upstreamConversationId: messages.length ? "upstream-thread-a" : null,
+          nativeChatUrl: messages.length ? "/c/upstream-thread-a" : "/",
+        },
+      });
+    }
+
+    if (endpoint === "/threads/thread-a/chat" && method === "POST") {
+      const send: ChatRequest = request.postDataJSON();
+      sends.push(send);
+      const response = send.includeContext ? "已读取项目上下文。" : "已继续同一 Thread。";
+      const messageNumber = messages.length + 1;
+      messages.push(
+        { id: `message-${messageNumber}`, role: "user", status: "done", content: send.prompt },
+        { id: `message-${messageNumber + 1}`, role: "assistant", status: "done", content: response },
+      );
+      const event = (name: string, data: object) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+      return route.fulfill({
+        contentType: "text/event-stream",
+        body: event("delta", { delta: response.slice(0, 4) })
+          + event("delta", { delta: response.slice(4) })
+          + event("done", { text: response, conversationId: "thread-a", model: threadModel }),
+      });
+    }
+
+    return route.fulfill({ status: 404, json: { error: "Unexpected workbench route" } });
+  });
+  return { sends, changes };
+}
+
+test.describe("browser / workbench", () => {
+  test("creates and resumes a project thread with explicit context selection", async ({ page }) => {
+    let releaseTranscript!: () => void;
+    const delayFirstTranscript = new Promise<void>((resolve) => {
+      releaseTranscript = resolve;
+    });
+    const { sends, changes } = await stubWorkbench(page, { delayFirstTranscript });
+    await page.goto("/mirror/workbench");
+
+    await page.getByRole("button", { name: "新建项目", exact: true }).click();
+    const newProject = page.getByRole("dialog", { name: "新建项目" });
+    await newProject.getByLabel("项目名称", { exact: true }).fill("NexusDock 演示");
+    await newProject.getByLabel("项目文件夹").fill("team/demo");
+    await newProject.getByRole("button", { name: "创建项目", exact: true }).click();
+
+    await page.getByRole("button", { name: "项目设置", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "项目设置" });
+    await expect(settings.getByLabel("项目文件夹")).toHaveValue("team/demo");
+    await settings.getByLabel("默认模型", { exact: true }).fill("gpt-test");
+    await settings.getByLabel("项目提示词", { exact: true }).fill("遵循项目交付规则");
+    await settings.getByLabel("项目记忆", { exact: true }).fill("保留上次的部署决定");
+    await settings.getByRole("button", { name: "保存设置", exact: true }).click();
+    await expect(settings).toBeHidden();
+    expect(changes).toEqual([{
+      name: "NexusDock 演示",
+      folder: "team/demo",
+      model: "gpt-test",
+      instructions: "遵循项目交付规则",
+      memory: "保留上次的部署决定",
+    }]);
+
+    await page.getByRole("button", { name: "新建 Thread", exact: true }).click();
+    const newThread = page.getByRole("dialog", { name: "新建 Thread" });
+    await newThread.getByLabel("Thread 标题", { exact: true }).fill("部署计划");
+    await newThread.getByRole("button", { name: "创建 Thread", exact: true }).click();
+    await expect(page).toHaveURL(/\?thread=thread-a$/);
+    await expect(page.getByText("模型 gpt-test", { exact: true })).toBeVisible();
+
+    const includeContext = page.getByRole("checkbox", { name: /发送项目上下文/ });
+    const composer = page.getByLabel("输入消息", { exact: true });
+    const sendButton = page.getByRole("button", { name: "发送", exact: true });
+
+    await expect(includeContext).not.toBeChecked();
+    await includeContext.check();
+    await composer.fill("请读取项目设置。");
+    await sendButton.click();
+    await expect(page.getByText("已读取项目上下文。", { exact: true })).toBeVisible();
+    releaseTranscript();
+
+    await page.reload();
+    await expect(page.getByText("请读取项目设置。", { exact: true })).toBeVisible();
+    await expect(page.getByText("已读取项目上下文。", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "在 ChatGPT 使用 NexusDock App" }))
+      .toHaveAttribute("href", "/c/upstream-thread-a");
+    await expect(includeContext).not.toBeChecked();
+    await composer.fill("继续上一次任务。");
+    await sendButton.click();
+    await expect(page.getByText("已继续同一 Thread。", { exact: true })).toBeVisible();
+    expect(sends).toEqual([
+      { prompt: "请读取项目设置。", includeContext: true },
+      { prompt: "继续上一次任务。", includeContext: false },
+    ]);
+  });
+
+  test("opens a saved project thread from the mobile project list", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await stubWorkbench(page, {
+      initialProject: {
+        id: "project-a", name: "NexusDock 演示", folder: null, model: "auto",
+        instructions: "", memory: "", threads: [{ id: "thread-a", title: "部署计划" }],
+      },
+    });
+    await page.goto("/mirror/workbench");
+    await expect(page.getByRole("heading", { name: "NexusDock 演示", exact: true })).toBeVisible();
+
+    const projectList = page.getByRole("button", { name: "项目列表", exact: true });
+    await expect(projectList).toHaveAttribute("aria-expanded", "false");
+    await projectList.click();
+    await expect(projectList).toHaveAttribute("aria-expanded", "true");
+    await page.getByRole("button", { name: "部署计划", exact: true }).click();
+
+    await expect(page.getByRole("heading", { name: "部署计划", exact: true })).toBeVisible();
+    await expect(projectList).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByLabel("输入消息", { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\?thread=thread-a$/);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  });
+
+  test("shows the configured NexusDock device status on demand", async ({ page }) => {
+    await stubWorkbench(page, { nexusEnabled: true });
+    const methods: string[] = [];
+    await page.route("**/api/workbench/nexus/status", (route) => {
+      methods.push(route.request().method());
+      return route.fulfill({
+        json: {
+          checkedAt: "2026-12-02T14:00:00Z",
+          nodes: [{ name: "工作台设备", online: true }, { name: "备用设备", online: false }],
+        },
+      });
+    });
+    await page.goto("/mirror/workbench");
+    const query = page.getByRole("button", { name: "查询 NexusDock", exact: true });
+    await expect(query).toBeVisible();
+    expect(methods).toEqual([]);
+    await query.click();
+
+    const status = page.getByRole("dialog", { name: "NexusDock 设备状态" });
+    await expect(status.getByRole("listitem").filter({ hasText: "工作台设备" })).toContainText("在线");
+    await expect(status.getByRole("listitem").filter({ hasText: "备用设备" })).toContainText("离线");
+    expect(methods.length).toBeGreaterThan(0);
+    expect(methods.every((method) => method === "POST")).toBe(true);
+    await status.getByRole("button", { name: "完成", exact: true }).click();
+    await expect(status).toBeHidden();
+  });
+});

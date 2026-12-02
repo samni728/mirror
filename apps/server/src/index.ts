@@ -1,6 +1,7 @@
 import { registerInsightRoutes } from "./insights.js";
 import { registerDecoderChallengeRoutes } from "./decoder-challenges.js";
 import { registerConversionRoutes } from "./conversion-routes.js";
+import { registerWorkbenchRoutes } from "./workbench-routes.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
 import { apiError, recordFailure } from "./api-errors.js";
@@ -8,7 +9,7 @@ import { formatStartupFailure } from "./preflight.js";
 import { syncConversationPage, hasRemoteHistory } from "./conversation-sync.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import Fastify, { type FastifyRequest } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
@@ -35,7 +36,7 @@ import {
   type NormalizedConversationEvent,
 } from "@mirror/protocol";
 import { getValidCredentials, verifyCandidateSessionToken } from "./auth.js";
-import { runChat, stopConversation } from "./chat-service.js";
+import { runChat, stopConversation, type RunChatOptions } from "./chat-service.js";
 import { registerOpenAiRoutes } from "./openai.js";
 import {
   injectionCss,
@@ -92,6 +93,7 @@ function isPublicApiPath(url: string): boolean {
 }
 
 export async function buildApp() {
+const workbenchOnly = process.env.MIRROR_WORKBENCH_ONLY === "1";
 const app = Fastify({
   trustProxy: process.env.MIRROR_TRUST_PROXY ? process.env.MIRROR_TRUST_PROXY.split(",").map(x => x.trim()).filter(Boolean) : false,
   logger: {
@@ -472,6 +474,10 @@ app.post("/api/chat", async (req, reply) => {
       .code(404)
       .send({ error: "One or more attachments do not belong to this account" });
   }
+  await streamChat(req, reply, body);
+});
+
+async function streamChat(req: FastifyRequest, reply: FastifyReply, options: RunChatOptions) {
   const controller = new AbortController();
   req.raw.once("aborted", () => controller.abort());
   reply.raw.once("close", () => {
@@ -490,7 +496,7 @@ app.post("/api/chat", async (req, reply) => {
 
   try {
     const turnstileToken =
-      body.turnstileToken ??
+      options.turnstileToken ??
       (typeof req.headers["openai-sentinel-turnstile-token"] === "string"
         ? req.headers["openai-sentinel-turnstile-token"]
         : undefined) ??
@@ -498,7 +504,7 @@ app.post("/api/chat", async (req, reply) => {
         ? req.headers["x-turnstile-token"]
         : undefined);
     const { conversation, result, storedAssistantMessageId } = await runChat({
-      ...body,
+      ...options,
       turnstileToken,
       signal: controller.signal,
       onDelta: (delta) => send("delta", { delta }),
@@ -526,8 +532,9 @@ app.post("/api/chat", async (req, reply) => {
   } finally {
     reply.raw.end();
   }
-});
+}
 
+registerWorkbenchRoutes(app, accountKey, streamChat);
 await registerOpenAiRoutes(app);
 await registerAssetContentRoute(app);
 await registerInsightRoutes(app);
@@ -569,6 +576,8 @@ await app.register(fastifyStatic, {
   decorateReply: true,
 });
 app.get("/mirror/playground", (_req, reply) => reply.sendFile("index.html"));
+app.get("/mirror/workbench", (_req, reply) => reply.sendFile("index.html"));
+if (workbenchOnly) app.get("/", (_req, reply) => reply.redirect("/mirror/workbench"));
 app.get("/mirror/inject.css", (_req, reply) =>
   reply.type("text/css").send(injectionCss),
 );
@@ -578,7 +587,7 @@ app.get("/mirror/inject.js", (_req, reply) =>
 app.setNotFoundHandler(async (req, reply) => {
   // Every Mirror-owned /api route is registered above. Any remaining route may
   // belong to the official ChatGPT frontend and must be proxied upstream.
-  if (req.url.startsWith("/v1/"))
+  if (workbenchOnly || req.url.startsWith("/v1/") || req.url.split("?", 1)[0].startsWith("/api/workbench"))
     return reply.code(404).send({ error: "Not found" });
   return proxyChatGpt(req, reply);
 });
@@ -608,6 +617,10 @@ try {
 // this proxies the HTTP upgrade through by hand, the same way every other
 // request is proxied through proxyChatGpt().
 app.server.on("upgrade", (req, socket, head) => {
+  if (process.env.MIRROR_WORKBENCH_ONLY === "1") {
+    socket.destroy();
+    return;
+  }
   void proxyWebSocketUpgrade(req, socket, head).catch((error) => {
     app.log.error({ err: error }, "mirror websocket proxy failed");
     socket.destroy();

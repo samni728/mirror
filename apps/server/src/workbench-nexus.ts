@@ -1,0 +1,165 @@
+import { z } from "zod";
+
+const supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const responseLimit = 2 * 1024 * 1024;
+const timeoutMs = 15_000;
+
+const contextResult = z.object({
+  structuredContent: z.object({
+    nodes: z.array(z.object({
+      name: z.string().transform(name => name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, 120)).pipe(z.string().min(1)),
+      online: z.boolean(),
+    })).max(500),
+  }),
+});
+
+class NexusDockStatusError extends Error {}
+
+function connectionConfig(): { url: URL; token: string } | null {
+  if (process.env.MIRROR_WORKBENCH_ONLY !== "1") return null;
+  const endpoint = process.env.MIRROR_NEXUSDOCK_MCP_URL?.trim() ?? "";
+  const token = process.env.MIRROR_NEXUSDOCK_MCP_TOKEN?.trim() ?? "";
+  if (!/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token) || token.length > 4096) return null;
+  if (/[?#\\\s]/.test(endpoint)) return null;
+  const url = URL.parse(endpoint);
+  if (!url || url.protocol !== "https:" || url.username || url.password) return null;
+  return { url, token };
+}
+
+export function workbenchNexusEnabled(): boolean {
+  return connectionConfig() !== null;
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function malformedResponse(): NexusDockStatusError {
+  return new NexusDockStatusError("NexusDock 返回了无效的 MCP 响应");
+}
+
+function parsedReply(text: string): Record<string, unknown> {
+  try {
+    return object(JSON.parse(text));
+  } catch {
+    throw malformedResponse();
+  }
+}
+
+async function readRpcReply(response: Response, id: number): Promise<Record<string, unknown>> {
+  const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  const isEventStream = type === "text/event-stream";
+  if ((type !== "application/json" && !isEventStream) || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw malformedResponse();
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const eventBoundary = /\r\n\r\n|\n\n|\r\r/;
+  let receivedBytes = 0;
+  let pending = "";
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      receivedBytes += chunk.value.byteLength;
+      if (receivedBytes > responseLimit) throw malformedResponse();
+      pending += decoder.decode(chunk.value, { stream: true });
+      if (!isEventStream) continue;
+
+      let boundary: RegExpExecArray | null;
+      while ((boundary = eventBoundary.exec(pending))) {
+        const event = pending.slice(0, boundary.index);
+        pending = pending.slice(boundary.index + boundary[0].length);
+        const data = event.split(/\r\n|\n|\r/).filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data) continue;
+        const message = parsedReply(data);
+        if (message.id === id && !("method" in message)) return message;
+      }
+    }
+    if (!isEventStream) return parsedReply(pending + decoder.decode());
+    throw malformedResponse();
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function requestError(data: unknown, message: unknown): NexusDockStatusError {
+  const prefix = typeof message === "string" ? message.slice(0, 40).split(":", 1)[0] : undefined;
+  const code = object(data).code ?? prefix;
+  if (code === "MCP_STEP_UP_REQUIRED" || code === "MFA_ENROLLMENT_REQUIRED") {
+    return new NexusDockStatusError("NexusDock 连接需要在 NexusDock 中完成二次授权");
+  }
+  if (code === "MCP_SCOPE_DENIED") {
+    return new NexusDockStatusError("NexusDock 当前连接缺少读取权限");
+  }
+  return new NexusDockStatusError("NexusDock 未返回设备状态");
+}
+
+export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes: Array<{ name: string; online: boolean }> }> {
+  const config = connectionConfig();
+  if (!config) throw new NexusDockStatusError("NexusDock 工作台连接未配置");
+  const headers = new Headers({
+    accept: "application/json, text/event-stream",
+    authorization: `Bearer ${config.token}`,
+    "content-type": "application/json",
+  });
+  const signal = AbortSignal.timeout(timeoutMs);
+  const post = (message: Record<string, unknown>) => fetch(config.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", ...message }),
+    redirect: "error",
+    signal,
+  });
+  async function request(id: number, method: string, params: Record<string, unknown>) {
+    const response = await post({ id, method, params });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 401 || response.status === 403) {
+        throw new NexusDockStatusError("NexusDock 拒绝当前连接的授权");
+      }
+      throw new NexusDockStatusError("NexusDock 请求失败");
+    }
+    const reply = await readRpcReply(response, id);
+    if (reply.jsonrpc !== "2.0" || reply.id !== id) throw malformedResponse();
+    if ("error" in reply) {
+      const rpcError = object(reply.error);
+      throw requestError(rpcError.data, rpcError.message);
+    }
+    return { result: object(reply.result), sessionId: response.headers.get("mcp-session-id") };
+  }
+  try {
+    const { result: initialized, sessionId } = await request(1, "initialize", {
+      protocolVersion: supportedVersions[0],
+      capabilities: {},
+      clientInfo: { name: "mirror-workbench", version: "0.1.0" },
+    });
+    const version = initialized.protocolVersion;
+    if (typeof version !== "string" || !supportedVersions.includes(version) || !("tools" in object(initialized.capabilities))) {
+      throw malformedResponse();
+    }
+    headers.set("mcp-protocol-version", version);
+    if (sessionId) headers.set("mcp-session-id", sessionId);
+
+    const notice = await post({ method: "notifications/initialized" });
+    void notice.body?.cancel().catch(() => {});
+    if (notice.status !== 202) throw new NexusDockStatusError("NexusDock 无法建立 MCP 会话");
+
+    const { result } = await request(2, "tools/call", { name: "agentdock_context", arguments: {} });
+    if (result.isError) {
+      const firstContent = Array.isArray(result.content) ? object(result.content[0]) : {};
+      throw requestError(result.structuredContent, firstContent.text);
+    }
+    const parsed = contextResult.safeParse(result);
+    if (!parsed.success) throw malformedResponse();
+    return { checkedAt: new Date().toISOString(), nodes: parsed.data.structuredContent.nodes };
+  } catch (error) {
+    if (error instanceof NexusDockStatusError) throw error;
+    if (signal.aborted) throw new NexusDockStatusError("NexusDock 状态检查超时");
+    throw new NexusDockStatusError("无法连接 NexusDock");
+  }
+}

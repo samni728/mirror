@@ -39,6 +39,24 @@ Open **API tester** in Mirror controls or visit [http://127.0.0.1:8799/mirror/pl
 
 The conversion API exposes LoaF, PngSpeak, gptgif, and gptgif v4 under `/api/convert/*`. It accepts JSON with base64 payloads by default, or raw bytes through `raw_in`, `raw_out`, and `raw` query options. The original gptgif format requires a calibrated cluster map to decode. The API reference at `/mirror/api-docs` is generated from the running server and includes current request schemas and responses.
 
+## Project workbench
+
+Open `/mirror/workbench` or follow the **项目工作台** link in the Playground. Set up the ChatGPT connection in the Playground. Create a project, choose its default model, and create a Thread. Each Thread keeps its own Mirror conversation and can be reopened from the sidebar or its URL. Changes to the default model apply to new Threads. The local SQLite database holds the project, Thread binding, and conversation history.
+
+Project memory and instructions are editable in project settings. To use a local folder, run on a dedicated private origin in workbench-only mode and set `MIRROR_WORKBENCH_ROOT` to an absolute directory owned by a trusted operator. Bind a project to an existing subdirectory by its relative path. The workbench reads the optional UTF-8 `AGENTS.md` and `MEMORY.md` files (up to 16 KiB each) when you select **发送项目上下文** for a turn. This sends the selected context as part of the user message to the configured ChatGPT account. Earlier context can still be present in the upstream conversation. Folder contents and project memory are for trusted project participants.
+
+For example, from a source checkout on Node.js 24:
+
+```sh
+MIRROR_WORKBENCH_ONLY=1 MIRROR_WORKBENCH_ROOT=/absolute/path/to/projects PORT=18802 npm start
+```
+
+Visit `http://127.0.0.1:18802/mirror/workbench`. Workbench-only mode disables the ChatGPT browser proxy on this origin while keeping Mirror's existing server-side chat adapter. Keep it on a private, access-controlled listener. Enable the folder and NexusDock options only on a dedicated origin that has never served the ChatGPT proxy.
+
+The **在 ChatGPT 使用 NexusDock App** link opens the linked upstream conversation, when available. Select **@NexusDock** in the ChatGPT composer for each turn that should use the native App. Native turns are currently handled in that composer and their changes do not automatically sync back to the workbench. Programmatic workbench chat uses Mirror's text conversation adapter.
+
+To enable the separate **查询 NexusDock** action, configure the URL and bearer for an independently authorized NexusDock MCP connection. This opt-in action calls only `agentdock_context` and displays device names and online status. It requires the NexusDock connection to have read access and complete any required step-up authorization. The bearer stays on the server. Device actions and Supervisor scheduling remain with NexusDock.
+
 ## OpenAI-compatible API
 
 Set an OpenAI SDK's base URL to `http://127.0.0.1:8799/v1`. For example:
@@ -94,6 +112,10 @@ This starts the server on `127.0.0.1:8787` and the web development server on por
 | `PORT` | `8787` | Port for a direct, non-Compose run. |
 | `MIRROR_WEB_ORIGIN` | `http://localhost:5173` | Web origin used for development CORS. |
 | `MIRROR_DATA_DIR` | `.data` | Directory for the SQLite database and generated encryption key. |
+| `MIRROR_WORKBENCH_ONLY` | unset | Set to `1` on a dedicated origin to serve the local workbench without proxying the ChatGPT frontend. |
+| `MIRROR_WORKBENCH_ROOT` | unset | Absolute directory containing trusted project folders. Requires workbench-only mode. |
+| `MIRROR_NEXUSDOCK_MCP_URL` | unset | HTTPS MCP endpoint for the optional read-only NexusDock action in workbench-only mode. |
+| `MIRROR_NEXUSDOCK_MCP_TOKEN` | unset | Server-side bearer of the independently authorized NexusDock MCP connection. |
 | `MIRROR_STORE_KEY` | generated | Optional 32-byte key (base64 or hex) for encrypting credentials at rest. |
 | `MIRROR_API_KEY` | unset | Inbound API key for programmatic access. |
 | `MIRROR_API_KEYS` | unset | Comma-separated set of accepted inbound API keys. |

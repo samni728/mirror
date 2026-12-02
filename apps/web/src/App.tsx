@@ -115,6 +115,7 @@ function Header() {
         <a className="active" href="/mirror/playground">
           Playground
         </a>
+        <a href="/mirror/workbench">项目工作台</a>
         <a href="/v1/models" target="_blank" rel="noreferrer">
           Models
         </a>

@@ -16,6 +16,7 @@ process.env.OPENAI_API_KEY = "fixture-key";
 const store = await import("../dist/store.js");
 const { buildApp } = await import("../dist/index.js");
 const { runChat } = await import("../dist/chat-service.js");
+const { DATABASE_SCHEMA_VERSION } = await import("../dist/schema.js");
 const { abortable, deadlineMs, turnDeadline } = await import("../dist/deadlines.js");
 const { apiError, recentFailures, recordFailure } = await import("../dist/api-errors.js");
 const egress = await import("../dist/egress.js");
@@ -71,7 +72,7 @@ test("public API compatibility preflight, errors, request IDs and allowlisted di
   const health = await app.inject({ url: "/api/diagnostics", headers: auth });
   assert.equal(health.json().api.reachable, true); assert.doesNotMatch(health.body, /synthetic-session|synthetic-access|sensitive-upstream-payload|prompt/);
   assert.equal(health.json().build.revision, "development");
-  assert.equal(health.json().storage.schemaVersion, 1);
+  assert.equal(health.json().storage.schemaVersion, DATABASE_SCHEMA_VERSION);
   process.env.MIRROR_BUILD_REVISION = "abcdef0";
   globalThis.fetch = async () => new Response("warp=on"); await egress.verifyRequiredEgress();
   assert.match((await app.inject({ url: "/api/diagnostics", headers: auth })).json().nextAction, /Test model/);

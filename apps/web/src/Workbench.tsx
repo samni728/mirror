@@ -1,0 +1,588 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { readWorkbenchStream } from "./workbench-stream.js";
+
+interface ThreadSummary {
+  id: string;
+  title: string;
+}
+
+interface ProjectSettings {
+  name: string;
+  folder: string;
+  model: string;
+  instructions: string;
+  memory: string;
+}
+
+interface Project extends ProjectSettings {
+  id: string;
+  threads: ThreadSummary[];
+}
+
+interface ThreadMessage {
+  id: string;
+  role: string;
+  content: string;
+  status?: string;
+}
+
+interface ThreadDetail {
+  thread: ThreadSummary & { projectId: string };
+  messages: ThreadMessage[];
+  model: string;
+  nativeChatUrl?: string;
+}
+
+interface NexusStatus {
+  checkedAt: string;
+  nodes: Array<{ name: string; online: boolean }>;
+}
+
+type EditorState =
+  | { kind: "project"; project?: Project }
+  | { kind: "thread"; project: Project };
+
+const API = "/api/workbench";
+const emptySettings: ProjectSettings = {
+  name: "",
+  folder: "",
+  model: "auto",
+  instructions: "",
+  memory: "",
+};
+
+async function responseError(response: Response): Promise<Error> {
+  const payload = await response.json().catch(() => null);
+  const message = typeof payload?.error === "string" ? payload.error
+    : payload?.error?.message ?? payload?.message;
+  return new Error(typeof message === "string" ? message : `请求失败（HTTP ${response.status}）`);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "请求失败。";
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(API + path, options);
+  if (!response.ok) throw await responseError(response);
+  return response.json() as Promise<T>;
+}
+
+function jsonRequest(method: "POST" | "PATCH", body: unknown, signal?: AbortSignal): RequestInit {
+  return { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal };
+}
+
+function threadPath(id: string): string {
+  return `/threads/${encodeURIComponent(id)}`;
+}
+
+function projectPath(id: string): string {
+  return `/projects/${encodeURIComponent(id)}`;
+}
+
+function replaceThreadInUrl(id: string | null) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set("thread", id);
+  else url.searchParams.delete("thread");
+  window.history.replaceState(window.history.state, "", url);
+}
+
+function nativeChatLink(value?: string): string {
+  if (value === "/") return value;
+  if (value && /^(?:https:\/\/chatgpt\.com)?\/c\/[\w:-]+$/.test(value)) return value;
+  if (value === "https://chatgpt.com/") return value;
+  return "/";
+}
+
+function NexusStatusDialog({ onClose }: { onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [status, setStatus] = useState<NexusStatus | null>(null);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    setStatus(null);
+    // Let an immediate unmount cancel before issuing the explicit query.
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      void request<NexusStatus>("/nexus/status", { method: "POST", signal: controller.signal })
+        .then((response) => {
+          if (!controller.signal.aborted) setStatus(response);
+        }).catch((failure) => {
+          if (!controller.signal.aborted) setError(errorMessage(failure));
+        });
+    });
+    return () => controller.abort();
+  }, [attempt]);
+
+  return (
+    <dialog ref={dialog} className="wb-dialog wb-status-dialog" aria-labelledby="wb-nexus-title" onCancel={(event) => {
+      event.preventDefault();
+      onClose();
+    }}>
+      <div className="wb-dialog-head">
+        <h2 id="wb-nexus-title">NexusDock 设备状态</h2>
+        <button type="button" className="wb-icon-button" aria-label="关闭" onClick={onClose}>×</button>
+      </div>
+      {error && <p className="wb-error" role="alert">{error}</p>}
+      {!status && !error && <p role="status">正在连接 NexusDock…</p>}
+      {status && <>
+        <p className="wb-status-time">NexusDock 查询时间 <time dateTime={status.checkedAt}>{new Date(status.checkedAt).toLocaleString()}</time></p>
+        {status.nodes.length ? (
+          <ul className="wb-node-list">
+            {status.nodes.map((node, index) => (
+              <li key={`${node.name}:${index}`}><span>{node.name}</span><span className={node.online ? "wb-node-online" : ""}>{node.online ? "在线" : "离线"}</span></li>
+            ))}
+          </ul>
+        ) : <p>当前授权范围内暂无设备。</p>}
+      </>}
+      <div className="wb-dialog-actions">
+        <button type="button" className="wb-button" onClick={() => setAttempt((value) => value + 1)} disabled={!status && !error}>重新查询</button>
+        <button type="button" className="wb-button wb-primary" onClick={onClose}>完成</button>
+      </div>
+    </dialog>
+  );
+}
+
+function ProjectEditor({
+  editor, folderEnabled, onClose, onProject, onThread,
+}: {
+  editor: EditorState;
+  folderEnabled: boolean;
+  onClose: () => void;
+  onProject: (project: Project, creating: boolean) => void;
+  onThread: (projectId: string, thread: ThreadSummary) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const project = editor.kind === "project" ? editor.project : undefined;
+  const [settings, setSettings] = useState<ProjectSettings>(() => ({
+    name: project?.name ?? emptySettings.name,
+    folder: project?.folder ?? emptySettings.folder,
+    model: project?.model ?? emptySettings.model,
+    instructions: project?.instructions ?? emptySettings.instructions,
+    memory: project?.memory ?? emptySettings.memory,
+  }));
+  const [title, setTitle] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+
+  function field(name: keyof ProjectSettings, value: string) {
+    setSettings((current) => ({ ...current, [name]: value }));
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      if (editor.kind === "thread") {
+        const created = await request<ThreadSummary>(
+          projectPath(editor.project.id) + "/threads",
+          jsonRequest("POST", { title: title.trim() }),
+        );
+        onThread(editor.project.id, created);
+      } else {
+        const values: Partial<ProjectSettings> = {
+          ...settings,
+          name: settings.name.trim(),
+          model: settings.model.trim() || "auto",
+        };
+        if (!folderEnabled) delete values.folder;
+        const saved = await request<Project>(
+          project ? projectPath(project.id) : "/projects",
+          jsonRequest(project ? "PATCH" : "POST", values),
+        );
+        onProject(saved, !project);
+      }
+      onClose();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const heading = editor.kind === "thread" ? "新建 Thread" : project ? "项目设置" : "新建项目";
+
+  return (
+    <dialog ref={dialog} className="wb-dialog" aria-labelledby="wb-dialog-title" onCancel={(event) => {
+      event.preventDefault();
+      if (!pending) onClose();
+    }}>
+      <form onSubmit={(event) => void save(event)}>
+        <div className="wb-dialog-head">
+          <h2 id="wb-dialog-title">{heading}</h2>
+          <button type="button" className="wb-icon-button" aria-label="关闭" onClick={onClose} disabled={pending}>×</button>
+        </div>
+        {editor.kind === "thread" ? (
+          <label className="wb-field">
+            Thread 标题
+            <input autoFocus required maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} />
+          </label>
+        ) : (
+          <div className="wb-project-fields">
+            <div className="wb-fields-row">
+              <label className="wb-field">
+                项目名称
+                <input autoFocus required maxLength={120} value={settings.name} onChange={(event) => field("name", event.target.value)} />
+              </label>
+              <label className="wb-field">
+                <span id="wb-model-label">默认模型</span>
+                <input aria-labelledby="wb-model-label" aria-describedby="wb-model-help" maxLength={128} placeholder="auto" value={settings.model} onChange={(event) => field("model", event.target.value)} />
+                <small id="wb-model-help">应用于新建的 Thread。</small>
+              </label>
+            </div>
+            {folderEnabled && (
+              <label className="wb-field">
+                <span id="wb-folder-label">项目文件夹</span>
+                <input aria-labelledby="wb-folder-label" aria-describedby="wb-folder-help" maxLength={512} placeholder="例如 team/demo" value={settings.folder ?? ""} onChange={(event) => field("folder", event.target.value)} />
+                <small id="wb-folder-help">填写相对于服务端项目根目录的路径。发送上下文时会读取文件夹中的 AGENTS.md 和 MEMORY.md。</small>
+              </label>
+            )}
+            <label className="wb-field">
+              项目提示词
+              <textarea rows={3} maxLength={16_384} placeholder="记录角色、工作规则和交付标准" value={settings.instructions} onChange={(event) => field("instructions", event.target.value)} />
+            </label>
+            <label className="wb-field">
+              项目记忆
+              <textarea rows={3} maxLength={16_384} placeholder="记录需要跨 Thread 复用的决定和事实" value={settings.memory} onChange={(event) => field("memory", event.target.value)} />
+            </label>
+          </div>
+        )}
+        {error && <p className="wb-error" role="alert">{error}</p>}
+        <div className="wb-dialog-actions">
+          <button type="button" className="wb-button" onClick={onClose} disabled={pending}>取消</button>
+          <button type="submit" className="wb-button wb-primary" disabled={pending || !(editor.kind === "thread" ? title.trim() : settings.name.trim())}>
+            {pending ? "保存中…" : editor.kind === "thread" ? "创建 Thread" : project ? "保存设置" : "创建项目"}
+          </button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+function ThreadPanel({
+  summary, project, onSendingChange,
+}: {
+  summary: ThreadSummary;
+  project: Project;
+  onSendingChange: (sending: boolean) => void;
+}) {
+  const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [prompt, setPrompt] = useState("");
+  const [includeContext, setIncludeContext] = useState(false);
+  const [sendError, setSendError] = useState("");
+  const [pendingTurn, setPendingTurn] = useState<{ prompt: string; response: string } | null>(null);
+  const activeTurn = useRef<AbortController | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const history = useRef<HTMLDivElement>(null);
+  const outputEnd = useRef<HTMLDivElement>(null);
+  const doScroll = useRef(true);
+  const sending = activeTurn.current !== null;
+  const path = threadPath(summary.id);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoadError("");
+    void request<ThreadDetail>(path, { signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) {
+        setDetail(value);
+        setPendingTurn(null);
+      }
+    }).catch((error) => {
+      if (!controller.signal.aborted) setLoadError(errorMessage(error));
+    });
+    return () => controller.abort();
+  }, [path, refresh]);
+
+  useEffect(() => {
+    if (doScroll.current && history.current && outputEnd.current) {
+      history.current.scrollTop = outputEnd.current.offsetTop;
+    }
+  }, [detail, pendingTurn]);
+
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = prompt.trim();
+    if (!input || activeTurn.current || !detail || pendingTurn) return;
+    const controller = new AbortController();
+    activeTurn.current = controller;
+    onSendingChange(true);
+    setPrompt("");
+    setSendError("");
+    doScroll.current = true;
+    setPendingTurn({ prompt: input, response: "" });
+    setIncludeContext(false);
+    try {
+      const response = await fetch(API + path + "/chat", jsonRequest("POST", { prompt: input, includeContext }, controller.signal));
+      if (!response.ok) {
+        setPrompt((current) => current || input);
+        throw await responseError(response);
+      }
+      if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
+        throw new Error("服务未返回消息流，请核对会话记录。");
+      }
+      const completed = await readWorkbenchStream(response.body, (text) => setPendingTurn({ prompt: input, response: text }));
+      setPendingTurn({ prompt: input, response: completed });
+    } catch (error) {
+      setSendError(controller.signal.aborted ? "已停止生成。" : errorMessage(error));
+    } finally {
+      activeTurn.current = null;
+      onSendingChange(false);
+      setRefresh((current) => current + 1);
+    }
+  }
+
+  return (
+    <>
+      <div className="wb-history" aria-label="消息记录" ref={history} onScroll={(event) => {
+        const container = event.currentTarget;
+        doScroll.current = container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+      }}>
+        {loadError && <div className="wb-history-state" role="alert">
+          <p>{loadError}</p>
+          <button className="wb-button" onClick={() => setRefresh((value) => value + 1)}>重新加载</button>
+        </div>}
+        {!detail && !loadError && <p className="wb-history-state" role="status">正在加载 Thread…</p>}
+        {detail && detail.messages.length === 0 && !pendingTurn && !loadError && (
+          <div className="wb-history-state">
+            <div className="wb-thread-illustration" aria-hidden="true"><i /><i /><i /></div>
+            <h2>开始这个 Thread</h2>
+            <p>发送一条消息，或随这条消息一并发送项目上下文。</p>
+          </div>
+        )}
+        <div className="wb-messages">
+          {detail?.messages.map((message) => <Message key={message.id} {...message} />)}
+          {pendingTurn && <>
+            <Message role="user" content={pendingTurn.prompt} />
+            <Message role="assistant" content={pendingTurn.response} status={sending ? "streaming" : undefined} />
+          </>}
+          <div ref={outputEnd} />
+        </div>
+      </div>
+      <div className="wb-compose-area">
+        {sendError && <p className="wb-error" role="alert">{sendError}</p>}
+        <form className="wb-compose" ref={form} onSubmit={(event) => void send(event)}>
+          <label className="wb-sr-only" htmlFor="wb-prompt">输入消息</label>
+          <textarea
+            id="wb-prompt"
+            placeholder="输入消息…"
+            value={prompt}
+            rows={3}
+            maxLength={32_000}
+            onChange={(event) => setPrompt(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                form.current?.requestSubmit();
+              }
+            }}
+          />
+          <div className="wb-compose-actions">
+            <label className="wb-context">
+              <input type="checkbox" checked={includeContext} onChange={(event) => setIncludeContext(event.target.checked)} aria-describedby={includeContext ? "wb-context-note" : undefined} />
+              发送项目上下文
+            </label>
+            {sending ? (
+              <button type="button" className="wb-button" onClick={() => activeTurn.current?.abort()}>停止</button>
+            ) : (
+              <button type="submit" className="wb-button wb-primary" disabled={!detail || Boolean(pendingTurn) || !prompt.trim()} title="Ctrl 或 ⌘ + Enter">发送 <span aria-hidden="true">↑</span></button>
+            )}
+          </div>
+        </form>
+        <div className="wb-compose-meta">
+          <span>模型 {detail?.model ?? project.model ?? "auto"}</span>
+          {includeContext && <span id="wb-context-note">项目提示词、记忆和已绑定的上下文文件会随本次消息发送给 ChatGPT，并可能留在会话记录里。</span>}
+          {sending && <span role="status">正在接收回复…</span>}
+        </div>
+        {detail && (
+          <div className="wb-native">
+            <a href={nativeChatLink(detail.nativeChatUrl)} target="_blank" rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>
+            <span>在 ChatGPT 输入框选择 @NexusDock。原生会话中的新消息暂时留在 ChatGPT。</span>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function Message({ role, content, status }: Omit<ThreadMessage, "id">) {
+  const assistant = role === "assistant";
+  const label = assistant ? "ChatGPT" : role === "user" ? "你" : role;
+  return (
+    <article className={`wb-message ${assistant ? "wb-assistant" : "wb-user"}`}>
+      <div className="wb-message-label">{label}</div>
+      {content && <div className="wb-message-text">{content}</div>}
+      {status === "streaming" && !content && <div className="wb-message-state">等待回复…</div>}
+      {status === "stopped" && <div className="wb-message-state">已停止</div>}
+      {status === "interrupted" && <div className="wb-message-state">回复中断</div>}
+      {status === "error" && <div className="wb-message-state">生成失败</div>}
+    </article>
+  );
+}
+
+export default function Workbench() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [folderEnabled, setFolderEnabled] = useState(false);
+  const [nexusEnabled, setNexusEnabled] = useState(false);
+  const [showNexusStatus, setShowNexusStatus] = useState(false);
+  const [selectedThread, setSelectedThread] = useState(() => new URLSearchParams(window.location.search).get("thread"));
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [sending, setSending] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadError("");
+    void request<{ projects: Project[]; folderEnabled: boolean; nexusEnabled?: boolean }>("/projects", { signal: controller.signal }).then((data) => {
+      if (!controller.signal.aborted) {
+        setProjects(data.projects);
+        setFolderEnabled(data.folderEnabled);
+        setNexusEnabled(Boolean(data.nexusEnabled));
+        setLoading(false);
+      }
+    }).catch((error) => {
+      if (!controller.signal.aborted) {
+        setLoadError(errorMessage(error));
+        setLoading(false);
+      }
+    });
+    document.title = "Mirror · 项目工作台";
+    return () => controller.abort();
+  }, [loadAttempt]);
+
+  const threadProject = projects.find((project) => project.threads.some((thread) => thread.id === selectedThread));
+  const project = threadProject ?? projects.find((item) => item.id === selectedProject) ?? projects[0];
+  const summary = threadProject?.threads.find((thread) => thread.id === selectedThread);
+  const missingThread = Boolean(selectedThread && !summary && !loading && !loadError);
+
+  function choose(projectId: string, threadId: string | null) {
+    setSelectedProject(projectId);
+    setSelectedThread(threadId);
+    replaceThreadInUrl(threadId);
+    setMobileNav(false);
+  }
+
+  return (
+    <div className="wb-app" lang="zh-CN">
+      <header className="wb-topbar">
+        <div className="wb-brand">
+          <div className="wb-mark" aria-hidden="true"><i /><i /></div>
+          <span>Mirror</span>
+          <span className="wb-brand-divider" aria-hidden="true" />
+          <span className="wb-app-name">项目工作台</span>
+        </div>
+        <nav className="wb-top-links" aria-label="Mirror">
+          {nexusEnabled && <button type="button" className="wb-button" onClick={() => setShowNexusStatus(true)}>查询 NexusDock</button>}
+          <a href="/mirror/playground">Playground</a>
+          <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT <span aria-hidden="true">↗</span></a>
+        </nav>
+      </header>
+      <aside className={`wb-sidebar ${mobileNav ? "wb-sidebar-open" : ""}`} id="wb-sidebar" aria-label="项目与 Thread">
+        <div className="wb-sidebar-head">
+          <h2>项目</h2>
+          <button type="button" className="wb-button wb-new-project" disabled={Boolean(loadError) || loading || sending} onClick={() => setEditor({ kind: "project" })}>
+            <span aria-hidden="true">＋</span> 新建项目
+          </button>
+        </div>
+        <nav className="wb-project-nav" aria-label="项目列表">
+          {loading && <p className="wb-sidebar-empty" role="status">正在加载项目…</p>}
+          {!loading && !loadError && !projects.length && <p className="wb-sidebar-empty">暂无项目</p>}
+          {projects.map((item) => {
+            const selected = project?.id === item.id;
+            return (
+              <section key={item.id} className={`wb-project-group ${selected ? "wb-project-selected" : ""}`}>
+                <button type="button" className="wb-project-choice" disabled={sending} onClick={() => choose(item.id, null)}>
+                  <span className="wb-folder-icon" aria-hidden="true" />
+                  <span className="wb-nav-title">{item.name}</span>
+                </button>
+                {item.threads.map((thread) => (
+                  <button
+                    type="button"
+                    key={thread.id}
+                    className="wb-thread-choice"
+                    aria-current={selectedThread === thread.id ? "page" : undefined}
+                    disabled={sending}
+                    onClick={() => choose(item.id, thread.id)}
+                  >
+                    <span className="wb-thread-dot" aria-hidden="true" />
+                    <span className="wb-nav-title">{thread.title}</span>
+                  </button>
+                ))}
+              </section>
+            );
+          })}
+        </nav>
+      </aside>
+      <main className="wb-main">
+        <div className="wb-toolbar">
+          <button type="button" className="wb-button wb-mobile-toggle" aria-expanded={mobileNav} aria-controls="wb-sidebar" onClick={() => setMobileNav(!mobileNav)}>项目列表</button>
+          <div className="wb-heading">
+            {summary && <p className="wb-project-name">{project?.name}</p>}
+            <h1>{summary?.title ?? project?.name ?? "项目工作台"}</h1>
+          </div>
+          {project && <div className="wb-toolbar-actions">
+            <button type="button" className="wb-button" disabled={sending} onClick={() => setEditor({ kind: "project", project })}>项目设置</button>
+            <button type="button" className="wb-button wb-new-thread" disabled={sending} onClick={() => setEditor({ kind: "thread", project })}>
+              <span aria-hidden="true">＋</span> 新建 Thread
+            </button>
+          </div>}
+        </div>
+        {loadError ? (
+          <div className="wb-overview" role="alert">
+            <h2>无法加载项目</h2>
+            <p>{loadError}</p>
+            <button type="button" className="wb-button" onClick={() => setLoadAttempt((value) => value + 1)}>重新加载</button>
+          </div>
+        ) : summary && project ? (
+          <ThreadPanel key={summary.id} summary={summary} project={project} onSendingChange={setSending} />
+        ) : !loading && (
+          <div className="wb-overview">
+            <div className="wb-thread-illustration" aria-hidden="true"><i /><i /><i /></div>
+            <h2>{missingThread ? "找不到此 Thread" : project ? "选择或新建 Thread" : "创建第一个项目"}</h2>
+            <p>{project ? "在项目里保存会话，随时回到同一个 Thread 继续。" : "用项目文件夹、提示词和记忆组织你的 ChatGPT 会话。"}</p>
+            {!project && <button type="button" className="wb-button wb-primary" onClick={() => setEditor({ kind: "project" })}>创建项目</button>}
+          </div>
+        )}
+      </main>
+      {editor && <ProjectEditor
+        editor={editor}
+        folderEnabled={folderEnabled}
+        onClose={() => setEditor(null)}
+        onProject={(saved, creating) => {
+          setProjects((existing) => creating
+            ? [...existing, { ...saved, threads: saved.threads ?? [] }]
+            : existing.map((item) => item.id === saved.id ? { ...item, ...saved, threads: saved.threads ?? item.threads } : item));
+          if (creating) choose(saved.id, null);
+        }}
+        onThread={(projectId, thread) => {
+          setProjects((existing) => existing.map((item) => item.id === projectId ? { ...item, threads: [thread, ...item.threads] } : item));
+          choose(projectId, thread.id);
+        }}
+      />}
+      {showNexusStatus && <NexusStatusDialog onClose={() => setShowNexusStatus(false)} />}
+    </div>
+  );
+}

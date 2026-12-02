@@ -57,6 +57,27 @@ const migrations = [
     }
 
   },
+  function workbench(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_projects (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        model TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        memory TEXT NOT NULL
+      );
+      CREATE INDEX workbench_projects_account_idx ON workbench_projects(account_id);
+      CREATE TABLE workbench_threads (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL
+      );
+      CREATE INDEX workbench_threads_project_idx ON workbench_threads(project_id);
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;
