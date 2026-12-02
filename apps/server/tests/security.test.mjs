@@ -6,6 +6,7 @@ import {
   isAllowedOrigin,
   isAllowedRequestHost,
   isLoopbackHostname,
+  mayBootstrapBrowser,
   tokenMatches,
 } from "../dist/security.js";
 
@@ -78,4 +79,19 @@ test("OPENAI_API_KEY works alone and alongside Mirror keys while ignoring blanks
   assert.deepEqual(configuredApiKeys({ MIRROR_API_KEY: "mirror", MIRROR_API_KEYS: "second", OPENAI_API_KEY: "compat" }), ["mirror", "second", "compat"]);
   assert.deepEqual(configuredApiKeys({ OPENAI_API_KEY: "   " }), []);
 });
+});
+
+test("project landing and conversation permalinks use the existing HTML bootstrap rule", () => {
+  const project = "/g/g-p-0123456789abcdef0123456789abcdef-fixture-project";
+  const chat = project + "/c/01234567-89ab-cdef-0123-456789abcdef";
+  const headers = { accept: "text/html,application/xhtml+xml", "sec-fetch-site": "none" };
+  for (const path of [project, project + "/project", chat, chat + "?source=bookmark"]) {
+    assert.equal(mayBootstrapBrowser("GET", path, headers), true, path);
+  }
+  assert.equal(mayBootstrapBrowser("POST", chat, headers), false);
+  assert.equal(mayBootstrapBrowser("GET", chat, { ...headers, accept: "application/json" }), false);
+  assert.equal(mayBootstrapBrowser("GET", chat, { ...headers, "sec-fetch-site": "cross-site" }), false);
+  for (const path of [project + "/api", chat + "/extra", "/api/conversations", "/v1/chat/completions", "/g/other-id/c/foo", "/g/g-p-invalid/c/foo"]) {
+    assert.equal(mayBootstrapBrowser("GET", path, headers), false, path);
+  }
 });

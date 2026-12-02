@@ -128,6 +128,30 @@ test("mayBootstrapBrowser requests get a fresh control cookie set", async () => 
   assert.match(String(setCookie), /^mirror_control=/);
 });
 
+
+test("project permalink navigation issues a new local control cookie without relaxing API gates", async () => {
+  const url = "/g/g-p-0123456789abcdef0123456789abcdef-test/c/01234567-89ab-cdef-0123-456789abcdef";
+  const headers = { host: "localhost", accept: "text/html", "sec-fetch-site": "none", cookie: "mirror_control=stale" };
+  await withFetch(
+    async () => new Response("<html><head></head><body>fixture</body></html>", { headers: { "content-type": "text/html" } }),
+    async () => {
+      useSession("project-bootstrap-fixture");
+      const page = await app.inject({ method: "GET", url, headers });
+      assert.equal(page.statusCode, 200);
+      assert.match(String(page.headers["set-cookie"]), /^mirror_control=/);
+      const denied = await app.inject({ method: "GET", url, headers: { ...headers, "sec-fetch-site": "cross-site" } });
+      assert.equal(denied.statusCode, 401);
+      assert.equal(denied.headers["set-cookie"], undefined);
+      const json = await app.inject({ method: "GET", url, headers: { ...headers, accept: "application/json" } });
+      assert.equal(json.statusCode, 401);
+      const wrongHost = await app.inject({ method: "GET", url, headers: { ...headers, host: "evil.example" } });
+      assert.equal(wrongHost.statusCode, 421);
+      const api = await app.inject({ method: "GET", url: "/api/conversations", headers });
+      assert.equal(api.statusCode, 401);
+    },
+  );
+});
+
 test("an unauthorized request to a protected route is rejected with 401", async () => {
   const res = await app.inject({ method: "GET", url: "/api/models", headers: { host: "localhost" } });
   assert.equal(res.statusCode, 401);

@@ -95,7 +95,12 @@ export function authorizedLocalRequest(headers: { authorization?: string; cookie
 }
 export function mayBootstrapBrowser(method: string, url: string, headers: Record<string, unknown>): boolean {
   const pathname = url.split("?", 1)[0];
-  const isBrowserPage = pathname === "/" || pathname === "/mirror/playground" || /^\/c\/[a-z0-9:_-]+$/i.test(pathname);
+  // Project permalinks are browser pages just like ordinary /c/ links.
+  // Keep this narrowly scoped to project IDs, project landing pages and
+  // their conversation pages; do not admit project APIs or arbitrary paths.
+  const isProjectPage = /^\/g\/g-p-[a-f0-9]{32}(?:-[a-z0-9_-]+)?(?:\/project|\/c\/[a-z0-9:_-]+)?\/?$/i.test(pathname);
+  const isBrowserPage = pathname === "/" || pathname === "/mirror/playground" ||
+    /^\/c\/[a-z0-9:_-]+$/i.test(pathname) || isProjectPage;
   return method === "GET" && isBrowserPage &&
     String(headers.accept ?? "").includes("text/html") && headers["sec-fetch-site"] !== "cross-site";
 }
