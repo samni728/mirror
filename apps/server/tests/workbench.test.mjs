@@ -19,6 +19,8 @@ symlinkSync(path.join(dir, "outside"), path.join(dir, "projects", "demo", "MEMOR
 symlinkSync(dir, path.join(dir, "projects", "escape"));
 
 const store = await import("../dist/store.js");
+const { runChat } = await import("../dist/chat-service.js");
+const { workbenchNexusPrompt, workbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
 const { buildApp } = await import("../dist/index.js");
 const app = await buildApp();
 const headers = { host: "localhost", authorization: "Bearer workbench-key" };
@@ -107,6 +109,145 @@ test("streaming turns preserve the same upstream conversation and send context o
   assert.equal(restored.thread.title, "Plan");
   assert.deepEqual(restored.messages.map(({ content }) => content), ["first", "reply-1", "second", "reply-2"]);
   assert.equal(restored.nativeChatUrl, "https://chatgpt.com/c/upstream-1");
+});
+
+test("only the per-turn NexusDock selection activates an upstream App mention", async () => {
+  const account = "workbench-native-opt-in";
+  useAccount(account);
+  const link = "https://chatgpt.com/apps/nexusdock/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const instructions = "Discuss a tool without activating it: @NexusDock " + link;
+  const project = (await request("POST", "/projects", { name: "Native", instructions })).json();
+  const { id } = (await request("POST", `/projects/${project.id}/threads`, { title: "Native selection" })).json();
+  const route = `/threads/${id}/chat`;
+  const sent = [];
+  const savedFetch = globalThis.fetch;
+  const backend = stubBackend(account, { sent });
+  let receiptLookups = 0;
+  globalThis.fetch = async (url, init) => {
+    if (!new URL(String(url)).pathname.endsWith("/conversation/upstream-1")) return backend(url, init);
+    const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
+    const previous = turns[1].body;
+    const laterUserId = turns[2]?.body.messages[0].id;
+    const userId = previous.messages[0].id;
+    const bridge = "api_tool.call_tool";
+    const path = "/nexusdock/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/agentdock_context";
+    const resource_uri = path.replace("/nexusdock", "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const node = (id, parent, author, extra = {}) => ({
+      parent, message: { id, author, status: "finished_successfully", ...extra },
+    });
+    const selected = previous.messages[0].content.parts[0].startsWith("@nexusdock");
+    receiptLookups++;
+    if (receiptLookups === 1) return new Response("Snapshot not ready", { status: 502 });
+    assert.equal(selected, true);
+    return Response.json({
+      current_node: laterUserId ? "assistant-3" : "assistant-2",
+      mapping: {
+        [userId]: node(userId, "assistant-1", { role: "user" }),
+        "native-call": node("native-call", userId, { role: "assistant" }, {
+          recipient: bridge,
+          metadata: { turn_id: "turn-two", connector_tool_payload: "opaque" },
+          content: { content_type: "code", text: JSON.stringify({ path, args: {} }) },
+        }),
+        "native-response": node("native-response", "native-call", { role: "tool", name: bridge }, {
+          metadata: { turn_id: "turn-two", invoked_resource: { app_name: "nexusdock", resource_uri } },
+        }),
+        "assistant-2": node("assistant-2", "native-response", { role: "assistant" }),
+        ...(laterUserId ? {
+          [laterUserId]: node(laterUserId, "assistant-2", { role: "user" }),
+          "assistant-3": node("assistant-3", laterUserId, { role: "assistant" }),
+        } : {}),
+      },
+    });
+  };
+  try {
+    const prompt = "A handwritten @NexusDock and " + link;
+    assert.match((await request("POST", route, { prompt, includeContext: true })).body, /event: done/);
+    assert.match((await request("POST", route, { prompt, includeContext: true, useNexusDock: true })).body, /event: done/);
+    const actual = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation")).map(({ body }) => body.messages[0].content.parts[0]);
+    assert.equal(actual.length, 2);
+    assert.doesNotMatch(actual[0], /@nexusdock|https:\/\/chatgpt\.com\/apps/i);
+    assert.match(actual[1], /^@nexusdock /i);
+    assert.equal(actual[1].match(/@nexusdock/gi)?.length, 1);
+    assert.doesNotMatch(actual[1], /https:\/\/chatgpt\.com\/apps/i);
+    const messages = (await request("GET", `/threads/${id}`)).json().messages;
+    assert.equal(messages[0].content, prompt);
+    assert.equal(receiptLookups, 1);
+    assert.equal(messages.at(-1).nativeReceipts, undefined);
+    assert.match((await request("POST", route, { prompt: "Later ordinary turn" })).body, /event: done/);
+    const synced = await request("POST", `/threads/${id}/sync`);
+    assert.equal(synced.statusCode, 200, synced.body);
+    assert.equal(synced.json().imported, 0);
+    const receipt = [{ tool: "agentdock_context", callId: "native-call", resultId: "native-response" }];
+    assert.deepEqual(synced.json().messages.find(m => m.content === "reply-2").nativeReceipts, receipt);
+    assert.deepEqual((await request("POST", `/threads/${id}/sync`)).json().messages.find(m => m.content === "reply-2").nativeReceipts, receipt);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("handwritten NexusDock App links remain inert with a normalized URL", () => {
+  const link = "https://chatgpt.com:443/apps/nexusdock/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  assert.equal(workbenchNexusPrompt(link, false), "[ChatGPT App link]");
+});
+
+test("a repeated native tool call pairs with the explicit result parent", () => {
+  const bridge = "api_tool.call_tool";
+  const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/agentdock_context";
+  const message = (id, role, extra = {}) => ({
+    id, status: "finished_successfully", author: { role }, ...extra,
+  });
+  const call = (id) => message(id, "assistant", {
+    recipient: bridge, metadata: { turn_id: "one", connector_tool_payload: JSON.stringify({ path: resource }) },
+  });
+  const result = message("result", "tool", {
+    author: { role: "tool", name: bridge },
+    metadata: { turn_id: "one", invoked_resource: { app_name: "nexusdock", resource_uri: resource } },
+  });
+  const snapshot = {
+    mapping: {
+      user: { parent: "root", message: message("user", "user") },
+      initial: { parent: "user", message: call("initial") },
+      retry: { parent: "initial", message: call("retry") },
+      result: { parent: "retry", message: result },
+      reply: { parent: "result", message: message("reply", "assistant") },
+    },
+  };
+  const events = workbenchNexusTurnReceipts(snapshot, "reply", "user");
+  assert.deepEqual(events.map(e => e.raw), [{ callId: "retry", resultId: "result" }]);
+});
+
+test("a completed chat is persisted before the optional native receipt lookup", async () => {
+  const account = "native-lookup-cancel";
+  useAccount(account);
+  const project = store.createWorkbenchProject(account, {name:"Native cancellation",model:"auto",folder:"",instructions:"",memory:""});
+  const thread = store.createWorkbenchThread(account, project.id, "Lookup cancellation");
+  const { conversationId } = store.getWorkbenchThread(account, thread.id);
+  const controller = new AbortController();
+  let observed;
+  const lookupStarted = new Promise(resolve => { observed = resolve; });
+  const savedFetch = globalThis.fetch;
+  const backend = stubBackend(account);
+  globalThis.fetch = async (url, init) => {
+    if (!new URL(String(url)).pathname.endsWith("/conversation/upstream-1")) return backend(url, init);
+    observed();
+    return new Promise(resolve => init.signal.addEventListener("abort", () => resolve(new Response("aborted", { status: 499 })), { once: true }));
+  };
+  const result = runChat({ conversationId, prompt: "Device status", useNexusDock: true, signal: controller.signal })
+    .then(value => value, error => error);
+  try {
+    await lookupStarted;
+    const beforeAbort = store.getConversation(conversationId);
+    const savedReply = store.listMessages(conversationId).at(-1);
+    controller.abort();
+    await result;
+    assert.equal(beforeAbort.conversationId, "upstream-1");
+    assert.equal(savedReply.content, "reply-1");
+    assert.equal(store.getConversation(conversationId).currentNodeId, "assistant-1");
+    assert.equal(store.listMessages(conversationId).at(-1).upstreamNodeId, "assistant-1");
+  } finally {
+    controller.abort();
+    globalThis.fetch = savedFetch;
+  }
 });
 
 test("dedicated workbench serves its permalink and does not forward unowned paths", async () => {

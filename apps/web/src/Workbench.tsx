@@ -280,10 +280,11 @@ function ProjectEditor({
 }
 
 function ThreadPanel({
-  summary, project, onBusyChange,
+  summary, project, nativeNexusDockEnabled, onBusyChange,
 }: {
   summary: ThreadSummary;
   project: Project;
+  nativeNexusDockEnabled: boolean;
   onBusyChange: (busy: boolean) => void;
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
@@ -291,6 +292,7 @@ function ThreadPanel({
   const [refresh, setRefresh] = useState(0);
   const [prompt, setPrompt] = useState("");
   const [includeContext, setIncludeContext] = useState(false);
+  const [useNexusDock, setUseNexusDock] = useState(false);
   const [sendError, setSendError] = useState("");
   const [syncNotice, setSyncNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [pendingTurn, setPendingTurn] = useState<{ prompt: string; response: string } | null>(null);
@@ -338,8 +340,9 @@ function ThreadPanel({
     doScroll.current = true;
     setPendingTurn({ prompt: input, response: "" });
     setIncludeContext(false);
+    setUseNexusDock(false);
     try {
-      const response = await fetch(API + path + "/chat", jsonRequest("POST", { prompt: input, includeContext }, controller.signal));
+      const response = await fetch(API + path + "/chat", jsonRequest("POST", { prompt: input, includeContext, ...(useNexusDock ? { useNexusDock: true } : {}) }, controller.signal));
       if (!response.ok) {
         setPrompt((current) => current || input);
         throw await responseError(response);
@@ -436,6 +439,10 @@ function ThreadPanel({
               <input type="checkbox" checked={includeContext} onChange={(event) => setIncludeContext(event.target.checked)} aria-describedby={includeContext ? "wb-context-note" : undefined} />
               发送项目上下文
             </label>
+            {nativeNexusDockEnabled && <label className="wb-context">
+              <input type="checkbox" checked={useNexusDock} onChange={(event) => setUseNexusDock(event.target.checked)} />
+              本轮使用 NexusDock App
+            </label>}
             {sending ? (
               <button type="button" className="wb-button" onClick={() => activeOperation.current?.controller.abort()}>停止</button>
             ) : (
@@ -488,6 +495,7 @@ export default function Workbench() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [folderEnabled, setFolderEnabled] = useState(false);
   const [nexusEnabled, setNexusEnabled] = useState(false);
+  const [nativeNexusDockEnabled, setNativeNexusDockEnabled] = useState(false);
   const [showNexusStatus, setShowNexusStatus] = useState(false);
   const [selectedThread, setSelectedThread] = useState(() => new URLSearchParams(window.location.search).get("thread"));
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
@@ -502,11 +510,12 @@ export default function Workbench() {
     const controller = new AbortController();
     setLoading(true);
     setLoadError("");
-    void request<{ projects: Project[]; folderEnabled: boolean; nexusEnabled?: boolean }>("/projects", { signal: controller.signal }).then((data) => {
+    void request<{ projects: Project[]; folderEnabled: boolean; nexusEnabled?: boolean; nativeNexusDockEnabled?: boolean }>("/projects", { signal: controller.signal }).then((data) => {
       if (!controller.signal.aborted) {
         setProjects(data.projects);
         setFolderEnabled(data.folderEnabled);
         setNexusEnabled(Boolean(data.nexusEnabled));
+        setNativeNexusDockEnabled(Boolean(data.nativeNexusDockEnabled));
         setLoading(false);
       }
     }).catch((error) => {
@@ -603,7 +612,7 @@ export default function Workbench() {
             <button type="button" className="wb-button" onClick={() => setLoadAttempt((value) => value + 1)}>重新加载</button>
           </div>
         ) : summary && project ? (
-          <ThreadPanel key={summary.id} summary={summary} project={project} onBusyChange={setBusy} />
+          <ThreadPanel key={summary.id} summary={summary} project={project} nativeNexusDockEnabled={nativeNexusDockEnabled} onBusyChange={setBusy} />
         ) : !loading && (
           <div className="wb-overview">
             <div className="wb-thread-illustration" aria-hidden="true"><i /><i /><i /></div>

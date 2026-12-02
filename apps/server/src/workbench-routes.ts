@@ -12,7 +12,7 @@ import {
 } from "./store.js";
 import { resolveWorkbenchFolder, workbenchFoldersEnabled, workbenchPrompt } from "./workbench-context.js";
 import { readNexusDockStatus, workbenchNexusEnabled } from "./workbench-nexus.js";
-import { readWorkbenchNexusReceipts } from "./workbench-native.js";
+import { readWorkbenchNexusReceipts, workbenchNexusPrompt } from "./workbench-native.js";
 
 const settings = z.object({
   name: z.string().trim().min(1).max(120),
@@ -33,6 +33,7 @@ const threadBody = z.object({ title: z.string().trim().min(1).max(120) }).strict
 const chatBody = z.object({
   prompt: z.string().trim().min(1).max(32_000),
   includeContext: z.boolean().default(false),
+  useNexusDock: z.boolean().default(false),
 }).strict();
 
 function threadDetail(binding: NonNullable<ReturnType<typeof getWorkbenchThread>>) {
@@ -59,6 +60,7 @@ export function registerWorkbenchRoutes(
     projects: listWorkbenchProjects(accountKey()),
     folderEnabled: workbenchFoldersEnabled(),
     nexusEnabled: workbenchNexusEnabled(),
+    nativeNexusDockEnabled: process.env.MIRROR_WORKBENCH_ONLY === "1",
   }));
 
   app.post(`${prefix}/nexus/status`, async (_req, reply) => {
@@ -115,12 +117,16 @@ export function registerWorkbenchRoutes(
 
   app.post(`${prefix}/threads/:id/chat`, async (req, reply) => {
     const { id } = idParam.parse(req.params);
-    const { prompt, includeContext } = chatBody.parse(req.body);
+    const { prompt, includeContext, useNexusDock } = chatBody.parse(req.body);
     const account = accountKey();
     const thread = getWorkbenchThread(account, id);
     if (!thread) return reply.code(404).send({ error: "Thread not found" });
     const project = getWorkbenchProject(account, thread.thread.projectId)!;
-    const upstreamPrompt = includeContext ? workbenchPrompt(project, prompt) : prompt;
-    await streamChat(req, reply, { conversationId: thread.conversationId, prompt, upstreamPrompt });
+    if (useNexusDock && process.env.MIRROR_WORKBENCH_ONLY !== "1") {
+      return reply.code(400).send({ error: "Native NexusDock is available only on the dedicated workbench" });
+    }
+    const context = includeContext ? workbenchPrompt(project, prompt) : prompt;
+    const upstreamPrompt = workbenchNexusPrompt(context, useNexusDock);
+    await streamChat(req, reply, { conversationId: thread.conversationId, prompt, upstreamPrompt, useNexusDock });
   });
 }

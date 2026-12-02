@@ -1,5 +1,5 @@
 import { migrateDatabase } from "./schema.js";
-import { workbenchNexusReceipts } from "./workbench-native.js";
+import { readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts, type WorkbenchNexusMessageNode } from "./workbench-native.js";
 import { resolveDataDirectory } from "./storage-config.js";
 import {
   createCipheriv,
@@ -657,6 +657,43 @@ function visibleRemoteMessage(node: unknown): {
   return { message, id: message.id, role };
 }
 
+function restoreWorkbenchReceipts(conversationId: string, snapshot: Record<string, unknown>, tip: string): void {
+  const mapping = remoteEntry(snapshot.mapping);
+  if (!mapping) return;
+  const replies = new Map<string, { message: StoredMessage; userId: string }>();
+  let reply: StoredMessage | undefined;
+  let userId: string | null = null;
+  function recordReply() {
+    if (reply?.upstreamNodeId && userId) replies.set(reply.upstreamNodeId, { message: reply, userId });
+    reply = undefined;
+  }
+  for (const message of listMessages(conversationId)) {
+    if (message.role === "user") {
+      recordReply();
+      userId = message.upstreamNodeId;
+    } else if (message.role === "assistant" && message.upstreamNodeId) {
+      reply = message;
+    }
+  }
+  recordReply();
+  const seen = new Set<string>();
+  let cursor = tip;
+  while (replies.size && cursor && Object.hasOwn(mapping, cursor) && !seen.has(cursor)) {
+    seen.add(cursor);
+    const item = replies.get(cursor);
+    if (item) {
+      replies.delete(cursor);
+      const { message, userId } = item;
+      const verified = new Set(readWorkbenchNexusReceipts(message.events).map(({ resultId }) => resultId));
+      const missing = workbenchNexusTurnReceipts(snapshot, cursor, userId)
+        .filter((event) => event.kind === "tool" && event.messageId && !verified.has(event.messageId));
+      if (missing.length) updateMessage(message.id, message.content, message.status, cursor, [...message.events, ...missing]);
+    }
+    const parent = remoteEntry(mapping[cursor])?.parent;
+    cursor = typeof parent === "string" ? parent : "";
+  }
+}
+
 export function appendRemoteConversation(
   conversation: StoredConversation,
   snapshot: Record<string, unknown>,
@@ -667,7 +704,7 @@ export function appendRemoteConversation(
   if (!mapping || typeof tip !== "string" || !tip) {
     throw conflict("ChatGPT has not returned a complete conversation snapshot");
   }
-  if (tip === conversation.currentNodeId) return 0;
+  const changed = tip !== conversation.currentNodeId;
 
   const chain: Record<string, unknown>[] = [];
   const visited = new Set<string>();
@@ -682,14 +719,14 @@ export function appendRemoteConversation(
     cursor = node.parent;
   }
   const latest = visibleRemoteMessage(Object.hasOwn(mapping, tip) ? mapping[tip] : undefined);
-  if (latest?.role !== "assistant" || latest.message.status !== "finished_successfully") {
+  if (changed && (latest?.role !== "assistant" || latest.message.status !== "finished_successfully")) {
     throw conflict("The latest ChatGPT reply is not confirmed complete yet");
   }
 
   const visibleChain: Array<NonNullable<ReturnType<typeof visibleRemoteMessage>> & {
     events: NormalizedConversationEvent[];
   }> = [];
-  let turn: Record<string, unknown>[] = [];
+  let turn: WorkbenchNexusMessageNode[] = [];
   let finalReply: typeof visibleChain[number] | undefined;
   let finalReplyIndex = 0;
   function finishTurn() {
@@ -701,7 +738,7 @@ export function appendRemoteConversation(
     const visible = visibleRemoteMessage(node);
     if (visible?.role === "user") finishTurn();
     const raw = remoteEntry(node.message);
-    if (raw) turn.push(raw);
+    if (raw) turn.push({ message: raw, parent: node.parent });
     if (!visible) continue;
 
     const item = { ...visible, events: [] };
@@ -715,12 +752,19 @@ export function appendRemoteConversation(
 
   db.exec("BEGIN IMMEDIATE");
   try {
-    const result = db.prepare(`
-      UPDATE conversations SET current_node_id = ?, updated_at = ?
-      WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
-    `).run(tip, new Date().toISOString(), conversation.id, conversation.accountId,
-      conversation.conversationId ?? "", conversation.currentNodeId);
-    if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+    if (changed) {
+      const result = db.prepare(`
+        UPDATE conversations SET current_node_id = ?, updated_at = ?
+        WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
+      `).run(tip, new Date().toISOString(), conversation.id, conversation.accountId,
+        conversation.conversationId ?? "", conversation.currentNodeId);
+      if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+
+    } else {
+      const current = getConversation(conversation.id);
+      if (current?.currentNodeId !== tip || current.accountId !== conversation.accountId ||
+        current.conversationId !== conversation.conversationId) throw conflict("The local conversation changed during synchronization");
+    }
 
     const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
     let imported = 0;
@@ -742,6 +786,7 @@ export function appendRemoteConversation(
       ];
       saveOpenAiTranscript(conversation.id, conversation.accountId, fingerprintValue(transcript));
     }
+    restoreWorkbenchReceipts(conversation.id, snapshot, tip);
     db.exec("COMMIT");
     return imported;
   } catch (error) {

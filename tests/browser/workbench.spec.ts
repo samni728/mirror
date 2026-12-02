@@ -21,14 +21,16 @@ interface Message {
 interface ChatRequest {
   prompt: string;
   includeContext: boolean;
+  useNexusDock?: boolean;
 }
 
 async function stubWorkbench(
   page: Page,
-  { initialProject, delayFirstTranscript, nexusEnabled = false }: {
+  { initialProject, delayFirstTranscript, nexusEnabled = false, nativeNexusDockEnabled = false }: {
     initialProject?: Project;
     delayFirstTranscript?: Promise<void>;
     nexusEnabled?: boolean;
+    nativeNexusDockEnabled?: boolean;
   } = {},
 ) {
   let project = initialProject;
@@ -44,7 +46,7 @@ async function stubWorkbench(
 
     if (endpoint === "/projects" && method === "GET") {
       return route.fulfill({
-        json: { projects: project ? [project] : [], folderEnabled: true, nexusEnabled },
+        json: { projects: project ? [project] : [], folderEnabled: true, nexusEnabled, nativeNexusDockEnabled },
       });
     }
 
@@ -274,6 +276,30 @@ test.describe("browser / workbench", () => {
     expect(methods).toEqual(["POST", "POST", "POST"]);
     await page.reload();
     await expect(receipts.getByRole("listitem")).toHaveCount(1);
+  });
+
+  test("the native NexusDock opt-in applies only to the selected turn", async ({ page }) => {
+    const project: Project = {
+      id: "project-a", name: "NexusDock 演示", folder: null, model: "auto",
+      instructions: "", memory: "", threads: [{ id: "thread-a", title: "原生 App" }],
+    };
+    const { sends } = await stubWorkbench(page, { initialProject: project, nativeNexusDockEnabled: true });
+    await page.goto("/mirror/workbench?thread=thread-a");
+    const nexus = page.getByRole("checkbox", { name: "本轮使用 NexusDock App" });
+    const composer = page.getByLabel("输入消息", { exact: true });
+    const send = page.getByRole("button", { name: "发送", exact: true });
+    await expect(nexus).not.toBeChecked();
+    await nexus.check();
+    await composer.fill("读取设备状态");
+    await send.click();
+    await expect(nexus).not.toBeChecked();
+    await expect(page.getByText("已继续同一 Thread。", { exact: true })).toHaveCount(1);
+    await composer.fill("普通续接");
+    await send.click();
+    await expect.poll(() => sends).toEqual([
+      { prompt: "读取设备状态", includeContext: false, useNexusDock: true },
+      { prompt: "普通续接", includeContext: false },
+    ]);
   });
 
   test("shows the configured NexusDock device status on demand", async ({ page }) => {
