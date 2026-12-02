@@ -119,6 +119,53 @@ test("dedicated workbench serves its permalink and does not forward unowned path
   assert.equal((await app.inject({ url: "/backend-api/other", headers })).statusCode, 404);
 });
 
+test("sync saves only a paired NexusDock tool response on its original turn", async () => {
+  const account = "native-receipt";
+  useAccount(account);
+  const project = (await request("POST", "/projects", { name: "Receipts" })).json();
+  const { id } = (await request("POST", `/projects/${project.id}/threads`, { title: "Receipts" })).json();
+  const route = `/threads/${id}`;
+  const binding = store.getWorkbenchThread(account, id);
+  const conversation = store.getConversation(binding.conversationId);
+  store.updateConversation({ ...conversation, conversationId: "receipt-upstream", currentNodeId: "local-tip" });
+
+  const tool = "mcp__nexusdock__agentdock_context";
+  const node = (id, parent, author, extra = {}) => ({
+    parent, message: { id, author, status: "finished_successfully", ...extra },
+  });
+  const say = (id, parent, role, text) =>
+    node(id, parent, { role }, { content: { parts: [text] } });
+  const mapping = {
+    "user-one": say("user-one", "local-tip", "user", "Use your NexusDock app"),
+    "call-one": node("call-one", "user-one", { role: "assistant" }, { recipient: tool }),
+    "orphan": node("orphan", "call-one", { role: "tool", name: "other-tool" }),
+    "result-one": node("result-one", "orphan", { role: "tool", name: tool }),
+    "reply-one": say("reply-one", "result-one", "assistant", "The tool replied"),
+    "user-two": say("user-two", "reply-one", "user", "Reply normally"),
+    "reply-two": say("reply-two", "user-two", "assistant", "agentdock_context replied"),
+    "other-branch": node("off-branch-result", "call-one", { role: "tool", name: tool }),
+  };
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url)).pathname.endsWith("/conversation/receipt-upstream"))
+      return Response.json({ current_node: "reply-two", mapping });
+    return stubBackend(account)(url, init);
+  };
+  try {
+    const synced = await request("POST", route + "/sync");
+    assert.equal(synced.statusCode, 200, synced.body);
+    const read = () => request("GET", route);
+    const persisted = (await read()).json().messages;
+    const expected = [{ tool: "agentdock_context", callId: "call-one", resultId: "result-one" }];
+    assert.deepEqual(persisted.find(message => message.content === "The tool replied").nativeReceipts, expected);
+    assert.equal(persisted.find(message => message.content === "agentdock_context replied").nativeReceipts, undefined);
+    assert.equal((await request("POST", route + "/sync")).json().imported, 0);
+    assert.deepEqual((await read()).json().messages, persisted);
+  } finally {
+    globalThis.fetch = fetchOriginal;
+  }
+});
+
 test("sync imports only finished native messages on the bound branch and advances its next parent", async () => {
   const account = "native-sync";
   useAccount(account);

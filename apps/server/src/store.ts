@@ -1,4 +1,5 @@
 import { migrateDatabase } from "./schema.js";
+import { workbenchNexusReceipts } from "./workbench-native.js";
 import { resolveDataDirectory } from "./storage-config.js";
 import {
   createCipheriv,
@@ -668,7 +669,7 @@ export function appendRemoteConversation(
   }
   if (tip === conversation.currentNodeId) return 0;
 
-  const chain: Array<NonNullable<ReturnType<typeof visibleRemoteMessage>>> = [];
+  const chain: Record<string, unknown>[] = [];
   const visited = new Set<string>();
   let cursor = tip;
   while (cursor !== conversation.currentNodeId) {
@@ -677,8 +678,7 @@ export function appendRemoteConversation(
       throw conflict("The ChatGPT conversation is on a different branch");
     }
     visited.add(cursor);
-    const visible = visibleRemoteMessage(node);
-    if (visible) chain.push(visible);
+    chain.push(node);
     cursor = node.parent;
   }
   const latest = visibleRemoteMessage(Object.hasOwn(mapping, tip) ? mapping[tip] : undefined);
@@ -697,13 +697,22 @@ export function appendRemoteConversation(
 
     const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
     let imported = 0;
-    for (const { message, id, role } of chain.reverse()) {
+    let turn: Record<string, unknown>[] = [];
+    for (const node of chain.reverse()) {
+      const visible = visibleRemoteMessage(node);
+      const raw = remoteEntry(node.message);
+      if (visible?.role === "user") turn = [];
+      if (raw) turn.push(raw);
+      if (!visible) continue;
+      const { message, id, role } = visible;
+      const receipts = role === "assistant" ? workbenchNexusReceipts(turn) : [];
+      if (role === "assistant") turn = [];
       if (existing.has(id)) continue;
       addMessage({
         conversationId: conversation.id, upstreamNodeId: id, role,
         content: textFromRemoteMessage(message),
         status: message.status === "finished_successfully" || role === "user" ? "done" : "interrupted",
-        events: [],
+        events: receipts,
       });
       existing.add(id);
       imported++;

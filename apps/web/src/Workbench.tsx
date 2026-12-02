@@ -24,6 +24,7 @@ interface ThreadMessage {
   role: string;
   content: string;
   status?: string;
+  nativeReceipts?: Array<{ tool: string; callId: string; resultId: string }>;
 }
 
 interface ThreadDetail {
@@ -463,13 +464,18 @@ function ThreadPanel({
   );
 }
 
-function Message({ role, content, status }: Omit<ThreadMessage, "id">) {
+function Message({ role, content, status, nativeReceipts }: Omit<ThreadMessage, "id">) {
   const assistant = role === "assistant";
   const label = assistant ? "ChatGPT" : role === "user" ? "你" : role;
   return (
     <article className={`wb-message ${assistant ? "wb-assistant" : "wb-user"}`}>
       <div className="wb-message-label">{label}</div>
       {content && <div className="wb-message-text">{content}</div>}
+      {Boolean(nativeReceipts?.length) && <ul aria-label="NexusDock 工具回执">
+        {nativeReceipts?.map(({ tool, resultId }) =>
+          <li key={resultId}>NexusDock 已返回工具回执 · <code>{tool}</code></li>
+        )}
+      </ul>}
       {status === "streaming" && !content && <div className="wb-message-state">等待回复…</div>}
       {status === "stopped" && <div className="wb-message-state">已停止</div>}
       {status === "interrupted" && <div className="wb-message-state">回复中断</div>}

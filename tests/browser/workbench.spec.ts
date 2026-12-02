@@ -15,6 +15,7 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   status: "done";
+  nativeReceipts?: Array<{ tool: string; callId: string; resultId: string }>;
 }
 
 interface ChatRequest {
@@ -220,7 +221,10 @@ test.describe("browser / workbench", () => {
         await firstSync;
         messages.push(
           { id: "native-user", role: "user", content: "继续用原生 App 分析", status: "done" },
-          { id: "native-reply", role: "assistant", content: "来自原生会话的答复", status: "done" },
+          {
+            id: "native-reply", role: "assistant", content: "来自原生会话的答复", status: "done",
+            nativeReceipts: [{ tool: "agentdock_context", callId: "native-call", resultId: "native-result" }],
+          },
         );
       }
       return route.fulfill({
@@ -255,6 +259,8 @@ test.describe("browser / workbench", () => {
     await composer.press("Control+Enter");
     releaseFirstSync();
     await expect(page.getByText("来自原生会话的答复", { exact: true })).toBeVisible();
+    const receipts = page.getByRole("list", { name: "NexusDock 工具回执" });
+    await expect(receipts.getByRole("listitem")).toContainText("agentdock_context");
     await expect(page.getByRole("status").filter({ hasText: "已同步 2 条消息" })).toBeVisible();
     await expect(composer).toHaveValue("保留未发送草稿");
     await expect(send).toBeEnabled();
@@ -266,6 +272,8 @@ test.describe("browser / workbench", () => {
     await expect(page.getByRole("alert").filter({ hasText: "ChatGPT 会话已切换到另一分支" })).toBeVisible();
     await expect(page.getByText("来自原生会话的答复", { exact: true })).toHaveCount(1);
     expect(methods).toEqual(["POST", "POST", "POST"]);
+    await page.reload();
+    await expect(receipts.getByRole("listitem")).toHaveCount(1);
   });
 
   test("shows the configured NexusDock device status on demand", async ({ page }) => {

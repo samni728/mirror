@@ -12,6 +12,7 @@ import {
 } from "./store.js";
 import { resolveWorkbenchFolder, workbenchFoldersEnabled, workbenchPrompt } from "./workbench-context.js";
 import { readNexusDockStatus, workbenchNexusEnabled } from "./workbench-nexus.js";
+import { readWorkbenchNexusReceipts } from "./workbench-native.js";
 
 const settings = z.object({
   name: z.string().trim().min(1).max(120),
@@ -41,7 +42,10 @@ function threadDetail(binding: NonNullable<ReturnType<typeof getWorkbenchThread>
   return {
     thread, upstreamConversationId, model,
     nativeChatUrl: process.env.MIRROR_WORKBENCH_ONLY === "1" ? `https://chatgpt.com${nativePath}` : nativePath,
-    messages: listMessages(conversationId).map(({ id, role, content, status }) => ({ id, role, content, status })),
+    messages: listMessages(conversationId).map(({ id, role, content, status, events }) => {
+      const nativeReceipts = readWorkbenchNexusReceipts(events);
+      return { id, role, content, status, ...(nativeReceipts.length ? { nativeReceipts } : {}) };
+    }),
   };
 }
 
