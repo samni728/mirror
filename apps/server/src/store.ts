@@ -686,6 +686,33 @@ export function appendRemoteConversation(
     throw conflict("The latest ChatGPT reply is not confirmed complete yet");
   }
 
+  const visibleChain: Array<NonNullable<ReturnType<typeof visibleRemoteMessage>> & {
+    events: NormalizedConversationEvent[];
+  }> = [];
+  let turn: Record<string, unknown>[] = [];
+  let finalReply: typeof visibleChain[number] | undefined;
+  let finalReplyIndex = 0;
+  function finishTurn() {
+    if (finalReply) finalReply.events = workbenchNexusReceipts(turn.slice(0, finalReplyIndex));
+    turn = [];
+    finalReply = undefined;
+  }
+  for (const node of chain.reverse()) {
+    const visible = visibleRemoteMessage(node);
+    if (visible?.role === "user") finishTurn();
+    const raw = remoteEntry(node.message);
+    if (raw) turn.push(raw);
+    if (!visible) continue;
+
+    const item = { ...visible, events: [] };
+    visibleChain.push(item);
+    if (visible.role === "assistant") {
+      finalReply = item;
+      finalReplyIndex = turn.length;
+    }
+  }
+  finishTurn();
+
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = db.prepare(`
@@ -697,22 +724,13 @@ export function appendRemoteConversation(
 
     const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
     let imported = 0;
-    let turn: Record<string, unknown>[] = [];
-    for (const node of chain.reverse()) {
-      const visible = visibleRemoteMessage(node);
-      const raw = remoteEntry(node.message);
-      if (visible?.role === "user") turn = [];
-      if (raw) turn.push(raw);
-      if (!visible) continue;
-      const { message, id, role } = visible;
-      const receipts = role === "assistant" ? workbenchNexusReceipts(turn) : [];
-      if (role === "assistant") turn = [];
+    for (const { message, id, role, events } of visibleChain) {
       if (existing.has(id)) continue;
       addMessage({
         conversationId: conversation.id, upstreamNodeId: id, role,
         content: textFromRemoteMessage(message),
         status: message.status === "finished_successfully" || role === "user" ? "done" : "interrupted",
-        events: receipts,
+        events,
       });
       existing.add(id);
       imported++;

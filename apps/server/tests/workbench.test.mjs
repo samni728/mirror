@@ -129,21 +129,36 @@ test("sync saves only a paired NexusDock tool response on its original turn", as
   const conversation = store.getConversation(binding.conversationId);
   store.updateConversation({ ...conversation, conversationId: "receipt-upstream", currentNodeId: "local-tip" });
 
-  const tool = "mcp__nexusdock__agentdock_context";
+  const bridge = "api_tool.call_tool";
+  const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/agentdock_context";
+  const other = resource.replace("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccc");
   const node = (id, parent, author, extra = {}) => ({
     parent, message: { id, author, status: "finished_successfully", ...extra },
   });
   const say = (id, parent, role, text) =>
     node(id, parent, { role }, { content: { parts: [text] } });
+  const call = (id, parent, path, turn_id) =>
+    node(id, parent, { role: "assistant" }, {
+      recipient: bridge,
+      metadata: { turn_id, connector_tool_payload: JSON.stringify({ path, args: {} }) },
+    });
+  const result = (id, parent, resource_uri, turn_id, app_name = "nexusdock") =>
+    node(id, parent, { role: "tool", name: bridge }, {
+      recipient: "all",
+      metadata: { turn_id, invoked_resource: { app_name, resource_uri } },
+    });
   const mapping = {
     "user-one": say("user-one", "local-tip", "user", "Use your NexusDock app"),
-    "call-one": node("call-one", "user-one", { role: "assistant" }, { recipient: tool }),
-    "orphan": node("orphan", "call-one", { role: "tool", name: "other-tool" }),
-    "result-one": node("result-one", "orphan", { role: "tool", name: tool }),
+    "chat-status": say("chat-status", "user-one", "assistant", "Checking the device status"),
+    "call-one": call("call-one", "chat-status", resource, "turn-one"),
+    "wrong-resource": result("wrong-resource", "call-one", other, "turn-one"),
+    "wrong-app": result("wrong-app", "wrong-resource", resource, "turn-one", "not-nexusdock"),
+    "wrong-turn": result("wrong-turn", "wrong-app", resource, "turn-two"),
+    "result-one": result("result-one", "wrong-turn", resource, "turn-one"),
     "reply-one": say("reply-one", "result-one", "assistant", "The tool replied"),
     "user-two": say("user-two", "reply-one", "user", "Reply normally"),
     "reply-two": say("reply-two", "user-two", "assistant", "agentdock_context replied"),
-    "other-branch": node("off-branch-result", "call-one", { role: "tool", name: tool }),
+    "other-branch": result("off-branch-result", "call-one", resource, "turn-one"),
   };
   const fetchOriginal = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -158,6 +173,7 @@ test("sync saves only a paired NexusDock tool response on its original turn", as
     const persisted = (await read()).json().messages;
     const expected = [{ tool: "agentdock_context", callId: "call-one", resultId: "result-one" }];
     assert.deepEqual(persisted.find(message => message.content === "The tool replied").nativeReceipts, expected);
+    assert.equal(persisted.find(message => message.content === "Checking the device status").nativeReceipts, undefined);
     assert.equal(persisted.find(message => message.content === "agentdock_context replied").nativeReceipts, undefined);
     assert.equal((await request("POST", route + "/sync")).json().imported, 0);
     assert.deepEqual((await read()).json().messages, persisted);
