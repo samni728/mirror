@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import type { RunChatOptions } from "./chat-service.js";
+import { syncWebConversation, type RunChatOptions } from "./chat-service.js";
 import {
   createWorkbenchProject,
   createWorkbenchThread,
@@ -33,6 +33,17 @@ const chatBody = z.object({
   prompt: z.string().trim().min(1).max(32_000),
   includeContext: z.boolean().default(false),
 }).strict();
+
+function threadDetail(binding: NonNullable<ReturnType<typeof getWorkbenchThread>>) {
+  const { conversationId, upstreamConversationId, model, thread } = binding;
+  const nativePath = upstreamConversationId && /^[A-Za-z0-9_-]{1,128}$/.test(upstreamConversationId)
+    ? `/c/${upstreamConversationId}` : "/";
+  return {
+    thread, upstreamConversationId, model,
+    nativeChatUrl: process.env.MIRROR_WORKBENCH_ONLY === "1" ? `https://chatgpt.com${nativePath}` : nativePath,
+    messages: listMessages(conversationId).map(({ id, role, content, status }) => ({ id, role, content, status })),
+  };
+}
 
 export function registerWorkbenchRoutes(
   app: FastifyInstance,
@@ -86,14 +97,16 @@ export function registerWorkbenchRoutes(
     const { id } = idParam.parse(req.params);
     const binding = getWorkbenchThread(accountKey(), id);
     if (!binding) return reply.code(404).send({ error: "Thread not found" });
-    const { conversationId, upstreamConversationId, model, thread } = binding;
-    const nativePath = upstreamConversationId && /^[A-Za-z0-9_-]{1,128}$/.test(upstreamConversationId)
-      ? `/c/${upstreamConversationId}` : "/";
-    return {
-      thread, upstreamConversationId, model,
-      nativeChatUrl: process.env.MIRROR_WORKBENCH_ONLY === "1" ? `https://chatgpt.com${nativePath}` : nativePath,
-      messages: listMessages(conversationId).map(({ id, role, content, status }) => ({ id, role, content, status })),
-    };
+    return threadDetail(binding);
+  });
+
+  app.post(`${prefix}/threads/:id/sync`, async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const account = accountKey();
+    const binding = getWorkbenchThread(account, id);
+    if (!binding) return reply.code(404).send({ error: "Thread not found" });
+    const imported = await syncWebConversation(binding.conversationId, account);
+    return { ...threadDetail(binding), imported };
   });
 
   app.post(`${prefix}/threads/:id/chat`, async (req, reply) => {

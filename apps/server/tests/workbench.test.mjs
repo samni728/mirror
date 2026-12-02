@@ -118,4 +118,103 @@ test("dedicated workbench serves its permalink and does not forward unowned path
   assert.match(String(page.headers["set-cookie"]), /^mirror_control=/);
   assert.equal((await app.inject({ url: "/backend-api/other", headers })).statusCode, 404);
 });
+
+test("sync imports only finished native messages on the bound branch and advances its next parent", async () => {
+  const account = "native-sync";
+  useAccount(account);
+  const project = store.createWorkbenchProject(account, {
+    name: "Native sync", model: "auto", folder: "", instructions: "", memory: "",
+  });
+  const thread = store.createWorkbenchThread(account, project.id, "Native thread");
+  const route = `/threads/${thread.id}`;
+  const binding = store.getWorkbenchThread(account, thread.id);
+  const conversation = store.getConversation(binding.conversationId);
+  assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+  store.updateConversation({ ...conversation, conversationId: "real-web", currentNodeId: "local-answer" });
+  store.addMessage({
+    conversationId: binding.conversationId, upstreamNodeId: "local-user",
+    role: "user", content: "Local question", status: "done", events: [],
+  });
+  store.addMessage({
+    conversationId: binding.conversationId, upstreamNodeId: "local-answer",
+    role: "assistant", content: "Local history", status: "done", events: [],
+  });
+  store.saveOpenAiTranscript(binding.conversationId, account, store.fingerprintValue([
+    { role: "user", content: "Local question" },
+    { role: "assistant", content: "Local history" },
+  ]));
+  const entry = (id, parent, role, text, status = "finished_successfully") => ({
+    parent, message: { id, author: { role }, content: { parts: [text] }, status },
+  });
+  const mapping = {
+    "local-answer": entry("local-answer", "root", "assistant", "Duplicated local history"),
+    "native-user": entry("native-user", "local-answer", "user", "Native request"),
+    "tool-result": entry("tool-result", "native-user", "tool", "Tool output"),
+    "native-answer": entry("native-answer", "tool-result", "assistant", "Native answer"),
+    branch: entry("branch", "root", "assistant", "Different branch"),
+  };
+  let tip = "native-answer";
+  const sent = [];
+  const previousFetch = globalThis.fetch;
+  const backend = stubBackend(account, { sent });
+  let delay;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url)).pathname.endsWith("/conversation/real-web")) {
+      if (delay) await delay;
+      return Response.json({ current_node: tip, mapping });
+    }
+    return backend(url, init);
+  };
+  try {
+    mapping["native-answer"].message.status = "in_progress";
+    assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+    mapping["native-answer"].message.status = "finished_successfully";
+    tip = "branch";
+    assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+    assert.equal(store.getConversation(binding.conversationId).currentNodeId, "local-answer");
+    tip = "native-answer";
+    const synced = await request("POST", route + "/sync");
+    assert.equal(synced.statusCode, 200, synced.body);
+    assert.equal(synced.json().imported, 2);
+    assert.deepEqual(synced.json().messages.map(({ content }) => content), ["Local question", "Local history", "Native request", "Native answer"]);
+    assert.equal(store.getOpenAiTranscript(binding.conversationId), store.fingerprintValue(
+      synced.json().messages.map(({ role, content }) => ({ role, content })),
+    ));
+    assert.equal((await request("POST", route + "/sync")).json().imported, 0);
+
+    let release, started;
+    delay = new Promise((resolve) => { release = resolve; });
+    const pendingFetch = new Promise((resolve) => { started = resolve; });
+    const fixture = globalThis.fetch;
+    globalThis.fetch = (url, init) => { started(); return fixture(url, init); };
+    const pending = request("POST", route + "/sync");
+    await pendingFetch;
+    try {
+      assert.match((await request("POST", route + "/chat", { prompt: "Concurrent" })).body, /synchroniz/i);
+      const edit = await app.inject({
+        method: "POST", url: "/v1/chat/completions", headers, payload: {
+          model: "auto", metadata: { conversation_id: binding.conversationId }, messages: [
+            { role: "user", content: "Unexpected edit" },
+            { role: "assistant", content: "Local history" },
+            { role: "user", content: "Native request" },
+            { role: "assistant", content: "Native answer" },
+            { role: "user", content: "Continue prematurely" },
+          ],
+        },
+      });
+      assert.equal(edit.statusCode, 409);
+      assert.equal(store.getConversation(binding.conversationId).currentNodeId, "native-answer");
+      assert.equal(store.listMessages(binding.conversationId)[0].content, "Local question");
+    } finally { release(); }
+    assert.equal((await pending).statusCode, 200);
+    assert.match((await request("POST", route + "/chat", { prompt: "Continue" })).body, /event: done/);
+    const turn = sent.find(({ pathname }) => pathname.endsWith("/f/conversation")).body;
+    assert.equal(turn.conversation_id, "real-web");
+    assert.equal(turn.parent_message_id, "native-answer");
+    useAccount("unrelated-user");
+    assert.equal((await request("POST", route + "/sync")).statusCode, 404);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
 });

@@ -640,6 +640,89 @@ function textFromRemoteMessage(message: Record<string, unknown>): string {
     .join("");
 }
 
+function remoteEntry(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function visibleRemoteMessage(node: unknown): {
+  message: Record<string, unknown>; id: string; role: StoredMessage["role"];
+} | undefined {
+  const message = remoteEntry(remoteEntry(node)?.message);
+  const role = remoteEntry(message?.author)?.role;
+  if (!message || typeof message.id !== "string" || (role !== "assistant" && role !== "user")) return;
+  if (message.recipient && message.recipient !== "all") return;
+  if (remoteEntry(message.metadata)?.is_visually_hidden_from_conversation) return;
+  return { message, id: message.id, role };
+}
+
+export function appendRemoteConversation(
+  conversation: StoredConversation,
+  snapshot: Record<string, unknown>,
+): number {
+  const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
+  const mapping = remoteEntry(snapshot.mapping);
+  const tip = snapshot.current_node;
+  if (!mapping || typeof tip !== "string" || !tip) {
+    throw conflict("ChatGPT has not returned a complete conversation snapshot");
+  }
+  if (tip === conversation.currentNodeId) return 0;
+
+  const chain: Array<NonNullable<ReturnType<typeof visibleRemoteMessage>>> = [];
+  const visited = new Set<string>();
+  let cursor = tip;
+  while (cursor !== conversation.currentNodeId) {
+    const node = Object.hasOwn(mapping, cursor) && remoteEntry(mapping[cursor]);
+    if (!node || visited.has(cursor) || typeof node.parent !== "string") {
+      throw conflict("The ChatGPT conversation is on a different branch");
+    }
+    visited.add(cursor);
+    const visible = visibleRemoteMessage(node);
+    if (visible) chain.push(visible);
+    cursor = node.parent;
+  }
+  const latest = visibleRemoteMessage(Object.hasOwn(mapping, tip) ? mapping[tip] : undefined);
+  if (latest?.role !== "assistant" || latest.message.status !== "finished_successfully") {
+    throw conflict("The latest ChatGPT reply is not confirmed complete yet");
+  }
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = db.prepare(`
+      UPDATE conversations SET current_node_id = ?, updated_at = ?
+      WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
+    `).run(tip, new Date().toISOString(), conversation.id, conversation.accountId,
+      conversation.conversationId ?? "", conversation.currentNodeId);
+    if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+
+    const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
+    let imported = 0;
+    for (const { message, id, role } of chain.reverse()) {
+      if (existing.has(id)) continue;
+      addMessage({
+        conversationId: conversation.id, upstreamNodeId: id, role,
+        content: textFromRemoteMessage(message),
+        status: message.status === "finished_successfully" || role === "user" ? "done" : "interrupted",
+        events: [],
+      });
+      existing.add(id);
+      imported++;
+    }
+    if (imported && getOpenAiTranscript(conversation.id)) {
+      const transcript = [
+        ...getInstructions(conversation.id),
+        ...listMessages(conversation.id).map(({ role, content }) => ({ role, content })),
+      ];
+      saveOpenAiTranscript(conversation.id, conversation.accountId, fingerprintValue(transcript));
+    }
+    db.exec("COMMIT");
+    return imported;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export function importRemoteConversation(
   localId: string,
   raw: Record<string, unknown>,

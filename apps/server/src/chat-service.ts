@@ -17,6 +17,7 @@ import {
   createConversation,
   getConversation,
   getSession,
+  appendRemoteConversation,
   updateConversation,
   updateMessage,
   deleteConversation,
@@ -24,6 +25,41 @@ import {
 } from "./store.js";
 
 const activeTurns = new Map<string, AbortController>();
+const synchronizing = new Set<string>();
+
+/**
+ * Serializes overlapping /v1/chat/completions calls that target the same
+ * explicit metadata.conversation_id - a double-click, a retry fired before
+ * the first request's response landed, an eager client, etc - so a second
+ * concurrent call waits for the first to finish instead of racing it. Left
+ * unserialized, both calls independently read the same "current head" and
+ * each branch off it, sending two sibling messages under the same parent to
+ * the real upstream conversation at once: this is what produces "two
+ * assistant replies in a row with no user message in between" and a GPT
+ * noticing a partial/garbled follow-up.
+ */
+const conversationLocks = new Map<string, Promise<unknown>>();
+export function withConversationLock<T>(
+  key: string | null,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!key) return fn();
+  const prior = conversationLocks.get(key) ?? Promise.resolve();
+  const queued = prior.catch(() => undefined);
+  const settled = queued.then(fn);
+  const tracked = settled.catch(() => undefined);
+  conversationLocks.set(key, tracked);
+  tracked.finally(() => {
+    if (conversationLocks.get(key) === tracked) conversationLocks.delete(key);
+  });
+  return settled;
+}
+
+export function assertConversationNotSynchronizing(id: string): void {
+  if (synchronizing.has(id)) {
+    throw Object.assign(new Error("This conversation is synchronizing"), { statusCode: 409 });
+  }
+}
 
 export interface RunChatOptions {
   conversationId?: string | null;
@@ -103,6 +139,7 @@ export async function runChat(
     throw Object.assign(new Error("Conversation not found"), {
       statusCode: 404,
     });
+  assertConversationNotSynchronizing(conversation.id);
   if (activeTurns.has(conversation.id))
     throw Object.assign(
       new Error("A response is already running for this conversation"),
@@ -251,4 +288,39 @@ export function stopConversation(id: string): boolean {
   if (!controller) return false;
   controller.abort(new DOMException("Stopped by user", "AbortError"));
   return true;
+}
+
+export async function syncWebConversation(id: string, accountId: string): Promise<number> {
+  const conversation = getConversation(id);
+  if (conversation?.accountId !== accountId) {
+    throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
+  }
+  if (!conversation.conversationId) {
+    throw Object.assign(new Error("Send a message to bind the Thread to ChatGPT first"), { statusCode: 409 });
+  }
+  if (activeTurns.has(id) || synchronizing.has(id) || conversationLocks.has(id)) {
+    throw Object.assign(new Error("This conversation already has an active operation"), { statusCode: 409 });
+  }
+  const revision = getSessionRevision();
+  const signal = AbortSignal.timeout(20_000);
+  synchronizing.add(id);
+  try {
+    let snapshot: Record<string, unknown>;
+    try {
+      const credentials = await abortable(getValidCredentials(), signal);
+      assertSessionRevision(revision);
+      const client = new ChatGptBackendClient(credentials);
+      snapshot = await abortable(client.fetchConversation(conversation.conversationId, signal), signal);
+    } catch (error) {
+      assertSessionRevision(revision);
+      const statusCode = signal.aborted ? 504 : (error as { statusCode?: number }).statusCode === 401 ? 401 : 502;
+      throw Object.assign(new Error(statusCode === 401 ? "The ChatGPT session needs to be configured" :
+        statusCode === 504 ? "ChatGPT synchronization timed out" : "Could not read the conversation from ChatGPT"),
+      { statusCode });
+    }
+    assertSessionRevision(revision);
+    return appendRemoteConversation(conversation, snapshot);
+  } finally {
+    synchronizing.delete(id);
+  }
 }

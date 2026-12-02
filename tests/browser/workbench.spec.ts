@@ -108,7 +108,7 @@ async function stubWorkbench(
 
     return route.fulfill({ status: 404, json: { error: "Unexpected workbench route" } });
   });
-  return { sends, changes };
+  return { sends, changes, messages };
 }
 
 test.describe("browser / workbench", () => {
@@ -197,6 +197,75 @@ test.describe("browser / workbench", () => {
     await expect(page.getByLabel("输入消息", { exact: true })).toBeVisible();
     await expect(page).toHaveURL(/\?thread=thread-a$/);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  });
+
+  test("syncs native messages on demand and guards concurrent sends", async ({ page }) => {
+    const project: Project = {
+      id: "project-a", name: "NexusDock 演示", folder: null, model: "auto",
+      instructions: "", memory: "", threads: [{ id: "thread-a", title: "部署计划" }],
+    };
+    const { messages, sends } = await stubWorkbench(page, { initialProject: project });
+    const methods: string[] = [];
+    let releaseFirstSync!: () => void;
+    const firstSync = new Promise<void>((resolve) => {
+      releaseFirstSync = resolve;
+    });
+    await page.route("**/api/workbench/threads/thread-a/sync", async (route) => {
+      methods.push(route.request().method());
+      if (methods.length === 3) {
+        return route.fulfill({ status: 409, json: { error: "ChatGPT 会话已切换到另一分支" } });
+      }
+      const first = methods.length === 1;
+      if (first) {
+        await firstSync;
+        messages.push(
+          { id: "native-user", role: "user", content: "继续用原生 App 分析", status: "done" },
+          { id: "native-reply", role: "assistant", content: "来自原生会话的答复", status: "done" },
+        );
+      }
+      return route.fulfill({
+        json: {
+          imported: first ? 2 : 0,
+          thread: { ...project.threads[0], projectId: project.id },
+          model: project.model,
+          messages,
+          upstreamConversationId: "upstream-thread-a",
+          nativeChatUrl: "/c/upstream-thread-a",
+        },
+      });
+    });
+    await page.goto("/mirror/workbench?thread=thread-a");
+    const sync = page.getByRole("button", { name: "同步 ChatGPT 消息", exact: true });
+    const native = page.getByRole("link", { name: "在 ChatGPT 使用 NexusDock App" });
+    const composer = page.getByLabel("输入消息", { exact: true });
+    const send = page.getByRole("button", { name: "发送", exact: true });
+    await expect(page.getByText(/先发送一条消息.*关联/)).toBeVisible({ timeout: 2_000 });
+    await expect(sync).toHaveCount(0);
+    await expect(native).toHaveCount(0);
+    expect(methods).toEqual([]);
+
+    await composer.fill("建立同一会话");
+    await send.click();
+    await expect(native).toHaveAttribute("href", "/c/upstream-thread-a");
+    await composer.fill("保留未发送草稿");
+    expect(methods).toEqual([]);
+    await sync.click();
+    await expect(sync).toBeDisabled();
+    await expect(send).toBeDisabled();
+    await composer.press("Control+Enter");
+    releaseFirstSync();
+    await expect(page.getByText("来自原生会话的答复", { exact: true })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: "已同步 2 条消息" })).toBeVisible();
+    await expect(composer).toHaveValue("保留未发送草稿");
+    await expect(send).toBeEnabled();
+    expect(sends).toHaveLength(1);
+
+    await sync.click();
+    await expect(page.getByRole("status").filter({ hasText: "没有新消息" })).toBeVisible();
+    await sync.click();
+    await expect(page.getByRole("alert").filter({ hasText: "ChatGPT 会话已切换到另一分支" })).toBeVisible();
+    await expect(page.getByText("来自原生会话的答复", { exact: true })).toHaveCount(1);
+    expect(methods).toEqual(["POST", "POST", "POST"]);
   });
 
   test("shows the configured NexusDock device status on demand", async ({ page }) => {

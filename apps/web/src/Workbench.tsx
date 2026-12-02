@@ -30,6 +30,7 @@ interface ThreadDetail {
   thread: ThreadSummary & { projectId: string };
   messages: ThreadMessage[];
   model: string;
+  upstreamConversationId?: string | null;
   nativeChatUrl?: string;
 }
 
@@ -87,11 +88,12 @@ function replaceThreadInUrl(id: string | null) {
   window.history.replaceState(window.history.state, "", url);
 }
 
-function nativeChatLink(value?: string): string {
-  if (value === "/") return value;
-  if (value && /^(?:https:\/\/chatgpt\.com)?\/c\/[\w:-]+$/.test(value)) return value;
-  if (value === "https://chatgpt.com/") return value;
-  return "/";
+function nativeChatLink(detail: ThreadDetail | null): string | undefined {
+  const id = detail?.upstreamConversationId;
+  if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
+  const path = `/c/${id}`;
+  const url = detail.nativeChatUrl;
+  if (url === path || url === `https://chatgpt.com${path}`) return url;
 }
 
 function NexusStatusDialog({ onClose }: { onClose: () => void }) {
@@ -277,11 +279,11 @@ function ProjectEditor({
 }
 
 function ThreadPanel({
-  summary, project, onSendingChange,
+  summary, project, onBusyChange,
 }: {
   summary: ThreadSummary;
   project: Project;
-  onSendingChange: (sending: boolean) => void;
+  onBusyChange: (busy: boolean) => void;
 }) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [loadError, setLoadError] = useState("");
@@ -289,14 +291,19 @@ function ThreadPanel({
   const [prompt, setPrompt] = useState("");
   const [includeContext, setIncludeContext] = useState(false);
   const [sendError, setSendError] = useState("");
+  const [syncNotice, setSyncNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [pendingTurn, setPendingTurn] = useState<{ prompt: string; response: string } | null>(null);
-  const activeTurn = useRef<AbortController | null>(null);
+  const activeOperation = useRef<{ kind: "send" | "sync"; controller: AbortController } | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const history = useRef<HTMLDivElement>(null);
   const outputEnd = useRef<HTMLDivElement>(null);
   const doScroll = useRef(true);
-  const sending = activeTurn.current !== null;
+  const sending = activeOperation.current?.kind === "send";
+  const syncing = activeOperation.current?.kind === "sync";
+  const nativeUrl = nativeChatLink(detail);
   const path = threadPath(summary.id);
+
+  useEffect(() => () => activeOperation.current?.controller.abort(), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -321,10 +328,10 @@ function ThreadPanel({
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const input = prompt.trim();
-    if (!input || activeTurn.current || !detail || pendingTurn) return;
+    if (!input || activeOperation.current || !detail || pendingTurn) return;
     const controller = new AbortController();
-    activeTurn.current = controller;
-    onSendingChange(true);
+    activeOperation.current = { kind: "send", controller };
+    onBusyChange(true);
     setPrompt("");
     setSendError("");
     doScroll.current = true;
@@ -344,9 +351,37 @@ function ThreadPanel({
     } catch (error) {
       setSendError(controller.signal.aborted ? "已停止生成。" : errorMessage(error));
     } finally {
-      activeTurn.current = null;
-      onSendingChange(false);
+      activeOperation.current = null;
+      onBusyChange(false);
       setRefresh((current) => current + 1);
+    }
+  }
+
+  async function syncChatGpt() {
+    if (!detail?.upstreamConversationId || activeOperation.current || pendingTurn) return;
+    const controller = new AbortController();
+    activeOperation.current = { kind: "sync", controller };
+    onBusyChange(true);
+    setSyncNotice(null);
+    try {
+      const synced = await request<ThreadDetail & { imported: number }>(path + "/sync", {
+        method: "POST",
+        signal: controller.signal,
+      });
+      if (synced.imported) doScroll.current = true;
+      setDetail(synced);
+      setLoadError("");
+      setSyncNotice({
+        error: false,
+        text: synced.imported ? `已同步 ${synced.imported} 条消息。` : "没有新消息。",
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setSyncNotice({ error: true, text: errorMessage(error) });
+      }
+    } finally {
+      activeOperation.current = null;
+      onBusyChange(false);
     }
   }
 
@@ -401,9 +436,9 @@ function ThreadPanel({
               发送项目上下文
             </label>
             {sending ? (
-              <button type="button" className="wb-button" onClick={() => activeTurn.current?.abort()}>停止</button>
+              <button type="button" className="wb-button" onClick={() => activeOperation.current?.controller.abort()}>停止</button>
             ) : (
-              <button type="submit" className="wb-button wb-primary" disabled={!detail || Boolean(pendingTurn) || !prompt.trim()} title="Ctrl 或 ⌘ + Enter">发送 <span aria-hidden="true">↑</span></button>
+              <button type="submit" className="wb-button wb-primary" disabled={!detail || syncing || Boolean(pendingTurn) || !prompt.trim()} title="Ctrl 或 ⌘ + Enter">发送 <span aria-hidden="true">↑</span></button>
             )}
           </div>
         </form>
@@ -414,8 +449,13 @@ function ThreadPanel({
         </div>
         {detail && (
           <div className="wb-native">
-            <a href={nativeChatLink(detail.nativeChatUrl)} target="_blank" rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>
-            <span>在 ChatGPT 输入框选择 @NexusDock。原生会话中的新消息暂时留在 ChatGPT。</span>
+            {detail.upstreamConversationId ? <>
+              {nativeUrl && <a href={nativeUrl} target="_blank" rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>}
+              <button type="button" className="wb-button" disabled={sending || syncing || Boolean(pendingTurn)} onClick={() => void syncChatGpt()}>同步 ChatGPT 消息</button>
+              {nativeUrl && <span>在 ChatGPT 选择 @NexusDock，等回复结束后同步。工具执行情况请查看 NexusDock 回执。</span>}
+              {syncing && <span role="status">正在同步 ChatGPT 消息…</span>}
+              {syncNotice && <span role={syncNotice.error ? "alert" : "status"} className={syncNotice.error ? "wb-error" : undefined}>{syncNotice.text}</span>}
+            </> : <span>先发送一条消息，关联此 Thread 与 ChatGPT 会话。</span>}
           </div>
         )}
       </div>
@@ -450,7 +490,7 @@ export default function Workbench() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [sending, setSending] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -503,7 +543,7 @@ export default function Workbench() {
       <aside className={`wb-sidebar ${mobileNav ? "wb-sidebar-open" : ""}`} id="wb-sidebar" aria-label="项目与 Thread">
         <div className="wb-sidebar-head">
           <h2>项目</h2>
-          <button type="button" className="wb-button wb-new-project" disabled={Boolean(loadError) || loading || sending} onClick={() => setEditor({ kind: "project" })}>
+          <button type="button" className="wb-button wb-new-project" disabled={Boolean(loadError) || loading || busy} onClick={() => setEditor({ kind: "project" })}>
             <span aria-hidden="true">＋</span> 新建项目
           </button>
         </div>
@@ -514,7 +554,7 @@ export default function Workbench() {
             const selected = project?.id === item.id;
             return (
               <section key={item.id} className={`wb-project-group ${selected ? "wb-project-selected" : ""}`}>
-                <button type="button" className="wb-project-choice" disabled={sending} onClick={() => choose(item.id, null)}>
+                <button type="button" className="wb-project-choice" disabled={busy} onClick={() => choose(item.id, null)}>
                   <span className="wb-folder-icon" aria-hidden="true" />
                   <span className="wb-nav-title">{item.name}</span>
                 </button>
@@ -524,7 +564,7 @@ export default function Workbench() {
                     key={thread.id}
                     className="wb-thread-choice"
                     aria-current={selectedThread === thread.id ? "page" : undefined}
-                    disabled={sending}
+                    disabled={busy}
                     onClick={() => choose(item.id, thread.id)}
                   >
                     <span className="wb-thread-dot" aria-hidden="true" />
@@ -544,8 +584,8 @@ export default function Workbench() {
             <h1>{summary?.title ?? project?.name ?? "项目工作台"}</h1>
           </div>
           {project && <div className="wb-toolbar-actions">
-            <button type="button" className="wb-button" disabled={sending} onClick={() => setEditor({ kind: "project", project })}>项目设置</button>
-            <button type="button" className="wb-button wb-new-thread" disabled={sending} onClick={() => setEditor({ kind: "thread", project })}>
+            <button type="button" className="wb-button" disabled={busy} onClick={() => setEditor({ kind: "project", project })}>项目设置</button>
+            <button type="button" className="wb-button wb-new-thread" disabled={busy} onClick={() => setEditor({ kind: "thread", project })}>
               <span aria-hidden="true">＋</span> 新建 Thread
             </button>
           </div>}
@@ -557,7 +597,7 @@ export default function Workbench() {
             <button type="button" className="wb-button" onClick={() => setLoadAttempt((value) => value + 1)}>重新加载</button>
           </div>
         ) : summary && project ? (
-          <ThreadPanel key={summary.id} summary={summary} project={project} onSendingChange={setSending} />
+          <ThreadPanel key={summary.id} summary={summary} project={project} onBusyChange={setBusy} />
         ) : !loading && (
           <div className="wb-overview">
             <div className="wb-thread-illustration" aria-hidden="true"><i /><i /><i /></div>
