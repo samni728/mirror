@@ -18,9 +18,9 @@ const { proxyChatGpt } = await import("../dist/proxy.js");
 test.describe("server / proxy-http", () => {
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
-function jwtWithExp(secondsFromNow) {
+function jwtWithExp(secondsFromNow, claims = {}) {
   const payload = Buffer.from(
-    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + secondsFromNow }),
+    JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) + secondsFromNow }),
   ).toString("base64url");
   return `header.${payload}.signature`;
 }
@@ -130,6 +130,60 @@ test("GET /api/auth/session mirrors upstream /me into a NextAuth-shaped session,
       assert.equal(state.sentJson.authProvider, "mirror-session-token");
     },
   ));
+
+test("browser bootstrap and auth session carry only the account identity claims in an unsigned token", async () => {
+  const auth = {
+    chatgpt_user_id: "user-1",
+    account_id: "workspace-1",
+    chatgpt_account_user_id: "workspace-user-1",
+    chatgpt_plan_type: "plus",
+    private_claim: "server-only-claim",
+  };
+  const token = jwtWithExp(3600, {
+    "https://api.openai.com/auth": auth,
+    "https://api.openai.com/profile": { email: "private@example.test" },
+    session_id: "server-session-id",
+  });
+
+  await withFetch(
+    fetchRouter([
+      ["/api/auth/session", () => Response.json({ accessToken: token })],
+      ["/backend-api/me", () => Response.json({ id: "user-1" })],
+      ["/settings/usage", () => new Response(
+        `<html><head></head><body>${token}</body></html>`,
+        { headers: { "content-type": "text/html" } },
+      )],
+    ]),
+    async () => {
+      useSession("usage-browser-identity");
+      const session = makeReply();
+      await proxyChatGpt(makeReq({ url: "/api/auth/session" }), session.reply);
+      const browserAccessToken = session.state.sentJson.accessToken;
+      const [header, payload, signature] = browserAccessToken.split(".");
+      assert.equal(JSON.parse(Buffer.from(header, "base64url")).alg, "none");
+      assert.equal(signature, "");
+      assert.deepEqual(JSON.parse(Buffer.from(payload, "base64url")), {
+        exp: 4102444800,
+        sub: "mirror-user",
+        "https://api.openai.com/auth": {
+          user_id: "user-1",
+          chatgpt_account_id: "workspace-1",
+          chatgpt_account_user_id: "workspace-user-1",
+          chatgpt_plan_type: "plus",
+        },
+      });
+
+      const page = makeReply();
+      await proxyChatGpt(makeReq({
+        url: "/settings/usage?tab=overview",
+        headers: { accept: "text/html" },
+      }), page.reply);
+      const html = page.writes.join("");
+      assert.ok(html.includes(browserAccessToken));
+      assert.ok(!html.includes(token));
+    },
+  );
+});
 
 test("GET /api/auth/session falls back to defaults when /me fails", () =>
   withFetch(

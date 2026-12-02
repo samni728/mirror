@@ -9,6 +9,11 @@
 
 const CHATGPT_WEB_HOSTS = String.raw`(?:[a-z0-9-]+\.)*chatgpt\.com|chat\.openai\.com`;
 
+// The Codex browser App Server is a different upstream from chatgpt.com
+// notifications. Route only its root WebSocket through this dedicated path.
+export const CODEX_CLOUD_WS_URL = "wss://codex-cloud-backend.chatgpt.com/";
+export const CODEX_CLOUD_WS_PATH = "/mirror/ws/codex-cloud";
+
 export function isRewritableContentType(contentType: string): boolean {
   const type = contentType.split(";", 1)[0]!.trim().toLowerCase();
   return (
@@ -38,6 +43,8 @@ export function rewriteChatGptUrls(input: string, proxyOrigin: string): string {
   const escapedWebSocketProxy = proxyWebSocketOrigin.replaceAll("/", "\\/");
 
   return input
+    .replace(/wss:\/\/codex-cloud-backend\.chatgpt\.com\/(?=["'`\s]|$)/g, proxyWebSocketOrigin + CODEX_CLOUD_WS_PATH)
+    .replace(/wss:(?:\\\/){2}codex-cloud-backend\.chatgpt\.com\\\/(?=["'`\s]|$)/g, escapedWebSocketProxy + CODEX_CLOUD_WS_PATH.replaceAll("/", "\\/"))
     .replace(new RegExp(`https://${CHATGPT_WEB_HOSTS}`, "gi"), proxyOrigin)
     .replace(new RegExp(`wss://${CHATGPT_WEB_HOSTS}`, "gi"), proxyWebSocketOrigin)
     .replace(

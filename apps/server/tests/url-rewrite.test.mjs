@@ -49,6 +49,20 @@ test("rewrites ChatGPT subdomains, legacy host, and websocket origins", () => {
   );
 });
 
+test("keeps the Codex browser App Server distinct from the ChatGPT websocket origin", () => {
+  const input = [
+    'new WebSocket("wss://codex-cloud-backend.chatgpt.com/")',
+    String.raw`{"socket":"wss:\/\/codex-cloud-backend.chatgpt.com\/"}`,
+    'new WebSocket("wss://chatgpt.com/p5/ws/user/example")',
+  ].join("\n");
+  const output = rewriteChatGptUrls(input, "https://mirror.example");
+  assert.equal(output, [
+    'new WebSocket("wss://mirror.example/mirror/ws/codex-cloud")',
+    String.raw`{"socket":"wss:\/\/mirror.example\/mirror\/ws\/codex-cloud"}`,
+    'new WebSocket("wss://mirror.example/p5/ws/user/example")',
+  ].join("\n"));
+});
+
 test("only buffers textual asset types for rewriting", () => {
   assert.equal(
     isRewritableContentType("application/javascript; charset=utf-8"),

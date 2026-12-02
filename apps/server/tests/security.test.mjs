@@ -95,3 +95,15 @@ test("project landing and conversation permalinks use the existing HTML bootstra
     assert.equal(mayBootstrapBrowser("GET", path, headers), false, path);
   }
 });
+
+
+test("Usage bookmarks bootstrap as browser pages and keep Usage APIs behind the control cookie", () => {
+  const headers = { accept: "text/html", "sec-fetch-site": "none" };
+  const usage = "/settings/usage";
+  assert.equal(mayBootstrapBrowser("GET", usage + "?tab=overview", headers), true);
+  assert.equal(mayBootstrapBrowser("GET", usage + "?tab=analytics", headers), true);
+  assert.equal(mayBootstrapBrowser("GET", usage, { accept: "application/json" }), false);
+  assert.equal(mayBootstrapBrowser("GET", usage, { ...headers, "sec-fetch-site": "cross-site" }), false);
+  assert.equal(mayBootstrapBrowser("GET", "/__codex-api/wham/usage", headers), false);
+  assert.equal(mayBootstrapBrowser("GET", usage + "/extra", headers), false);
+});

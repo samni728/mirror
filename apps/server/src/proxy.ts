@@ -6,7 +6,9 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import { getValidCredentials } from "./auth.js";
 import { getSession, setSessionAccountId } from "./store.js";
-import { isRewritableContentType, requestOrigin, rewriteChatGptUrls } from "./url-rewrite.js";
+import {
+  CODEX_CLOUD_WS_PATH, CODEX_CLOUD_WS_URL, isRewritableContentType, requestOrigin, rewriteChatGptUrls,
+} from "./url-rewrite.js";
 import { authorizedLocalRequest, isAllowedOrigin, isAllowedRequestHost } from "./security.js";
 
 // Datadog's Browser SDK is configured (on OpenAI's side, in their Datadog
@@ -47,9 +49,52 @@ const UPSTREAM = "https://chatgpt.com";
 // being different from a real browser's regardless of what this string says.
 const USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 const SEC_CH_UA = '"Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152"';
-// Syntactically valid, unsigned, non-secret JWT. The official client decodes
-// expiry/subject locally; the proxy always discards it before upstream calls.
-const BROWSER_TOKEN = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjQxMDI0NDQ4MDAsInN1YiI6Im1pcnJvci11c2VyIn0.";
+// The browser receives an unsigned placeholder. Upstream requests always use
+// the real credential held by the proxy.
+const BROWSER_TOKEN_HEADER = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+const BROWSER_TOKEN_PAYLOAD = { exp: 4_102_444_800, sub: "mirror-user" };
+const BROWSER_TOKEN = encodeBrowserToken(BROWSER_TOKEN_PAYLOAD);
+
+function encodeBrowserToken(payload: Record<string, unknown>): string {
+  return `${BROWSER_TOKEN_HEADER}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.`;
+}
+/**
+ * The web client checks the active account against these claims before it
+ * dispatches account-scoped requests. Derive them from the server's existing
+ * session and keep the signed credential and all other claims server-side.
+ */
+function browserToken(upstreamAccessToken: string): string {
+  const encodedPayload = upstreamAccessToken.split(".")[1];
+  if (!encodedPayload) return BROWSER_TOKEN;
+
+  try {
+    const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
+    const auth = payload?.["https://api.openai.com/auth"];
+    if (!auth || typeof auth !== "object") return BROWSER_TOKEN;
+
+    const identity = {
+      user_id: claimString(auth.user_id) ?? claimString(auth.chatgpt_user_id),
+      chatgpt_account_id: claimString(auth.chatgpt_account_id) ?? claimString(auth.account_id),
+      chatgpt_account_user_id: claimString(auth.chatgpt_account_user_id) ?? claimString(auth.account_user_id),
+      chatgpt_plan_type: claimString(auth.chatgpt_plan_type),
+    };
+    if (!Object.values(identity).some(Boolean)) return BROWSER_TOKEN;
+
+    return encodeBrowserToken({
+      ...BROWSER_TOKEN_PAYLOAD,
+      "https://api.openai.com/auth": identity,
+    });
+  } catch {
+    return BROWSER_TOKEN;
+  }
+}
+
+function claimString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+const CODEX_APP_PROTOCOL = "codex-app-server";
+const CODEX_BROWSER_PROTOCOL = "codex-client.browser";
 const websocketServer = new WebSocketServer({ noServer: true });
 const MAX_PENDING_WEBSOCKET_MESSAGES = 100;
 const MAX_PENDING_WEBSOCKET_BYTES = 1024 * 1024;
@@ -174,7 +219,7 @@ async function mirrorAuthSession(reply: FastifyReply): Promise<void> {
       image: null,
     },
     expires: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-    accessToken: BROWSER_TOKEN,
+    accessToken: browserToken(credentials.accessToken),
     authProvider: "mirror-session-token",
   });
 }
@@ -231,25 +276,44 @@ export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex
     return;
   }
   const url = req.url ?? "/";
-  const upstreamHeaders: Record<string, string> = {
-    "user-agent": USER_AGENT,
-    origin: UPSTREAM,
-  };
-  const session = getSession();
-  if (session) upstreamHeaders.cookie = `__Secure-next-auth.session-token=${session.sessionToken}`;
+  const isCodexCloud = url === CODEX_CLOUD_WS_PATH;
+  if (isCodexCloud) {
+    const offered = req.headers["sec-websocket-protocol"]?.split(",").map(value => value.trim());
+    if (offered?.[0] !== CODEX_APP_PROTOCOL || offered[1] !== CODEX_BROWSER_PROTOCOL) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      return;
+    }
+  }
+
+  let upstreamSocket: WebSocket;
   try {
     const credentials = await getValidCredentials();
-    upstreamHeaders.authorization = `Bearer ${credentials.accessToken}`;
-    upstreamHeaders["oai-device-id"] = credentials.deviceId;
-    const accountId = await resolveAccountId(credentials);
-    if (accountId) upstreamHeaders["chatgpt-account-id"] = accountId;
-  } catch (error) {
+    if (isCodexCloud) {
+      // The browser's third protocol carries Mirror's unsigned placeholder.
+      // Negotiate the real upstream bearer protocol entirely on the server.
+      upstreamSocket = new WebSocket(CODEX_CLOUD_WS_URL, [
+        CODEX_APP_PROTOCOL,
+        CODEX_BROWSER_PROTOCOL,
+        `openai-bearer.${credentials.accessToken}`,
+      ], { headers: { "user-agent": USER_AGENT, origin: UPSTREAM }, handshakeTimeout: 15_000 });
+    } else {
+      const headers: Record<string, string> = {
+        "user-agent": USER_AGENT,
+        origin: UPSTREAM,
+        authorization: `Bearer ${credentials.accessToken}`,
+        "oai-device-id": credentials.deviceId,
+      };
+      if (credentials.sessionToken) headers.cookie = `__Secure-next-auth.session-token=${credentials.sessionToken}`;
+      const accountId = await resolveAccountId(credentials);
+      if (accountId) headers["chatgpt-account-id"] = accountId;
+      upstreamSocket = new WebSocket(`${UPSTREAM.replace(/^https:/, "wss:")}${url}`, {
+        headers, handshakeTimeout: 15_000,
+      });
+    }
+  } catch {
     socket.destroy();
     return;
   }
-
-  const upstreamUrl = `${UPSTREAM.replace(/^https:/, "wss:")}${url}`;
-  const upstreamSocket = new WebSocket(upstreamUrl, { headers: upstreamHeaders, handshakeTimeout: 15_000 });
 
   upstreamSocket.on("error", () => socket.destroy());
   upstreamSocket.on("unexpected-response", () => socket.destroy());
@@ -475,7 +539,7 @@ export async function proxyChatGpt(req: FastifyRequest, reply: FastifyReply): Pr
     // dynamically constructed URLs that were not present in the HTML source.
     if (proxyOrigin) html = rewriteChatGptUrls(html, proxyOrigin);
     html = stripDatadogScripts(html);
-    if (htmlAccessToken) html = html.split(htmlAccessToken).join(BROWSER_TOKEN);
+    if (htmlAccessToken) html = html.split(htmlAccessToken).join(browserToken(htmlAccessToken));
     html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, (tag) => `${tag}${EARLY_PATCH}`) : `${EARLY_PATCH}${html}`;
     reply.raw.end(html);
     return;

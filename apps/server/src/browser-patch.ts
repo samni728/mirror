@@ -1,3 +1,5 @@
+import { CODEX_CLOUD_WS_PATH, CODEX_CLOUD_WS_URL } from "./url-rewrite.js";
+
 // Browser URL adaptation; no telemetry SDK is initialized here.
 export const EARLY_PATCH = `<script>(function(){
 function rel(u){
@@ -103,7 +105,11 @@ var WS=window.WebSocket;
 if(WS){
   var W2=function(url,protocols){
     try{
-      if(typeof url==="string")url=rel(url).replace(/^https:/,"wss:").replace(/^http:/,"ws:");
+      if(typeof url==="string"||url instanceof URL){
+        var target=String(url);
+        url=target===${JSON.stringify(CODEX_CLOUD_WS_URL)}?${JSON.stringify(CODEX_CLOUD_WS_PATH)}:rel(target);
+        url=url.replace(/^https:/,"wss:").replace(/^http:/,"ws:");
+      }
     }catch(e){}
     return protocols!==undefined?new WS(url,protocols):new WS(url);
   };

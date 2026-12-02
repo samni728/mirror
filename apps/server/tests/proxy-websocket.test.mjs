@@ -14,10 +14,11 @@ import test, { mock } from "node:test";
 // pipe: the pending-message queue, the open-flush, bidirectional forwarding,
 // and the close/error cascade between the two sockets.
 class FakeWebSocket extends EventEmitter {
-  constructor(url, opts) {
+  constructor(url, protocolsOrOptions, options) {
     super();
     this.url = url;
-    this.opts = opts;
+    this.opts = options ?? protocolsOrOptions;
+    this.protocols = Array.isArray(protocolsOrOptions) ? protocolsOrOptions : [];
     this.readyState = FakeWebSocket.CONNECTING;
     this.sent = [];
     this.closedWith = null;
@@ -147,6 +148,37 @@ test("destroys the socket when credentials cannot be minted, before ever touchin
   await proxy.proxyWebSocketUpgrade(req, socket, Buffer.alloc(0));
   assert.equal(socket.destroyed, true);
   assert.equal(socket.written.length, 0);
+  assert.equal(FakeWebSocket.instances.length, before);
+});
+
+test("the Codex cloud socket uses its own upstream and keeps the bearer protocol server-side", async () => {
+  store.saveVerifiedSession("browser-cloud-session", "cloud-account", "cloud-device");
+  const req = makeReq({ url: "/mirror/ws/codex-cloud" });
+  req.headers["sec-websocket-protocol"] = "codex-app-server, codex-client.browser, openai-bearer.browser-placeholder";
+  const socket = makeSocket();
+
+  await proxy.proxyWebSocketUpgrade(req, socket, Buffer.alloc(0));
+
+  assert.equal(socket.written.length, 0);
+  const upstream = FakeWebSocket.instances.at(-1);
+  assert.equal(upstream.url, "wss://codex-cloud-backend.chatgpt.com/");
+  assert.deepEqual(upstream.protocols.slice(0, 2), ["codex-app-server", "codex-client.browser"]);
+  assert.match(upstream.protocols[2], /^openai-bearer\.header\./);
+  assert.ok(!upstream.protocols.includes("openai-bearer.browser-placeholder"));
+  assert.equal(upstream.opts.headers.origin, "https://chatgpt.com");
+  assert.equal(upstream.opts.headers.cookie, undefined);
+  assert.equal(upstream.opts.headers.authorization, undefined);
+});
+
+test("the Codex cloud socket checks the browser protocol before dialing", async () => {
+  const req = makeReq({ url: "/mirror/ws/codex-cloud" });
+  req.headers["sec-websocket-protocol"] = "unexpected, codex-client.browser";
+  const socket = makeSocket();
+  const before = FakeWebSocket.instances.length;
+
+  await proxy.proxyWebSocketUpgrade(req, socket, Buffer.alloc(0));
+
+  assert.match(socket.written[0], /^HTTP\/1\.1 400 Bad Request/);
   assert.equal(FakeWebSocket.instances.length, before);
 });
 
