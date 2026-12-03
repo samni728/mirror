@@ -20,7 +20,7 @@ symlinkSync(dir, path.join(dir, "projects", "escape"));
 
 const store = await import("../dist/store.js");
 const { runChat } = await import("../dist/chat-service.js");
-const { workbenchNexusPrompt, workbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
+const { readWorkbenchNexusReceipts, workbenchNexusPrompt, workbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
 const { buildApp } = await import("../dist/index.js");
 const app = await buildApp();
 const headers = { host: "localhost", authorization: "Bearer workbench-key" };
@@ -190,30 +190,34 @@ test("handwritten NexusDock App links remain inert with a normalized URL", () =>
   assert.equal(workbenchNexusPrompt(link, false), "[ChatGPT App link]");
 });
 
-test("a repeated native tool call pairs with the explicit result parent", () => {
-  const bridge = "api_tool.call_tool";
-  const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/agentdock_context";
-  const message = (id, role, extra = {}) => ({
-    id, status: "finished_successfully", author: { role }, ...extra,
-  });
-  const call = (id) => message(id, "assistant", {
-    recipient: bridge, metadata: { turn_id: "one", connector_tool_payload: JSON.stringify({ path: resource }) },
-  });
-  const result = message("result", "tool", {
-    author: { role: "tool", name: bridge },
-    metadata: { turn_id: "one", invoked_resource: { app_name: "nexusdock", resource_uri: resource } },
-  });
-  const snapshot = {
-    mapping: {
-      user: { parent: "root", message: message("user", "user") },
-      initial: { parent: "user", message: call("initial") },
-      retry: { parent: "initial", message: call("retry") },
-      result: { parent: "retry", message: result },
-      reply: { parent: "result", message: message("reply", "assistant") },
-    },
-  };
-  const events = workbenchNexusTurnReceipts(snapshot, "reply", "user");
-  assert.deepEqual(events.map(e => e.raw), [{ callId: "retry", resultId: "result" }]);
+test("a repeated native tool call pairs with the explicit result parent", async (t) => {
+  for (const tool of ["agentdock_context", "task_manage"]) {
+    await t.test(tool, () => {
+      const bridge = "api_tool.call_tool";
+      const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/" + tool;
+      const message = (id, role, extra = {}) => ({
+        id, status: "finished_successfully", author: { role }, ...extra,
+      });
+      const call = (id) => message(id, "assistant", {
+        recipient: bridge, metadata: { turn_id: "one", connector_tool_payload: JSON.stringify({ path: resource }) },
+      });
+      const result = message("result", "tool", {
+        author: { role: "tool", name: bridge },
+        metadata: { turn_id: "one", invoked_resource: { app_name: "nexusdock", resource_uri: resource } },
+      });
+      const snapshot = {
+        mapping: {
+          user: { parent: "root", message: message("user", "user") },
+          initial: { parent: "user", message: call("initial") },
+          retry: { parent: "initial", message: call("retry") },
+          result: { parent: "retry", message: result },
+          reply: { parent: "result", message: message("reply", "assistant") },
+        },
+      };
+      const events = workbenchNexusTurnReceipts(snapshot, "reply", "user");
+      assert.deepEqual(readWorkbenchNexusReceipts(events), [{ tool, callId: "retry", resultId: "result" }]);
+    });
+  }
 });
 
 test("a completed chat is persisted before the optional native receipt lookup", async () => {

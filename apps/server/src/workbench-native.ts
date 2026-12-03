@@ -1,9 +1,8 @@
 import type { NormalizedConversationEvent } from "@mirror/protocol";
 
-const agentDockContext = "agentdock_context";
 const toolBridge = "api_tool.call_tool";
 const receiptStatus = "workbench_nexus_verified";
-const nexusContextResource = /^\/(nexusdock|asdk_app_[a-f0-9]{32})\/(link_[a-f0-9]{32}\/agentdock_context)$/i;
+const nexusReceiptResource = /^\/(nexusdock|asdk_app_[a-f0-9]{32})\/(link_[a-f0-9]{32}\/(agentdock_context|task_manage))$/i;
 const chatGptLink = /(?:https?:)?\/\/(?:www\.)?chatgpt\.com(?::\d+)?\/[^\s<>()\[\]"']*/gi;
 const nativeAppPath = /^\/apps\/(?:nexusdock|asdk_app_[a-f0-9]{32})(?:\/|$)/i;
 
@@ -23,8 +22,14 @@ export function workbenchNexusPrompt(prompt: string, selected: boolean): string 
   return selected ? "@nexusdock " + neutral : neutral;
 }
 
+type NativeReceiptTool = "agentdock_context" | "task_manage";
+
+function isNativeReceiptTool(name: unknown): name is NativeReceiptTool {
+  return name === "agentdock_context" || name === "task_manage";
+}
+
 interface NativeReceipt {
-  tool: typeof agentDockContext;
+  tool: NativeReceiptTool;
   callId: string;
   resultId: string;
 }
@@ -64,7 +69,7 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
       const code = record(message.content);
       const path = toolPath(metadata?.connector_tool_payload) ??
         (code?.content_type === "code" ? toolPath(code.text) : undefined);
-      if (typeof path !== "string" || !nexusContextResource.test(path)) continue;
+      if (typeof path !== "string" || !nexusReceiptResource.test(path)) continue;
       const key = turn + path.toLowerCase();
       const pending = calls.get(key) ?? [];
       pending.push(message.id);
@@ -73,8 +78,10 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
       const resource = record(metadata?.invoked_resource);
       if (resource?.app_name !== "nexusdock" || typeof resource.resource_uri !== "string") continue;
       const path = resource.resource_uri.toLowerCase();
-      const match = nexusContextResource.exec(path);
+      const match = nexusReceiptResource.exec(path);
       if (!match || !match[1].startsWith("asdk_app_")) continue;
+      const tool = match[3];
+      if (!isNativeReceiptTool(tool)) continue;
       const matching = [calls.get(turn + path), calls.get(turn + "/nexusdock/" + match[2])]
         .flatMap((ids) => ids?.map((id) => ({ id, ids })) ?? []);
       const call = matching.find(({ id }) => id === parent) ??
@@ -83,7 +90,7 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
       if (!call) continue;
       call.ids.splice(call.ids.indexOf(call.id), 1);
       receipts.push({
-        kind: "tool", name: agentDockContext, messageId: message.id, status: receiptStatus,
+        kind: "tool", name: tool, messageId: message.id, status: receiptStatus,
         raw: { callId: call.id, resultId: message.id }, displayHidden: true,
       });
     }
@@ -120,9 +127,9 @@ export function workbenchNexusTurnReceipts(
 
 export function readWorkbenchNexusReceipts(events: NormalizedConversationEvent[]): NativeReceipt[] {
   return events.flatMap((event) => {
-    if (event.kind !== "tool" || event.name !== agentDockContext || event.status !== receiptStatus) return [];
+    if (event.kind !== "tool" || !isNativeReceiptTool(event.name) || event.status !== receiptStatus) return [];
     const { callId, resultId } = event.raw;
     if (typeof callId !== "string" || typeof resultId !== "string") return [];
-    return [{ tool: agentDockContext, callId, resultId }];
+    return [{ tool: event.name, callId, resultId }];
   });
 }
