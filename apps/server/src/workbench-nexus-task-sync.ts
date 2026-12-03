@@ -17,7 +17,8 @@ const officialId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const projectName = z.string().min(1).max(120).refine((value) => value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value));
 const timestamp = z.string().datetime().regex(/^.{19}(?:\.\d{1,9})?Z$/);
-const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName, threadId: z.string().uuid().optional() }).strict();
+const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName,
+  threadId: z.string().uuid().optional(), localTaskId: z.string().uuid().optional() }).strict();
 const configSchema = z.object({
   url: z.string().min(1).max(2048), token: z.string().min(1).max(4096).optional(),
   oauthSessionFile: z.string().max(4096).refine(path.isAbsolute).optional(),
@@ -29,7 +30,7 @@ const configSchema = z.object({
   new Set(targets.map((entry) => `${entry.nodeId}/${entry.taskId}`)).size === targets.length
 ));
 
-type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string };
+type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string; localTaskId?: string };
 type TaskSyncConfig = { url: URL; accountId: string; credential: { kind: "static" | "oauth"; value: string }; targets: TaskTarget[] };
 
 function loadConfig(accountId: string): TaskSyncConfig | undefined {
@@ -161,10 +162,11 @@ export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeo
   const threads = new Map(projects.map((project) => [project.id, new Set(project.threads.map((thread) => thread.id))]));
   if (!config) return [];
   const targets = config.targets.filter((target) => threads.has(target.projectId));
-  const links = new Map(targets.map(({ projectId, taskId, threadId }) => [`${projectId}/${taskId}`, threadId]));
+  const links = new Map(targets.map((target) => [`${target.projectId}/${target.taskId}`, target]));
   return readObservations(config, targets).map((task) => {
-    const threadId = links.get(`${task.projectId}/${task.taskId}`);
-    return { ...task, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null };
+    const link = links.get(`${task.projectId}/${task.taskId}`);
+    const threadId = link?.threadId;
+    return { ...task, localTaskId: link?.localTaskId, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null };
   });
 }
 

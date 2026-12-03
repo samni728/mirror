@@ -19,13 +19,14 @@ type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
   coordination?: { threadId: string; title: string; nativePath: string } };
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
 type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
+  localTaskId?: string | null; dueDate?: string | null;
   status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepId?: string | null; stepStatus?: string | null;
   completedSteps: number; totalSteps: number;
   review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
   available: boolean; enabled: boolean; officialProjectVerified: boolean; };
 type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
 type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
-  progress: number | null; threadId?: string | null; official?: OfficialTask; updatedAt?: string; discussionPending?: boolean };
+  progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; updatedAt?: string; discussionPending?: boolean };
 type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed";
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: Array<{
@@ -58,7 +59,7 @@ function dateKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function inPeriod(task: Task, period: Period, today: Date): boolean {
+function inPeriod(task: Pick<BoardRow, "dueDate">, period: Period, today: Date): boolean {
   if (period === "all") return true;
   if (!task.dueDate) return false;
   if (period === "day") return task.dueDate === dateKey(today);
@@ -342,14 +343,13 @@ export default function ProjectBoard() {
   const project = snapshot?.projects.find((item) => item.id === selected);
   const today = new Date();
   const tasks = snapshot?.tasks ?? [];
-  const scheduled = tasks.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
-  const undated = tasks.filter((item) => !item.dueDate);
-  const officialProjects = new Set(official.map(({ projectId }) => projectId));
+  const linkedPlans = new Set(official.map(({ localTaskId }) => localTaskId));
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
   const rows: BoardRow[] = ([
     ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
-      progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null, official: task, updatedAt: task.updatedAt })),
-    ...tasks.filter((task) => !officialProjects.has(task.projectId)),
+      dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
+      official: task, updatedAt: task.updatedAt })),
+    ...tasks.filter((task) => !linkedPlans.has(task.id)),
   ] satisfies BoardRow[]).map((row) => {
     if (!row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
     const lastMessage = projects.get(row.projectId)?.threads.find((item) => item.id === row.threadId)?.lastUserMessageAt;
@@ -357,6 +357,8 @@ export default function ProjectBoard() {
     const saidAt = new Date(lastMessage);
     return { ...row, discussionPending: dateKey(saidAt) === dateKey(today) && saidAt <= today && saidAt.getTime() > Date.parse(row.updatedAt) };
   });
+  const scheduled = rows.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
+  const undated = rows.filter((item) => !item.dueDate);
   const selection = rows.filter((row) => (!selected || selected === row.projectId));
   const visible = selection.filter((row) => matchesFilter(row, filter, follow?.configured));
   const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow?.configured);

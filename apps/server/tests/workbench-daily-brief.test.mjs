@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,10 +9,55 @@ const dir = mkdtempSync(path.join(tmpdir(), "mirror-daily-brief-"));
 process.env.MIRROR_DATA_DIR = dir;
 process.env.MIRROR_BOARD_DAILY_TIMEZONE = "America/Los_Angeles";
 const store = await import("../dist/store.js");
-const { registerWorkbenchDailyBrief } = await import("../dist/workbench-daily-brief.js");
+const { projectDailyBrief, registerWorkbenchDailyBrief } = await import("../dist/workbench-daily-brief.js");
+const { readOfficialBoardTasks } = await import("../dist/project-board-nexus-evidence.js");
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 test.describe("server / daily workbench brief", () => {
+  test("reconciles a linked official Task and keeps other planning tasks in the same project", async () => {
+    const account = "linked-brief-owner";
+    const fields = { name: "Release", folder: "", model: "auto", instructions: "", memory: "" };
+    const project = store.createWorkbenchProject(account, fields);
+    const otherProject = store.createWorkbenchProject(account, { ...fields, name: "Other project" });
+    const thread = store.createWorkbenchThread(account, project.id, "Existing project review");
+    const unrelatedThread = store.createWorkbenchThread(account, otherProject.id, "Unrelated review");
+    const plan = store.saveWorkbenchBoardTask(account, { projectId: project.id, fields: {
+      title: "Local plan awaiting Nexus", state: "review", progress: 90, dueDate: "2026-12-04", threadId: thread.id,
+    } });
+    const separate = store.saveWorkbenchBoardTask(account, { projectId: project.id, fields: {
+      title: "Independent follow-up", state: "blocked", progress: 20, dueDate: "2026-12-02", threadId: thread.id,
+    } });
+    const foreign = store.saveWorkbenchBoardTask(account, { projectId: otherProject.id, fields: {
+      title: "Different project", state: "planned", progress: 0, dueDate: null, threadId: unrelatedThread.id,
+    } });
+    const file = path.join(dir, "official-linked.json");
+    const at = "2026-12-03T18:00:00Z";
+    const task = { title: "Official acceptance", status: "active", phase: "review", completedSteps: 3, totalSteps: 4,
+      review: "not_started", observedAt: at };
+    writeFileSync(file, JSON.stringify([{ accountId: account, projectId: project.id, tasks: [
+      { ...task, id: "tsk_1111111111111111", localTaskId: plan.id },
+      { ...task, id: "tsk_2222222222222222", title: "Unassigned official Task", phase: "execute", localTaskId: foreign.id, threadId: unrelatedThread.id },
+    ] }]), { mode: 0o600 });
+    process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = file;
+    try {
+      const board = store.getWorkbenchBoard(account);
+      const official = await readOfficialBoardTasks(account, board.projects, board.tasks);
+      assert.deepEqual(official.map(({ localTaskId, threadId }) => [localTaskId, threadId]), [
+        [plan.id, thread.id], [null, null],
+      ]);
+      const zone = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+      });
+      const report = projectDailyBrief(board, official, zone, new Date(at));
+      assert.deepEqual(report.attention.map(({ title }) => title).sort(), ["Independent follow-up", "Official acceptance"]);
+      assert.deepEqual(report.weekDue.map(({ id, title, threadId }) => [id, title, threadId]), [
+        [separate.id, "Independent follow-up", thread.id], ["tsk_1111111111111111", "Official acceptance", thread.id],
+      ]);
+    } finally {
+      delete process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+    }
+  });
+
   test("records one snapshot at 10 local time and only serves it to the same account", async (t) => {
     const before = Date.parse("2026-12-03T17:59:00Z");
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now: before });

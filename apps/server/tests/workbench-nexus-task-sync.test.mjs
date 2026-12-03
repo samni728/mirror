@@ -10,7 +10,7 @@ const file = path.join(temp, "nexus.json");
 process.env.MIRROR_DATA_DIR = path.join(temp, "db");
 delete process.env.MIRROR_WORKBENCH_ONLY;
 process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = file;
-const { createWorkbenchProject, createWorkbenchThread } = await import("../dist/store.js");
+const { createWorkbenchProject, createWorkbenchThread, saveWorkbenchBoardTask } = await import("../dist/store.js");
 const live = await import("../dist/workbench-nexus-task-sync.js");
 const { registerBoardNexusEvidence } = await import("../dist/project-board-nexus-evidence.js");
 const account = "live-official-account";
@@ -98,6 +98,12 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       writeConfig({ ...config, targets: [{ ...target, threadId: thread.id }] });
       const overview = "/api/workbench/board/official";
       assert.equal((await app.inject({ url: overview })).json().tasks[0].threadId, thread.id);
+      const plan = saveWorkbenchBoardTask(account, { projectId: project.id, fields: {
+        title: "Migration date", state: "planned", progress: 0, dueDate: "2026-12-04", threadId: thread.id,
+      } });
+      writeConfig({ ...config, targets: [{ ...target, localTaskId: plan.id }] });
+      const [linked] = (await app.inject({ url: overview })).json().tasks;
+      assert.deepEqual([linked.localTaskId, linked.threadId, linked.dueDate], [plan.id, thread.id, "2026-12-04"]);
       const setSelection = (enabled, tasks) => app.inject({ method: "PATCH", url: overview + "/follow", payload: { enabled, tasks } });
       const targetRef = { projectId: project.id, taskId: target.taskId };
       assert.equal((await setSelection(false, [targetRef, { ...targetRef, taskId: "tsk_0000000000000000" }])).statusCode, 404);

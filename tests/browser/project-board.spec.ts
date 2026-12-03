@@ -57,7 +57,7 @@ test("filters the overview and opts available official tasks in together", async
     }
     if (url.pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, intervalSeconds: 3600, tasks: [] } });
     if (url.pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [
-      { projectId: "project-a", taskId: "first", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
+      { projectId: "project-a", taskId: "first", localTaskId: "plan-check", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
         available: true, officialProjectVerified: true, enabled: saved.length > 0, threadId: "original-thread", updatedAt: checkpoint },
       { projectId: "project-a", taskId: "review", title: "等待验收", status: "active", phase: "final_review", completedSteps: 1, totalSteps: 2,
         review: "not_started", available: true, officialProjectVerified: true, enabled: false },
@@ -69,10 +69,15 @@ test("filters the overview and opts available official tasks in together", async
     return route.fulfill({ json: { projects: [
       { id: "project-a", name: "网站", threads: [{ id: "original-thread", title: "已有会话", lastUserMessageAt: discussion }] },
       { id: "project-b", name: "发布", threads: [] },
-    ], tasks: [], relations: [], coordination: { threadId: "shared-thread", title: "共享调度", nativePath: "/g/g-p-example/c/shared-chat" } } });
+    ], tasks: [
+      { id: "plan-check", projectId: "project-a", title: "原前端计划条目", progress: 1, state: "planned", threadId: "original-thread", updatedAt: checkpoint, dueDate: null },
+      { id: "independent", projectId: "project-a", title: "独立待验收项", progress: 95, state: "review", threadId: "original-thread", updatedAt: discussion, dueDate: null },
+    ], relations: [], coordination: { threadId: "shared-thread", title: "共享调度", nativePath: "/g/g-p-example/c/shared-chat" } } });
   });
   await page.goto("/mirror/project-board");
   await expect(page.getByText("检查前端")).toBeVisible();
+  await expect(page.getByText("独立待验收项", { exact: true })).toBeVisible();
+  await expect(page.getByText("原前端计划条目", { exact: true })).toHaveCount(0);
   await expect(page.getByText("完成发布")).toBeVisible();
   await expect(page.getByRole("link", { name: "打开调度对话" })).toHaveAttribute("href", "/g/g-p-example/c/shared-chat");
   await page.getByText("10:00 工作简报", { exact: true }).click();
@@ -83,8 +88,9 @@ test("filters the overview and opts available official tasks in together", async
   await page.getByRole("button", { name: "待授权 1" }).click();
   await expect(page.getByText("等待授权")).toBeVisible();
   await expect(page.getByText("检查前端")).toBeHidden();
-  await page.getByRole("button", { name: "待我处理 1" }).click();
+  await page.getByRole("button", { name: "待我处理 2" }).click();
   await expect(page.getByText("等待验收")).toBeVisible();
+  await expect(page.getByText("独立待验收项", { exact: true })).toBeVisible();
   await expect(page.getByText("检查前端")).toBeHidden();
   await page.getByRole("button", { name: "可交给 Agent 1" }).click();
   await expect(page.getByText("等待验收")).toBeHidden();

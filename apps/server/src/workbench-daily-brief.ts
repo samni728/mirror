@@ -38,21 +38,28 @@ export function projectDailyBrief(board: Board, official: OfficialTasks, clock: 
   const completed: BriefItem[] = [];
   const attention: BriefItem[] = [];
   const due: BriefItem[] = [];
-  const covered = new Set(official.map(({ projectId }) => projectId));
+  const linked = new Set(official.map(({ localTaskId }) => localTaskId));
   for (const { id, title, projectId, state: status, threadId, updatedAt, dueDate } of board.tasks) {
+    if (linked.has(id)) continue;
     const item = { id, title, projectId, status, threadId, dueDate };
     if (status !== "completed" && dueDate) due.push(item);
-    if (covered.has(projectId)) continue;
     if (status === "completed" && localDay(clock, new Date(updatedAt)).day === day) completed.push(item);
     if (status === "review" || status === "blocked") attention.push(item);
   }
   for (const task of official) {
-    const item = { id: task.taskId, title: task.title, projectId: task.projectId, status: task.status, threadId: task.threadId };
+    const item = { id: task.taskId, title: task.title, projectId: task.projectId, status: task.status,
+      threadId: task.threadId, dueDate: task.dueDate };
     const updatedAt = validDate(task.updatedAt);
-    if (task.review === "pass" && task.status === "completed" && updatedAt && localDay(clock, updatedAt).day === day) completed.push(item);
-    if (task.status === "completed" || task.status === "cancelled") continue;
+    if (task.review === "pass" && task.status === "completed") {
+      if (updatedAt && localDay(clock, updatedAt).day === day) completed.push(item);
+      continue;
+    }
+    if (task.status === "cancelled") continue;
+    if (task.dueDate) due.push(item);
     if (task.requiresApproval) attention.push({ ...item, status: "approval" });
-    else if (task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") attention.push({ ...item, status: "review" });
+    else if (task.status === "completed" || task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") {
+      attention.push({ ...item, status: "review" });
+    }
     else if (task.status === "blocked") attention.push(item);
   }
   due.sort((a, b) => a.dueDate!.localeCompare(b.dueDate!));
@@ -83,7 +90,7 @@ export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: ()
     running = true;
     try {
       const board = getWorkbenchBoard(account);
-      const official = await readOfficialBoardTasks(account, board.projects);
+      const official = await readOfficialBoardTasks(account, board.projects, board.tasks);
       if (closed || !getSession() || accountKey() !== account) return;
       saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, official, clock, now)));
     } finally {
