@@ -2,7 +2,7 @@ import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
-import { nexusBoardAuthorization, pendingBoardTaskAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
@@ -20,25 +20,28 @@ const summaryFields = z.object({
   stepTitle: z.string().min(1).max(200).optional(),
 });
 const validProgress = ({ completedSteps, totalSteps }: { completedSteps: number; totalSteps: number }) => completedSteps <= totalSteps;
+function projectSnapshotPhase<T extends Omit<z.infer<typeof summaryFields>, "id">>(task: T): T {
+  return nexusExecutionReadyForReview(task.status, task.phase, task.completedSteps, task.totalSteps) ? { ...task, phase: "review" } : task;
+}
 const taskEvidence = summaryFields.extend({
   nodeId: nodeId.optional(),
   localTaskId: z.string().uuid().optional(),
   threadId: z.string().uuid().optional(),
-}).refine(validProgress);
+}).refine(validProgress).transform(projectSnapshotPhase);
 const source = z.object({
   nodeId,
   name: z.string().min(1).max(120),
   state: z.enum(["read", "offline", "unavailable"]),
   observedAt: z.string().datetime(),
   limitReached: z.boolean(),
-  tasks: z.array(summaryFields.refine(validProgress)).max(100),
+  tasks: z.array(summaryFields.refine(validProgress).transform(projectSnapshotPhase)).max(100),
 }).refine(({ state, tasks }) => state === "read" || tasks.length === 0);
 const projectedProject = z.object({ accountId: z.string().min(1), projectId: z.string().uuid(), tasks: z.array(taskEvidence).max(30) });
 const inventory = z.object({ accountId: z.string().min(1), projectId: z.null(), sources: z.array(source).max(40) });
 const evidenceFile = z.array(z.union([projectedProject, inventory])).max(101);
 const inventoryTask = summaryFields.omit({ id: true }).extend({
   taskId, nodeId, nodeName: z.string().min(1).max(120),
-}).refine(validProgress);
+}).refine(validProgress).transform(projectSnapshotPhase);
 
 async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
   const filename = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE?.trim();
@@ -148,7 +151,7 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
     const completed = candidate.status === "completed" && candidate.review === "pass" &&
       candidate.totalSteps > 0 && candidate.completedSteps === candidate.totalSteps;
     const state = completed ? "completed" : candidate.status === "blocked" ? "blocked" :
-      candidate.status === "active" ? "in_progress" : "review";
+      candidate.status === "active" && candidate.phase !== "review" ? "in_progress" : "review";
     return assignWorkbenchNexusTask(accountId, input.projectId, input, {
       fields: { title: candidate.title, state,
         progress: candidate.totalSteps ? Math.floor(candidate.completedSteps * 100 / candidate.totalSteps) : 0 },

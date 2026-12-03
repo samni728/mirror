@@ -73,18 +73,22 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       completedSteps: 1, totalSteps: 1, review: "pass", observedAt: upstreamAt };
     const task = { id: taskId, title: "Blocked outside the project board", status: "blocked",
       completedSteps: 2, totalSteps: 4, review: "unknown", observedAt: upstreamAt, stepTitle: "Confirm owner" };
+    const awaiting = { ...task, id: "tsk_1515151515151515", title: "Awaiting review outside the project board",
+      status: "active", phase: "execute", completedSteps: 4 };
     const source = (id, name, tasks) => ({ nodeId: id, name, observedAt: upstreamAt, state: "read", limitReached: true, tasks });
     writeFileSync(inventory, JSON.stringify([
       { accountId: account, projectId: project.id, tasks: [{ ...reviewed, nodeId }] },
-      { accountId: account, projectId: null, sources: [source(nodeId, "Mac fixture", [task, reviewed]), source(otherNode, "Linux fixture", [{ ...task, title: "Different task on another node" }])] },
+      { accountId: account, projectId: null, sources: [source(nodeId, "Mac fixture", [task, reviewed, awaiting]), source(otherNode, "Linux fixture", [{ ...task, title: "Different task on another node" }])] },
       { accountId: "other-inventory-account", projectId: null, sources: [source(otherNode, "Other account", [{ ...task, title: "Outside account" }])] },
     ]), { mode: 0o600 });
     const overview = "/api/workbench/board/official";
     process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = inventory;
     try {
       const initial = (await app.inject({ url: overview })).json();
-      assert.deepEqual(initial.unassigned.map(({ nodeId, taskId }) => [nodeId, taskId]), [[nodeId, taskId], [otherNode, taskId]]);
+      assert.deepEqual(initial.unassigned.map(({ nodeId, taskId }) => [nodeId, taskId]), [[nodeId, taskId], [nodeId, awaiting.id], [otherNode, taskId]]);
       assert.equal(initial.unassigned[0].stepTitle, "Confirm owner");
+      assert.equal(initial.unassigned[1].phase, "review");
+      assert.equal(initial.unassigned[1].observedAt, upstreamAt);
       assert.equal(initial.tasks.length, 1);
       assert.equal(initial.inventorySources.length, 2);
       assert(!JSON.stringify(initial).includes("Outside account"));
@@ -94,8 +98,14 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       const saves = await Promise.all([assign(payload), assign(payload)]);
       assert(saves.every(({ statusCode }) => statusCode === 200));
       assert.deepEqual(saves[0].json(), saves[1].json());
+      const assignedReview = await assign({ nodeId, taskId: awaiting.id, projectId: project.id });
+      assert.equal(assignedReview.statusCode, 200);
+      assert.equal(assignedReview.json().state, "review");
       const final = (await app.inject({ url: overview })).json();
       assert.deepEqual(final.unassigned.map(x => x.nodeId), [otherNode]);
+      const pendingReview = final.tasks.find(x => x.taskId === awaiting.id);
+      assert.equal(pendingReview.phase, "review");
+      assert.equal(pendingReview.available, false);
       const linked = final.tasks.find(x => x.taskId === taskId);
       assert.equal(linked.localTaskId, saves[0].json().id);
       assert.equal(linked.projectId, project.id);
@@ -301,6 +311,29 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       stop?.();
       restore();
       writeConfig();
+    }
+  });
+
+  test("the last AgentDock checkpoint moves an active task to review before official closeout", async () => {
+    const updatedAt = "2026-12-03T10:30:06Z";
+    const restore = installMcp(() => official({ updated_at: updatedAt, steps: [
+      { id: "plan", phase: "execute", status: "completed" },
+      { id: "follow", phase: "execute", status: "completed" },
+    ] }));
+    const stop = live.startNexusTaskSync(() => account);
+    try {
+      await waitFor(({ tasks }) => tasks[0]?.updatedAt === updatedAt);
+      const board = (await app.inject({ url: "/api/workbench/board/official" })).json();
+      const task = board.tasks.find(({ taskId }) => taskId === target.taskId);
+      assert.equal(task.status, "active");
+      assert.equal(task.phase, "review");
+      assert.equal(task.progress, 100);
+      assert.equal(task.stepId, null);
+      assert.equal(task.review, "unknown");
+      assert.equal((await update(true)).json().reason, "checkpoint_unavailable");
+    } finally {
+      stop();
+      restore();
     }
   });
 });

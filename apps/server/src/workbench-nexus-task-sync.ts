@@ -158,6 +158,11 @@ const officialTask = z.object({
   }),
 });
 
+export function nexusExecutionReadyForReview(status: string, phase: string | undefined, completedSteps: number, totalSteps: number): boolean {
+  // AgentDock can retain active/execute after the last execution checkpoint.
+  return status === "active" && phase === "execute" && totalSteps > 0 && completedSteps === totalSteps;
+}
+
 function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): LiveNexusTaskEvidence | undefined {
   const parsed = officialTask.safeParse(value);
   if (!parsed.success) return;
@@ -173,10 +178,12 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
 
   const totalSteps = task.steps.length;
   const completedSteps = task.steps.filter((step) => step.status === "completed").length;
+  const allStepsCompleted = totalSteps > 0 && completedSteps === totalSteps;
   const review = task.final_review?.status ?? "unknown";
   const accepted = review === "pass" && (task.review_status === undefined || task.review_status === "pass") &&
-    !task.final_review?.missing_checks?.length && totalSteps > 0 && completedSteps === totalSteps;
-  const awaitingReview = task.status === "completed" && !accepted;
+    !task.final_review?.missing_checks?.length && allStepsCompleted;
+  const unverifiedCloseout = task.status === "completed" && !accepted;
+  const awaitingReview = unverifiedCloseout || nexusExecutionReadyForReview(task.status, task.phase, completedSteps, totalSteps);
   let step: z.infer<typeof officialStep> | undefined;
   if (task.status === "active" && task.phase === "execute") {
     const unfinished = task.steps.filter((candidate) => candidate.status !== "completed" && candidate.status !== "skipped");
@@ -186,7 +193,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
       (running.length === 0 || (running.length === 1 && running[0] === first))) step = first;
   }
   return {
-    title: task.title, status: awaitingReview ? "unknown" : task.status, phase: awaitingReview ? "review" : task.phase,
+    title: task.title, status: unverifiedCloseout ? "unknown" : task.status, phase: awaitingReview ? "review" : task.phase,
     stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: step?.updated_at ?? task.updated_at,
     checkpointAt: step?.updated_at ?? task.updated_at,
     requiresApproval: task.approval_required === true || task.current_step?.approval_required === true,
