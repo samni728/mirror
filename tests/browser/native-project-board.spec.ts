@@ -2,6 +2,55 @@ import { expect, test } from "@playwright/test";
 import { injectionCss, injectionJs } from "../../apps/server/dist/mirror-controls.js";
 
 test.describe("browser / native ChatGPT project board", () => {
+  test("keeps the selected Project and existing Thread when ChatGPT replaces its main surface", async ({ page }) => {
+    await page.route("**/h200-native-refresh", (route) => route.fulfill({ contentType: "text/html", body: `
+      <!doctype html><html><body style="margin:0">
+        <aside id="app-shell-sidebar" style="position:fixed;inset:0 auto 0 0;width:230px">
+          <nav data-app-navigation-rail><div data-appearance><button data-sidebar-destination="home">Home</button></div></nav>
+        </aside>
+        <main data-app-shell-main-surface style="margin-inline-start:230px">
+          <div data-app-shell-main-content-layout style="height:660px"><p>ChatGPT</p></div>
+        </main>
+      </body></html>` }));
+    const thread = { id: "original-thread", title: "共享任务跟进", mode: "chat" };
+    const project = { id: "native-project", name: "Task", threads: [thread], repository: null };
+    await page.route("**/api/workbench/**", (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname.endsWith("/board")) return route.fulfill({ json: { projects: [project], tasks: [], relations: [] } });
+      if (pathname.endsWith("/projects")) return route.fulfill({ json: { projects: [project], folderEnabled: false } });
+      if (pathname.endsWith("/threads/original-thread")) {
+        return route.fulfill({ json: { thread: { ...thread, projectId: project.id }, model: "auto", messages: [] } });
+      }
+      return route.fulfill({ status: 404, json: { error: "Not found" } });
+    });
+    await page.goto("/h200-native-refresh");
+    await page.addStyleTag({ content: injectionCss });
+    await page.addScriptTag({ content: injectionJs });
+    await page.getByRole("button", { name: "项目进度" }).click();
+    const frame = page.frameLocator('iframe[title="项目进度"]');
+    await frame.getByRole("button", { name: "查看 Task" }).click();
+    const saved = frame.getByRole("link", { name: thread.title, exact: true });
+    const destination = "/mirror/workbench?thread=original-thread&embedded=1";
+    await expect(saved).toHaveAttribute("href", destination);
+
+    async function replaceMain(width: number) {
+      await page.evaluate((left) => {
+        const main = document.querySelector("[data-app-shell-main-surface]")!;
+        main.outerHTML = `<main data-app-shell-main-surface style="margin-inline-start:${left}px">
+          <div data-app-shell-main-content-layout style="height:650px"><p>ChatGPT 更新后的内容</p></div></main>`;
+      }, width);
+    }
+    await replaceMain(248);
+    await expect(saved).toBeVisible();
+    await expect.poll(async () => (await page.locator('iframe[title="项目进度"]').boundingBox())?.x).toBe(248);
+    await saved.click();
+    await expect(frame.getByRole("heading", { name: thread.title, exact: true })).toBeVisible();
+    await replaceMain(264);
+    await expect.poll(async () => (await page.locator('iframe[title="项目进度"]').boundingBox())?.x).toBe(264);
+    await expect(frame.getByRole("heading", { name: thread.title, exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/\/h200-native-refresh$/);
+  });
+
   test("opens the board in the native center, keeps ChatGPT navigation, and restores a draft", async ({ page }) => {
     await page.route("**/h200-native-fixture", (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: `
       <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>
@@ -33,11 +82,13 @@ test.describe("browser / native ChatGPT project board", () => {
     await expect(page).toHaveURL(/\/h200-native-fixture$/);
     await expect(page.getByRole("link", { name: "原来的 ChatGPT 会话" })).toBeVisible();
     const center = page.locator("[data-app-shell-main-content-layout]");
-    const frame = center.frameLocator('iframe[title="项目进度"]');
+    const panelFrame = page.locator('iframe[title="项目进度"]');
+    const frame = page.frameLocator('iframe[title="项目进度"]');
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
     await expect(frame.getByRole("navigation", { name: "Mirror" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "返回 ChatGPT" })).toHaveCount(0);
     await expect(nativeModes).toBeHidden();
+    expect(await panelFrame.boundingBox()).toEqual(await center.boundingBox());
     await page.getByRole("link", { name: "原来的 ChatGPT 会话" }).click();
     await expect(entry).toHaveAttribute("aria-expanded", "false");
     await expect(nativeModes.getByRole("button", { name: "Work" })).toBeVisible();

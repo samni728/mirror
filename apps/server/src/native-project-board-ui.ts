@@ -6,8 +6,7 @@ export const nativeProjectBoardCss = `
 .mirror-project-rail-icon i{display:block;border:1.3px solid currentColor;border-radius:1.5px}
 .mirror-project-rail-icon i:last-child{background:currentColor}
 [data-mirror-project-board-open] :is([data-app-shell-titlebar],[data-app-shell-main-titlebar]){display:none!important}
-.mirror-native-board-position{position:relative!important}
-#mirror-native-board{position:absolute;z-index:45;inset:0;min-width:0;min-height:0;background:var(--main-surface-primary,#fafafa);color:var(--text-primary,#222)}
+#mirror-native-board{position:fixed;z-index:45;min-width:0;min-height:0;background:var(--main-surface-primary,#fafafa);color:var(--text-primary,#222)}
 #mirror-native-board[hidden]{display:none!important}
 #mirror-native-board iframe{border:0;width:100%;height:100%;min-height:0;background:transparent;display:block}
 `;
@@ -39,6 +38,7 @@ export const nativeProjectBoardJs = String.raw`
   let open = false;
   let pending = false;
   const suppressed = new Map();
+  const centerSize = new ResizeObserver(scheduleRender);
 
   function makePanel() {
     const section = document.createElement('section');
@@ -60,6 +60,14 @@ export const nativeProjectBoardJs = String.raw`
     suppressed.clear();
   }
 
+  function releaseCenter() {
+    clearSuppressed();
+    main?.removeAttribute('data-mirror-project-board-open');
+    centerSize.disconnect();
+    main = null;
+    center = null;
+  }
+
   function render() {
     const rail = document.querySelector(railSelector) ?? document.querySelector('#stage-sidebar-tiny-bar nav');
     if (rail && entry.parentElement !== rail) {
@@ -72,23 +80,29 @@ export const nativeProjectBoardJs = String.raw`
     if (!open) return;
     const nextMain = document.querySelector(mainSelector) ?? document.querySelector('main#main, main');
     const next = nextMain?.querySelector('[data-app-shell-main-content-layout]') ?? nextMain;
-    if (!next) return;
-    if (main !== nextMain) {
-      main?.removeAttribute('data-mirror-project-board-open');
+    if (!next) {
+      releaseCenter();
+      if (panel) panel.hidden = true;
+      return;
+    }
+    if (next !== center || main !== nextMain) {
+      releaseCenter();
       main = nextMain;
-    }
-    main.setAttribute('data-mirror-project-board-open', '');
-    if (next !== center) {
-      clearSuppressed();
-      center?.classList.remove('mirror-native-board-position');
       center = next;
-      if (getComputedStyle(center).position === 'static') center.classList.add('mirror-native-board-position');
+      main.setAttribute('data-mirror-project-board-open', '');
+      centerSize.observe(center);
     }
-    panel ??= makePanel();
-    if (panel.parentElement !== center) center.append(panel);
-    panel.hidden = false;
+    // Moving an iframe to a replacement ChatGPT surface reloads its document.
+    // Keep the frame attached to the stable page and follow the native surface.
+    if (!panel) {
+      panel = makePanel();
+      document.body.append(panel);
+    }
+    const { left, top, width, height } = center.getBoundingClientRect();
+    Object.assign(panel.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' });
+    panel.hidden = width === 0 || height === 0;
     for (const sibling of center.children) {
-      if (sibling === panel || suppressed.has(sibling)) continue;
+      if (suppressed.has(sibling)) continue;
       suppressed.set(sibling, { inert: sibling.hasAttribute('inert'), aria: sibling.getAttribute('aria-hidden') });
       sibling.setAttribute('inert', '');
       sibling.setAttribute('aria-hidden', 'true');
@@ -111,8 +125,7 @@ export const nativeProjectBoardJs = String.raw`
   function closeBoard(restoreFocus) {
     if (!open) return;
     open = false;
-    clearSuppressed();
-    main?.removeAttribute('data-mirror-project-board-open');
+    releaseCenter();
     if (panel) panel.hidden = true;
     entry.setAttribute('aria-expanded', 'false');
     if (restoreFocus && entry.isConnected) entry.focus();
@@ -125,6 +138,8 @@ export const nativeProjectBoardJs = String.raw`
     showBoard();
   });
   window.addEventListener('mirror:show-project-board', () => { if (!open) showBoard(); });
+  window.addEventListener('resize', scheduleRender);
+  window.addEventListener('scroll', scheduleRender, true);
   window.addEventListener('popstate', () => closeBoard(false));
   document.addEventListener('click', (event) => {
     const target = event.target;
