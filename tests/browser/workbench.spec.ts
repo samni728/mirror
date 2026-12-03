@@ -115,6 +115,41 @@ async function stubWorkbench(
 }
 
 test.describe("browser / workbench", () => {
+  test("links a native Project chat and retains the Project conversation path after reload", async ({ page }) => {
+    const projectId = "g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const project = {
+      id: "project-a", name: "原生项目", instructions: "", memory: "", model: "auto", folder: "",
+      upstreamProjectId: projectId, threads: [{ id: "thread-a", title: "原生会话" }],
+    };
+    let attached = false;
+    await page.route("**/api/workbench/**", async (route) => {
+      const request = route.request();
+      if (request.url().endsWith("/projects")) return route.fulfill({ json: { projects: [project], folderEnabled: false } });
+      if (request.url().endsWith("/bind")) {
+        expect(request.postDataJSON()).toEqual({ upstreamConversationId: "verified" });
+        attached = true;
+      }
+      if (request.url().endsWith("/threads/thread-a") || request.url().endsWith("/bind")) {
+        return route.fulfill({ json: {
+          thread: { ...project.threads[0], projectId: project.id }, model: "auto", messages: [], imported: 0,
+          upstreamProjectId: projectId, upstreamProjectMembership: attached ? "verified" : "unverified",
+          upstreamConversationId: attached ? "verified" : null,
+          nativeProjectUrl: `https://chatgpt.com/g/${projectId}/project`,
+          nativeChatUrl: attached ? `https://chatgpt.com/g/${projectId}/c/verified` : "/",
+        } });
+      }
+      return route.fulfill({ status: 404 });
+    });
+
+    await page.goto("/mirror/workbench?thread=thread-a");
+    await expect(page.getByRole("link", { name: "打开 ChatGPT Project" })).toHaveAttribute("href", `https://chatgpt.com/g/${projectId}/project`);
+    await page.getByLabel("ChatGPT 会话 ID").fill("verified");
+    await page.getByRole("button", { name: "验证并关联" }).click();
+    await expect(page.getByText("已关联 ChatGPT 会话。")).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole("link", { name: "在 ChatGPT 使用 NexusDock App" })).toHaveAttribute("href", `https://chatgpt.com/g/${projectId}/c/verified`);
+  });
+
   test("creates and resumes a project thread with explicit context selection", async ({ page }) => {
     let releaseTranscript!: () => void;
     const delayFirstTranscript = new Promise<void>((resolve) => {

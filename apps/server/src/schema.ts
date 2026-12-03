@@ -78,6 +78,13 @@ const migrations = [
       CREATE INDEX workbench_threads_project_idx ON workbench_threads(project_id);
     `);
   },
+  function workbenchProjectBinding(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_projects ADD COLUMN upstream_project_id TEXT;
+      ALTER TABLE workbench_projects ADD COLUMN require_project_only_memory INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE workbench_threads ADD COLUMN verified_project_id TEXT;
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

@@ -1,4 +1,5 @@
 import { workbenchNexusTurnReceipts } from "./workbench-native.js";
+import { assertProjectMembership, nativeConversationId, projectConflict, readNativeProject, requireNativeProject } from "./workbench-project.js";
 import { abortable, turnDeadline } from "./deadlines.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,6 +20,9 @@ import {
   getConversation,
   getSession,
   appendRemoteConversation,
+  getWorkbenchConversationProject,
+  listWorkbenchConversationIds,
+  setWorkbenchVerifiedProject,
   updateConversation,
   updateMessage,
   deleteConversation,
@@ -148,6 +152,8 @@ export async function runChat(
       { statusCode: 409 },
     );
 
+  const project = transient ? undefined : getWorkbenchConversationProject(conversation.accountId, conversation.id);
+  const projectId = project?.upstreamProjectId;
   const controller = linkedAbortController(opts.signal);
   const deadline = turnDeadline(controller);
   activeTurns.set(conversation.id, controller);
@@ -155,7 +161,7 @@ export async function runChat(
   const recordMessage: typeof addMessage = (input) => transient
     ? { ...input, id: input.id ?? randomUUID(), createdAt: new Date().toISOString() }
     : addMessage(input);
-  const user = recordMessage({
+  const startMessages = () => [recordMessage({
     conversationId: conversation.id,
     upstreamNodeId: null,
     role: "user",
@@ -163,19 +169,20 @@ export async function runChat(
     status: "done",
     events: [],
     attachments: opts.attachments,
-  });
-  const assistant = recordMessage({
+  }), recordMessage({
     conversationId: conversation.id,
     upstreamNodeId: null,
     role: "assistant",
     content: "",
     status: "streaming",
     events: [],
-  });
+  })] as const;
+  let messages = projectId ? undefined : startMessages();
 
   let fullText = "";
   const events: NormalizedConversationEvent[] = [];
   let outcome: Awaited<ReturnType<typeof runChat>>;
+  let committed = false;
   try {
     const creds = await abortable(getValidCredentials(), controller.signal);
     assertSessionRevision(revision);
@@ -183,13 +190,25 @@ export async function runChat(
     await abortable(client.fetchMe(controller.signal).catch(() => undefined), controller.signal);
     controller.signal.throwIfAborted();
 
+    if (projectId && project) {
+      await abortable(requireNativeProject(client, projectId, project.requireProjectOnlyMemory, controller.signal), controller.signal);
+      if (conversation.conversationId) {
+        const snapshot = await abortable(client.fetchConversation(conversation.conversationId, controller.signal), controller.signal);
+        assertSessionRevision(revision);
+        verifyWorkbenchMembership(conversation.id, snapshot, projectId, conversation.conversationId);
+        if (snapshot.current_node !== conversation.currentNodeId) {
+          throw projectConflict("This ChatGPT conversation changed. Synchronize the Thread before sending another message.");
+        }
+      }
+    }
+
     let init: ConversationInitResult | null = null;
-    if (!conversation.initialized) {
+    if (!conversation.initialized || (projectId && !conversation.conversationId)) {
       init = await abortable(client.initConversation(
         {
           timezone: opts.timezone ?? "UTC",
           timezoneOffsetMin: opts.timezoneOffsetMin ?? 0,
-          gizmoId: conversation.gizmoId,
+          gizmoId: projectId ?? conversation.gizmoId,
           requestedModel:
             conversation.model === "auto" ? null : conversation.model,
           conversationId: conversation.conversationId,
@@ -197,6 +216,24 @@ export async function runChat(
         },
         controller.signal,
       ), controller.signal);
+      if (projectId && ((init.raw.gizmo_id !== undefined && init.raw.gizmo_id !== projectId) ||
+        (conversation.conversationId && init.raw.conversation_id != null && init.raw.conversation_id !== conversation.conversationId))) {
+        throw projectConflict("ChatGPT initialized a different Project or conversation. The Thread was kept unchanged.");
+      }
+      if (projectId && !conversation.conversationId) {
+        const id = init.raw.conversation_id;
+        if (typeof id !== "string" || !nativeConversationId.test(id)) {
+          throw projectConflict("ChatGPT did not allocate an empty Project conversation. Open the native Project, start a chat, and link it to this Thread.");
+        }
+        const snapshot = await abortable(client.fetchConversation(id, controller.signal), controller.signal);
+        assertSessionRevision(revision);
+        assertProjectMembership(snapshot, projectId, id);
+        appendRemoteConversation(conversation, snapshot, { id: projectId, attachConversationId: id });
+        const binding = getConversation(conversation.id)!;
+        conversation.conversationId = binding.conversationId;
+        conversation.currentNodeId = binding.currentNodeId;
+      }
+      if (projectId) conversation.gizmoId = projectId;
       if (conversation.model === "auto") {
         conversation.model =
           init.defaultModelSlug ??
@@ -213,6 +250,8 @@ export async function runChat(
       if (!transient) updateConversation(conversation);
     }
 
+    messages ??= startMessages();
+    const [user, assistant] = messages;
     const gizmoPayload =
       conversation.gizmoId && !conversation.conversationId
         ? await abortable(client
@@ -224,7 +263,7 @@ export async function runChat(
       model: conversation.model,
       conversationId: conversation.conversationId,
       parentMessageId: conversation.currentNodeId,
-      gizmoId: conversation.gizmoId,
+      gizmoId: projectId ?? conversation.gizmoId,
       gizmoPayload,
       timezone: opts.timezone,
       timezoneOffsetMin: opts.timezoneOffsetMin,
@@ -236,18 +275,24 @@ export async function runChat(
         controller.signal.throwIfAborted();
         deadline.touch();
         fullText = full;
-        opts.onDelta?.(delta, full);
+        if (!projectId) opts.onDelta?.(delta, full);
       },
       onEvent: (event) => {
         controller.signal.throwIfAborted();
         deadline.touch();
         events.push(event);
-        opts.onEvent?.(event);
+        if (!projectId) opts.onEvent?.(event);
       },
     }), controller.signal);
 
     controller.signal.throwIfAborted();
     assertSessionRevision(revision);
+    if (projectId && conversation.conversationId !== result.conversationId) {
+      fullText = "";
+      events.length = 0;
+      throw projectConflict("ChatGPT returned a different conversation. The Thread’s original link was retained.");
+    }
+    if (projectId) conversation.gizmoId = projectId;
     conversation.conversationId = result.conversationId;
     if (result.messageId) conversation.currentNodeId = result.messageId;
     if (!transient) updateConversation(conversation);
@@ -259,11 +304,12 @@ export async function runChat(
       result.messageId,
       events,
     );
+    committed = true;
     if (!transient && opts.useNexusDock && result.conversationId && result.messageId) {
       // Persist the completed turn before waiting for the optional proof.
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
       const snapshot = await abortable(client.fetchConversation(result.conversationId, signal), signal).catch(() => null);
-      if (snapshot && getSessionRevision() === revision) {
+      if (snapshot && getSessionRevision() === revision && (!projectId || snapshot.gizmo_id === projectId)) {
         const receipts = workbenchNexusTurnReceipts(snapshot, result.messageId, result.userMessageId);
         if (receipts.length) updateMessage(assistant.id, result.text || fullText, result.status ?? "done", result.messageId, [...events, ...receipts]);
       }
@@ -273,17 +319,21 @@ export async function runChat(
       result,
       storedAssistantMessageId: assistant.id,
     };
+    if (projectId) {
+      for (const event of events) opts.onEvent?.(event);
+      if (fullText) opts.onDelta?.(fullText, fullText);
+    }
   } catch (error) {
     const message =
       error instanceof Error && error.name === "AbortError"
         ? "Generation stopped"
         : "Generation failed";
-    if (!transient) updateMessage(
-      assistant.id,
-      fullText,
+    if (!transient && messages && !committed) updateMessage(
+      messages[1].id,
+      projectId ? "" : fullText,
       message === "Generation stopped" ? "stopped" : "error",
       null,
-      events,
+      projectId ? [] : events,
     );
     throw error;
   } finally {
@@ -301,17 +351,53 @@ export function stopConversation(id: string): boolean {
   return true;
 }
 
-export async function syncWebConversation(id: string, accountId: string): Promise<number> {
+function assertWorkbenchIdle(id: string): void {
+  if (activeTurns.has(id) || synchronizing.has(id) || conversationLocks.has(id)) {
+    throw projectConflict("This conversation already has an active operation");
+  }
+}
+
+export function assertWorkbenchProjectIdle(accountId: string, projectId: string): void {
+  listWorkbenchConversationIds(accountId, projectId).forEach(assertWorkbenchIdle);
+}
+
+export async function inspectWorkbenchNativeProject(id: string, accountId: string) {
+  const revision = getSessionRevision();
+  const signal = AbortSignal.timeout(20_000);
+  const credentials = await abortable(getValidCredentials(), signal);
+  assertSessionRevision(revision);
+  if ((getSession()?.accountId ?? "default") !== accountId) throw projectConflict("The ChatGPT session changed");
+  const mode = await abortable(readNativeProject(new ChatGptBackendClient(credentials), id, signal), signal);
+  assertSessionRevision(revision);
+  return mode;
+}
+
+function verifyWorkbenchMembership(id: string, snapshot: Record<string, unknown>, projectId: string, upstreamId: string): void {
+  try {
+    assertProjectMembership(snapshot, projectId, upstreamId);
+  } catch (error) {
+    setWorkbenchVerifiedProject(id, null);
+    throw error;
+  }
+  setWorkbenchVerifiedProject(id, projectId);
+}
+
+export async function syncWebConversation(id: string, accountId: string, attachConversationId?: string): Promise<number> {
   const conversation = getConversation(id);
   if (conversation?.accountId !== accountId) {
     throw Object.assign(new Error("Conversation not found"), { statusCode: 404 });
   }
-  if (!conversation.conversationId) {
+  const project = getWorkbenchConversationProject(accountId, id);
+  const projectId = project?.upstreamProjectId;
+  if (attachConversationId && !projectId) throw projectConflict("Bind the Workbench project to a ChatGPT Project first");
+  if (attachConversationId && conversation.conversationId && attachConversationId !== conversation.conversationId) {
+    throw projectConflict("This Thread is already linked to a different ChatGPT conversation");
+  }
+  const upstreamId = conversation.conversationId ?? attachConversationId;
+  if (!upstreamId) {
     throw Object.assign(new Error("Send a message to bind the Thread to ChatGPT first"), { statusCode: 409 });
   }
-  if (activeTurns.has(id) || synchronizing.has(id) || conversationLocks.has(id)) {
-    throw Object.assign(new Error("This conversation already has an active operation"), { statusCode: 409 });
-  }
+  assertWorkbenchIdle(id);
   const revision = getSessionRevision();
   const signal = AbortSignal.timeout(20_000);
   synchronizing.add(id);
@@ -321,16 +407,26 @@ export async function syncWebConversation(id: string, accountId: string): Promis
       const credentials = await abortable(getValidCredentials(), signal);
       assertSessionRevision(revision);
       const client = new ChatGptBackendClient(credentials);
-      snapshot = await abortable(client.fetchConversation(conversation.conversationId, signal), signal);
+      if (projectId && project) await abortable(requireNativeProject(client, projectId, project.requireProjectOnlyMemory, signal), signal);
+      snapshot = await abortable(client.fetchConversation(upstreamId, signal), signal);
     } catch (error) {
       assertSessionRevision(revision);
+      if ((error as { statusCode?: number }).statusCode === 409) throw error;
       const statusCode = signal.aborted ? 504 : (error as { statusCode?: number }).statusCode === 401 ? 401 : 502;
       throw Object.assign(new Error(statusCode === 401 ? "The ChatGPT session needs to be configured" :
         statusCode === 504 ? "ChatGPT synchronization timed out" : "Could not read the conversation from ChatGPT"),
       { statusCode });
     }
     assertSessionRevision(revision);
-    return appendRemoteConversation(conversation, snapshot);
+    if (projectId) {
+      if (conversation.conversationId) verifyWorkbenchMembership(id, snapshot, projectId, upstreamId);
+      else assertProjectMembership(snapshot, projectId, upstreamId);
+    }
+    return appendRemoteConversation(conversation, snapshot, projectId ? {
+      id: projectId,
+      attachConversationId: conversation.conversationId ? undefined : attachConversationId,
+      allowHistory: true,
+    } : undefined);
   } finally {
     synchronizing.delete(id);
   }

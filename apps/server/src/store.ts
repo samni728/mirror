@@ -338,19 +338,43 @@ export interface WorkbenchProject {
   model: string;
   instructions: string;
   memory: string;
+  upstreamProjectId: string | null;
+  requireProjectOnlyMemory: boolean;
 }
 
-type ProjectSettings = Omit<WorkbenchProject, "id">;
-const projectFields = "id, name, folder, model, instructions, memory";
+type ProjectSettings = Omit<WorkbenchProject, "id" | "upstreamProjectId" | "requireProjectOnlyMemory"> &
+  Partial<Pick<WorkbenchProject, "upstreamProjectId" | "requireProjectOnlyMemory">>;
+const projectFields = "p.id, p.name, p.folder, p.model, p.instructions, p.memory, p.upstream_project_id AS upstreamProjectId, p.require_project_only_memory AS requireProjectOnlyMemory";
+type WorkbenchProjectRow = Omit<WorkbenchProject, "requireProjectOnlyMemory"> & { requireProjectOnlyMemory: number };
+
+function mapWorkbenchProject(row: WorkbenchProjectRow): WorkbenchProject {
+  return { ...row, requireProjectOnlyMemory: Boolean(row.requireProjectOnlyMemory) };
+}
 
 export function getWorkbenchProject(accountId: string, id: string): WorkbenchProject | undefined {
-  return db.prepare(`SELECT ${projectFields} FROM workbench_projects WHERE account_id = ? AND id = ?`)
-    .get(accountId, id) as WorkbenchProject | undefined;
+  const row = db.prepare(`SELECT ${projectFields} FROM workbench_projects p WHERE p.account_id = ? AND p.id = ?`)
+    .get(accountId, id) as WorkbenchProjectRow | undefined;
+  return row && mapWorkbenchProject(row);
+}
+
+export function getWorkbenchConversationProject(accountId: string, conversationId: string): WorkbenchProject | undefined {
+  const row = db.prepare(`
+    SELECT ${projectFields} FROM workbench_projects p JOIN workbench_threads t ON t.project_id = p.id
+    WHERE p.account_id = ? AND t.conversation_id = ?
+  `).get(accountId, conversationId) as WorkbenchProjectRow | undefined;
+  return row && mapWorkbenchProject(row);
+}
+
+export function listWorkbenchConversationIds(accountId: string, projectId: string): string[] {
+  return (db.prepare(`
+    SELECT t.conversation_id AS id FROM workbench_threads t JOIN workbench_projects p ON p.id = t.project_id
+    WHERE p.account_id = ? AND p.id = ?
+  `).all(accountId, projectId) as Array<{ id: string }>).map(({ id }) => id);
 }
 
 export function listWorkbenchProjects(accountId: string) {
-  const projects = db.prepare(`SELECT ${projectFields} FROM workbench_projects WHERE account_id = ? ORDER BY name, id`)
-    .all(accountId) as unknown as WorkbenchProject[];
+  const projects = (db.prepare(`SELECT ${projectFields} FROM workbench_projects p WHERE p.account_id = ? ORDER BY p.name, p.id`)
+    .all(accountId) as WorkbenchProjectRow[]).map(mapWorkbenchProject);
   const threads = db.prepare(`
     SELECT t.project_id AS projectId, t.id, t.title
     FROM workbench_threads t JOIN conversations c ON c.id = t.conversation_id
@@ -370,18 +394,23 @@ export function listWorkbenchProjects(accountId: string) {
 
 export function createWorkbenchProject(accountId: string, settings: ProjectSettings): WorkbenchProject {
   const id = randomUUID();
+  const upstreamProjectId = settings.upstreamProjectId ?? null;
+  const requireProjectOnlyMemory = settings.requireProjectOnlyMemory ?? false;
   db.prepare(`
-    INSERT INTO workbench_projects (id, account_id, name, folder, model, instructions, memory)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, accountId, settings.name, settings.folder, settings.model, settings.instructions, settings.memory);
-  return { id, ...settings };
+    INSERT INTO workbench_projects (id, account_id, name, folder, model, instructions, memory, upstream_project_id, require_project_only_memory)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, accountId, settings.name, settings.folder, settings.model, settings.instructions, settings.memory,
+    upstreamProjectId, Number(requireProjectOnlyMemory));
+  return { id, ...settings, upstreamProjectId, requireProjectOnlyMemory };
 }
 
 export function updateWorkbenchProject(accountId: string, project: WorkbenchProject): WorkbenchProject {
   db.prepare(`
-    UPDATE workbench_projects SET name = ?, folder = ?, model = ?, instructions = ?, memory = ?
+    UPDATE workbench_projects SET name = ?, folder = ?, model = ?, instructions = ?, memory = ?,
+      upstream_project_id = ?, require_project_only_memory = ?
     WHERE account_id = ? AND id = ?
-  `).run(project.name, project.folder, project.model, project.instructions, project.memory, accountId, project.id);
+  `).run(project.name, project.folder, project.model, project.instructions, project.memory,
+    project.upstreamProjectId, Number(project.requireProjectOnlyMemory), accountId, project.id);
   return project;
 }
 
@@ -405,11 +434,12 @@ export function createWorkbenchThread(accountId: string, projectId: string, titl
 
 export function getWorkbenchThread(accountId: string, id: string) {
   const binding = db.prepare(`
-    SELECT t.project_id AS projectId, t.conversation_id AS conversationId, t.title FROM workbench_threads t
+    SELECT t.project_id AS projectId, t.conversation_id AS conversationId, t.title,
+      t.verified_project_id AS verifiedProjectId FROM workbench_threads t
     JOIN workbench_projects p ON p.id = t.project_id
     JOIN conversations c ON c.id = t.conversation_id AND c.account_id = p.account_id
     WHERE p.account_id = ? AND t.id = ?
-  `).get(accountId, id) as { projectId: string; conversationId: string; title: string } | undefined;
+  `).get(accountId, id) as { projectId: string; conversationId: string; title: string; verifiedProjectId: string | null } | undefined;
   if (!binding) return undefined;
   const conversation = getConversation(binding.conversationId)!;
   return {
@@ -417,7 +447,13 @@ export function getWorkbenchThread(accountId: string, id: string) {
     conversationId: binding.conversationId,
     model: conversation.model,
     upstreamConversationId: conversation.conversationId,
+    verifiedProjectId: binding.verifiedProjectId,
   };
+}
+
+export function setWorkbenchVerifiedProject(conversationId: string, projectId: string | null): void {
+  db.prepare("UPDATE workbench_threads SET verified_project_id = ? WHERE conversation_id = ?")
+    .run(projectId, conversationId);
 }
 
 export interface StoredConversation extends ConversationSessionState {
@@ -594,9 +630,14 @@ export function syncRemoteConversations(
     (id, account_id, upstream_id, current_node_id, model, gizmo_id, title, initialized, created_at, updated_at)
     VALUES (?, ?, ?, ?, 'auto', ?, ?, 1, ?, ?)`);
   const update =
-    db.prepare(`UPDATE conversations SET title=?, gizmo_id=COALESCE(?, gizmo_id),
+    db.prepare(`UPDATE conversations SET title=?, gizmo_id=CASE WHEN NOT EXISTS
+      (SELECT 1 FROM workbench_threads t JOIN workbench_projects p ON p.id = t.project_id
+      WHERE t.conversation_id=conversations.id AND p.upstream_project_id IS NOT NULL)
+      THEN COALESCE(?, gizmo_id) ELSE gizmo_id END,
     current_node_id=CASE WHEN NOT EXISTS
       (SELECT 1 FROM messages WHERE conversation_id=conversations.id)
+      AND NOT EXISTS (SELECT 1 FROM workbench_threads t JOIN workbench_projects p ON p.id = t.project_id
+      WHERE t.conversation_id=conversations.id AND p.upstream_project_id IS NOT NULL)
       THEN COALESCE(?, current_node_id) ELSE current_node_id END,
     updated_at=? WHERE id=?`);
   db.exec("BEGIN");
@@ -697,6 +738,7 @@ function restoreWorkbenchReceipts(conversationId: string, snapshot: Record<strin
 export function appendRemoteConversation(
   conversation: StoredConversation,
   snapshot: Record<string, unknown>,
+  project?: { id: string; attachConversationId?: string; allowHistory?: boolean },
 ): number {
   const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
   const mapping = remoteEntry(snapshot.mapping);
@@ -704,12 +746,34 @@ export function appendRemoteConversation(
   if (!mapping || typeof tip !== "string" || !tip) {
     throw conflict("ChatGPT has not returned a complete conversation snapshot");
   }
-  const changed = tip !== conversation.currentNodeId;
+  const attachmentId = project?.attachConversationId;
+  let anchor = conversation.currentNodeId;
+  if (attachmentId) {
+    const seen = new Set<string>();
+    let cursor = tip;
+    while (Object.hasOwn(mapping, cursor) && !seen.has(cursor)) {
+      seen.add(cursor);
+      const node = remoteEntry(mapping[cursor]);
+      if (!node) break;
+      if (!project.allowHistory && visibleRemoteMessage(node)) {
+        throw conflict("ChatGPT did not initialize an empty Project conversation. Link the intended chat from ChatGPT.");
+      }
+      if (node.parent === null) {
+        if (visibleRemoteMessage(node)) break;
+        anchor = cursor;
+        break;
+      }
+      if (typeof node.parent !== "string" || !node.parent) break;
+      cursor = node.parent;
+    }
+    if (remoteEntry(mapping[anchor])?.parent !== null) throw conflict("ChatGPT has not returned the full conversation branch");
+  }
+  const changed = tip !== anchor;
 
   const chain: Record<string, unknown>[] = [];
   const visited = new Set<string>();
   let cursor = tip;
-  while (cursor !== conversation.currentNodeId) {
+  while (cursor !== anchor) {
     const node = Object.hasOwn(mapping, cursor) && remoteEntry(mapping[cursor]);
     if (!node || visited.has(cursor) || typeof node.parent !== "string") {
       throw conflict("The ChatGPT conversation is on a different branch");
@@ -752,11 +816,23 @@ export function appendRemoteConversation(
 
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (changed) {
+    if (attachmentId) {
+      const duplicate = db.prepare(`
+        SELECT 1 FROM conversations c JOIN workbench_threads t ON t.conversation_id = c.id
+        WHERE c.account_id = ? AND c.upstream_id = ? AND c.id <> ? LIMIT 1
+      `).get(conversation.accountId, attachmentId, conversation.id);
+      if (duplicate) throw conflict("That ChatGPT conversation is already linked to another Thread");
       const result = db.prepare(`
-        UPDATE conversations SET current_node_id = ?, updated_at = ?
+        UPDATE conversations SET upstream_id = ?, current_node_id = ?, gizmo_id = ?, updated_at = ?
+        WHERE id = ? AND account_id = ? AND upstream_id IS NULL AND current_node_id = ?
+      `).run(attachmentId, tip, project.id, new Date().toISOString(), conversation.id,
+        conversation.accountId, conversation.currentNodeId);
+      if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+    } else if (changed) {
+      const result = db.prepare(`
+        UPDATE conversations SET current_node_id = ?, gizmo_id = COALESCE(?, gizmo_id), updated_at = ?
         WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
-      `).run(tip, new Date().toISOString(), conversation.id, conversation.accountId,
+      `).run(tip, project?.id ?? null, new Date().toISOString(), conversation.id, conversation.accountId,
         conversation.conversationId ?? "", conversation.currentNodeId);
       if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
 
@@ -764,6 +840,9 @@ export function appendRemoteConversation(
       const current = getConversation(conversation.id);
       if (current?.currentNodeId !== tip || current.accountId !== conversation.accountId ||
         current.conversationId !== conversation.conversationId) throw conflict("The local conversation changed during synchronization");
+      if (project && current.gizmoId !== project.id) {
+        db.prepare("UPDATE conversations SET gizmo_id = ? WHERE id = ?").run(project.id, current.id);
+      }
     }
 
     const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
@@ -786,6 +865,7 @@ export function appendRemoteConversation(
       ];
       saveOpenAiTranscript(conversation.id, conversation.accountId, fingerprintValue(transcript));
     }
+    if (project) setWorkbenchVerifiedProject(conversation.id, project.id);
     restoreWorkbenchReceipts(conversation.id, snapshot, tip);
     db.exec("COMMIT");
     return imported;

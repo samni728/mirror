@@ -12,11 +12,16 @@ interface ProjectSettings {
   model: string;
   instructions: string;
   memory: string;
+  upstreamProjectId?: string | null;
+  requireProjectOnlyMemory?: boolean;
 }
+
+type UpstreamMemoryMode = "default" | "project_only" | "unknown";
 
 interface Project extends ProjectSettings {
   id: string;
   threads: ThreadSummary[];
+  upstreamMemoryMode?: UpstreamMemoryMode;
 }
 
 interface ThreadMessage {
@@ -33,6 +38,9 @@ interface ThreadDetail {
   model: string;
   upstreamConversationId?: string | null;
   nativeChatUrl?: string;
+  nativeProjectUrl?: string;
+  upstreamProjectId?: string | null;
+  upstreamProjectMembership?: "unbound" | "unverified" | "verified";
 }
 
 interface NexusStatus {
@@ -45,6 +53,8 @@ type EditorState =
   | { kind: "thread"; project: Project };
 
 const API = "/api/workbench";
+const nativeProjectId = /^g-p-[a-f0-9]{32}$/;
+const nativeConversationId = /^[A-Za-z0-9_-]{1,128}$/;
 const emptySettings: ProjectSettings = {
   name: "",
   folder: "",
@@ -91,9 +101,19 @@ function replaceThreadInUrl(id: string | null) {
 
 function nativeChatLink(detail: ThreadDetail | null): string | undefined {
   const id = detail?.upstreamConversationId;
-  if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return;
-  const path = `/c/${id}`;
+  if (!id || !nativeConversationId.test(id)) return;
+  const projectId = detail.upstreamProjectId;
+  const inProject = detail.upstreamProjectMembership === "verified" && projectId && nativeProjectId.test(projectId);
+  const path = `${inProject ? `/g/${projectId}` : ""}/c/${id}`;
   const url = detail.nativeChatUrl;
+  if (url === path || url === `https://chatgpt.com${path}`) return url;
+}
+
+function nativeProjectLink(detail: ThreadDetail | null): string | undefined {
+  const id = detail?.upstreamProjectId;
+  if (!id || !nativeProjectId.test(id)) return;
+  const path = `/g/${id}/project`;
+  const url = detail.nativeProjectUrl;
   if (url === path || url === `https://chatgpt.com${path}`) return url;
 }
 
@@ -172,7 +192,10 @@ function ProjectEditor({
     model: project?.model ?? emptySettings.model,
     instructions: project?.instructions ?? emptySettings.instructions,
     memory: project?.memory ?? emptySettings.memory,
+    ...(project?.upstreamProjectId ? { upstreamProjectId: project.upstreamProjectId } : {}),
+    ...(project?.requireProjectOnlyMemory ? { requireProjectOnlyMemory: true } : {}),
   }));
+  const [memoryMode, setMemoryMode] = useState(project?.upstreamMemoryMode);
   const [title, setTitle] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -183,7 +206,16 @@ function ProjectEditor({
     return () => element?.close();
   }, []);
 
-  function field(name: keyof ProjectSettings, value: string) {
+  useEffect(() => {
+    if (!project?.upstreamProjectId) return;
+    const controller = new AbortController();
+    void request<{ upstreamMemoryMode: UpstreamMemoryMode }>(projectPath(project.id) + "/native", { signal: controller.signal })
+      .then(({ upstreamMemoryMode }) => setMemoryMode(upstreamMemoryMode))
+      .catch(() => { if (!controller.signal.aborted) setMemoryMode("unknown"); });
+    return () => controller.abort();
+  }, [project?.id, project?.upstreamProjectId]);
+
+  function field(name: keyof ProjectSettings, value: string | boolean) {
     setSettings((current) => ({ ...current, [name]: value }));
   }
 
@@ -206,6 +238,12 @@ function ProjectEditor({
           model: settings.model.trim() || "auto",
         };
         if (!folderEnabled) delete values.folder;
+        if (!values.upstreamProjectId?.trim()) {
+          delete values.upstreamProjectId;
+          delete values.requireProjectOnlyMemory;
+        } else {
+          values.upstreamProjectId = values.upstreamProjectId.trim();
+        }
         const saved = await request<Project>(
           project ? projectPath(project.id) : "/projects",
           jsonRequest(project ? "PATCH" : "POST", values),
@@ -250,6 +288,18 @@ function ProjectEditor({
                 <small id="wb-model-help">应用于新建的 Thread。</small>
               </label>
             </div>
+            <label className="wb-field">
+              ChatGPT Project ID
+              <input maxLength={36} pattern="g-p-[a-f0-9]{32}" placeholder="g-p-…" disabled={Boolean(project?.upstreamProjectId)} value={settings.upstreamProjectId ?? ""} onChange={(event) => field("upstreamProjectId", event.target.value)} />
+              <small>填写现有 ChatGPT Project 的 ID。保存后，Thread 需先验证所属项目才能发送或同步。</small>
+            </label>
+            {settings.upstreamProjectId && <>
+              <label className="wb-context">
+                <input type="checkbox" checked={Boolean(settings.requireProjectOnlyMemory)} onChange={(event) => field("requireProjectOnlyMemory", event.target.checked)} />
+                仅在 ChatGPT 确认项目专属记忆时使用
+              </label>
+              <small>{memoryMode === "project_only" ? "ChatGPT 已确认项目专属记忆。" : memoryMode === "default" ? "ChatGPT 使用默认记忆。" : "Mirror 尚未确认记忆范围。请在 ChatGPT 的项目设置中查看。"}</small>
+            </>}
             {folderEnabled && (
               <label className="wb-field">
                 <span id="wb-folder-label">项目文件夹</span>
@@ -296,6 +346,7 @@ function ThreadPanel({
   const [sendError, setSendError] = useState("");
   const [syncNotice, setSyncNotice] = useState<{ error: boolean; text: string } | null>(null);
   const [pendingTurn, setPendingTurn] = useState<{ prompt: string; response: string } | null>(null);
+  const [nativeId, setNativeId] = useState("");
   const activeOperation = useRef<{ kind: "send" | "sync"; controller: AbortController } | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const history = useRef<HTMLDivElement>(null);
@@ -304,6 +355,7 @@ function ThreadPanel({
   const sending = activeOperation.current?.kind === "send";
   const syncing = activeOperation.current?.kind === "sync";
   const nativeUrl = nativeChatLink(detail);
+  const projectUrl = nativeProjectLink(detail);
   const path = threadPath(summary.id);
 
   useEffect(() => () => activeOperation.current?.controller.abort(), []);
@@ -320,7 +372,7 @@ function ThreadPanel({
       if (!controller.signal.aborted) setLoadError(errorMessage(error));
     });
     return () => controller.abort();
-  }, [path, refresh]);
+  }, [path, refresh, project.upstreamProjectId]);
 
   useEffect(() => {
     if (doScroll.current && history.current && outputEnd.current) {
@@ -353,6 +405,7 @@ function ThreadPanel({
       const completed = await readWorkbenchStream(response.body, (text) => setPendingTurn({ prompt: input, response: text }));
       setPendingTurn({ prompt: input, response: completed });
     } catch (error) {
+      if (project.upstreamProjectId && !controller.signal.aborted) setPrompt((current) => current || input);
       setSendError(controller.signal.aborted ? "已停止生成。" : errorMessage(error));
     } finally {
       activeOperation.current = null;
@@ -361,23 +414,23 @@ function ThreadPanel({
     }
   }
 
-  async function syncChatGpt() {
-    if (!detail?.upstreamConversationId || activeOperation.current || pendingTurn) return;
+  async function syncChatGpt(attachId?: string) {
+    if ((!attachId && !detail?.upstreamConversationId) || activeOperation.current || pendingTurn) return;
     const controller = new AbortController();
     activeOperation.current = { kind: "sync", controller };
     onBusyChange(true);
     setSyncNotice(null);
     try {
-      const synced = await request<ThreadDetail & { imported: number }>(path + "/sync", {
-        method: "POST",
-        signal: controller.signal,
-      });
+      const options = attachId ? jsonRequest("POST", { upstreamConversationId: attachId }, controller.signal)
+        : { method: "POST", signal: controller.signal };
+      const synced = await request<ThreadDetail & { imported: number }>(path + (attachId ? "/bind" : "/sync"), options);
       if (synced.imported) doScroll.current = true;
       setDetail(synced);
+      setNativeId("");
       setLoadError("");
       setSyncNotice({
         error: false,
-        text: synced.imported ? `已同步 ${synced.imported} 条消息。` : "没有新消息。",
+        text: attachId ? "已关联 ChatGPT 会话。" : synced.imported ? `已同步 ${synced.imported} 条消息。` : "没有新消息。",
       });
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -457,13 +510,21 @@ function ThreadPanel({
         </div>
         {detail && (
           <div className="wb-native">
+            {projectUrl && <a href={projectUrl} target="_blank" rel="noopener noreferrer">打开 ChatGPT Project <span aria-hidden="true">↗</span></a>}
             {detail.upstreamConversationId ? <>
               {nativeUrl && <a href={nativeUrl} target="_blank" rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>}
               <button type="button" className="wb-button" disabled={sending || syncing || Boolean(pendingTurn)} onClick={() => void syncChatGpt()}>同步 ChatGPT 消息</button>
               {nativeUrl && <span>在 ChatGPT 选择 @NexusDock，等回复结束后同步。工具执行情况请查看 NexusDock 回执。</span>}
               {syncing && <span role="status">正在同步 ChatGPT 消息…</span>}
-              {syncNotice && <span role={syncNotice.error ? "alert" : "status"} className={syncNotice.error ? "wb-error" : undefined}>{syncNotice.text}</span>}
-            </> : <span>先发送一条消息，关联此 Thread 与 ChatGPT 会话。</span>}
+              {detail.upstreamProjectMembership === "unverified" && <span>Mirror 尚未验证此会话的项目归属。可在 ChatGPT 移动现有会话后再同步。</span>}
+            </> : projectUrl ? <form onSubmit={(event) => {
+              event.preventDefault();
+              void syncChatGpt(nativeId.trim());
+            }}>
+              <label>ChatGPT 会话 ID <input value={nativeId} onChange={(event) => setNativeId(event.target.value)} maxLength={128} /></label>
+              <button type="submit" className="wb-button" disabled={sending || syncing || !nativeConversationId.test(nativeId.trim())}>验证并关联</button>
+            </form> : <span>先发送一条消息，关联此 Thread 与 ChatGPT 会话。</span>}
+            {syncNotice && <span role={syncNotice.error ? "alert" : "status"} className={syncNotice.error ? "wb-error" : undefined}>{syncNotice.text}</span>}
           </div>
         )}
       </div>

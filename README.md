@@ -45,6 +45,10 @@ Open `/mirror/workbench` or follow the **项目工作台** link in the Playgroun
 
 Project memory and instructions are editable in project settings. To use a local folder, run on a dedicated private origin in workbench-only mode and set `MIRROR_WORKBENCH_ROOT` to an absolute directory owned by a trusted operator. Bind a project to an existing subdirectory by its relative path. The workbench reads the optional UTF-8 `AGENTS.md` and `MEMORY.md` files (up to 16 KiB each) when you select **发送项目上下文** for a turn. This sends the selected context as part of the user message to the configured ChatGPT account. Earlier context can still be present in the upstream conversation. Folder contents and project memory are for trusted project participants.
 
+To link an existing ChatGPT Project, open the Workbench project settings and enter its `g-p-…` ID. Each Thread keeps its own ChatGPT conversation ID. Mirror checks which Project owns the conversation before sending or synchronizing. If ChatGPT initialization does not return a verifiable empty conversation, open the native Project, start a chat there, and enter the chat’s ID under **验证并关联**. A legacy Thread keeps its original conversation. Move that chat in ChatGPT and select **同步 ChatGPT 消息** to verify the move. Once verified, the chat link includes the Project path.
+
+Native Project files, instructions, and memory are managed in ChatGPT. The Workbench model setting applies to future Threads. Its folder, instructions, and saved memory follow the per-turn **发送项目上下文** selection. **仅在 ChatGPT 确认项目专属记忆时使用** blocks sending and syncing when Mirror cannot verify project-only memory. Check the current policy in ChatGPT Project settings if the Workbench reports that the mode is unknown. Create Projects, move eligible chats, and change native memory in the [ChatGPT Projects interface](https://help.openai.com/en/articles/10169521-projects-in-chatgpt).
+
 For example, from a source checkout on Node.js 24:
 
 ```sh

@@ -71,6 +71,7 @@ import {
   databaseHealthy,
   deleteConversation,
   getConversation,
+  getWorkbenchConversationProject,
   getConversationSyncCursor,
   getSession,
   importRemoteConversation,
@@ -333,7 +334,8 @@ app.get("/api/conversations/:id", async (req, reply) => {
   let conversation = getConversation(id);
   if (conversation?.accountId !== accountKey())
     return reply.code(404).send({ error: "Conversation not found" });
-  if (conversation.conversationId && listMessages(id).length === 0) {
+  if (conversation.conversationId && listMessages(id).length === 0 &&
+    !getWorkbenchConversationProject(conversation.accountId, id)?.upstreamProjectId) {
     const client = new ChatGptBackendClient(await getValidCredentials());
     conversation = importRemoteConversation(
       id,

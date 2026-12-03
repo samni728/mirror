@@ -250,6 +250,188 @@ test("a completed chat is persisted before the optional native receipt lookup", 
   }
 });
 
+test("a native Project turn waits for an upstream conversation with verified membership", async () => {
+  const account = "native-project-first-turn";
+  useAccount(account);
+  const projectId = "g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const sent = [];
+  const backend = stubBackend(account, { sent });
+  const savedFetch = globalThis.fetch;
+  let provision = false;
+  let membership = null;
+  let sentTo = "native-conversation";
+  const actions = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ gizmo: { gizmo: { id: projectId } } });
+    if (pathname.endsWith("/conversation/init")) {
+      assert.equal(JSON.parse(init.body).gizmo_id, projectId);
+      actions.push("init");
+      return Response.json({ default_model_slug: "model-a", ...(provision ? { conversation_id: "native-conversation" } : {}) });
+    }
+    if (pathname.endsWith("/conversation/native-conversation")) {
+      actions.push("verify");
+      return Response.json({ conversation_id: "native-conversation", gizmo_id: membership, current_node: "native-root", mapping: { "native-root": { parent: null, message: null } } });
+    }
+    if (pathname.endsWith("/f/conversation")) {
+      actions.push("send");
+      const body = JSON.parse(init.body);
+      assert.equal(body.conversation_mode.gizmo_id, projectId);
+      assert.equal(body.conversation_id, "native-conversation");
+      assert.equal(body.parent_message_id, "native-root");
+      return new Response(`data: ${JSON.stringify({ p: "", o: "add", v: { conversation_id: sentTo, message: { id: "reply", author: { role: "assistant" }, content: { content_type: "text", parts: ["Reply"] }, status: "finished_successfully" } } })}\n\ndata: [DONE]\n\n`);
+    }
+    return backend(url, init);
+  };
+  try {
+    const created = await request("POST", "/projects", { name: "Native Project", upstreamProjectId: projectId, instructions: "Local guidance" });
+    assert.equal(created.statusCode, 201, created.body);
+    assert.equal(created.json().upstreamMemoryMode, "unknown");
+    const { id } = (await request("POST", `/projects/${created.json().id}/threads`, { title: "Native" })).json();
+    const route = `/threads/${id}`;
+    assert.match((await request("POST", route + "/chat", { prompt: "First", includeContext: true })).body, /event: error/);
+    provision = true;
+    assert.match((await request("POST", route + "/chat", { prompt: "Second" })).body, /event: error/);
+    assert.deepEqual(actions, ["init", "init", "verify"]);
+    assert.equal((await request("GET", route)).json().upstreamConversationId, null);
+    membership = projectId;
+    sentTo = "different-conversation";
+    assert.match((await request("POST", route + "/chat", { prompt: "Third" })).body, /event: error/);
+    sentTo = "native-conversation";
+    assert.match((await request("POST", route + "/chat", { prompt: "Fourth" })).body, /event: done/);
+    assert.deepEqual(actions, ["init", "init", "verify", "init", "verify", "send", "verify", "send"]);
+    const detail = (await request("GET", route)).json();
+    assert.equal(detail.upstreamConversationId, "native-conversation");
+    assert.equal(detail.nativeChatUrl, `https://chatgpt.com/g/${projectId}/c/native-conversation`);
+    assert.equal(detail.messages.some(({ content }) => content === "Third"), true);
+    membership = "g-p-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+    assert.match((await request("POST", route + "/chat", { prompt: "Won't send" })).body, /event: error/);
+    assert.equal(actions.filter(action => action === "send").length, 2);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("a legacy Thread keeps its conversation and reconciles after a native Project move", async () => {
+  const account = "native-project-legacy";
+  useAccount(account);
+  const projectId = "g-p-cccccccccccccccccccccccccccccccc";
+  const sent = [];
+  const backend = stubBackend(account, { sent });
+  const savedFetch = globalThis.fetch;
+  let moved = false;
+  globalThis.fetch = async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ gizmo: { id: projectId } });
+    if (pathname.endsWith("/conversation/upstream-1")) return Response.json({
+      conversation_id: "upstream-1", gizmo_id: moved ? projectId : null, current_node: "assistant-1", mapping: {},
+    });
+    return backend(url, init);
+  };
+  try {
+    const project = (await request("POST", "/projects", { name: "Legacy", model: "gpt-test", memory: "Local memory" })).json();
+    const { id } = (await request("POST", `/projects/${project.id}/threads`, { title: "Legacy chat" })).json();
+    const route = `/threads/${id}`;
+    assert.match((await request("POST", route + "/chat", { prompt: "Old message" })).body, /event: done/);
+    const before = (await request("GET", route)).json();
+    assert.equal((await request("PATCH", `/projects/${project.id}`, { upstreamProjectId: projectId })).statusCode, 200);
+    assert.equal((await request("GET", route)).json().upstreamProjectMembership, "unverified");
+    assert.match((await request("POST", route + "/chat", { prompt: "Do not send", includeContext: true })).body, /event: error/);
+    assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+    assert.equal((await request("POST", route + "/bind", { upstreamConversationId: "different-chat" })).statusCode, 409);
+    assert.equal(sent.filter(({ pathname }) => pathname.endsWith("/f/conversation")).length, 1);
+    moved = true;
+    const verified = (await request("POST", route + "/sync")).json();
+    assert.equal(verified.upstreamProjectMembership, "verified");
+    assert.equal(verified.upstreamConversationId, before.upstreamConversationId);
+    assert.deepEqual(verified.messages, before.messages);
+    assert.match((await request("POST", route + "/chat", { prompt: "Continue", includeContext: true })).body, /event: done/);
+    const next = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation")).at(-1).body;
+    assert.equal(next.conversation_id, "upstream-1");
+    assert.equal(next.parent_message_id, "assistant-1");
+    assert.equal(next.conversation_mode.gizmo_id, projectId);
+    assert.equal(next.model, "gpt-test");
+    assert.match(next.messages[0].content.parts[0], /Local memory/);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("manual linking imports only the chosen native chat and rejects duplicate Thread bindings", async () => {
+  const account = "native-project-attach";
+  useAccount(account);
+  const projectId = "g-p-dddddddddddddddddddddddddddddddd";
+  const savedFetch = globalThis.fetch;
+  let membership = null;
+  globalThis.fetch = async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ id: projectId });
+    if (pathname.endsWith("/conversation/native-ui")) {
+      const message = (id, role, text) => ({ id, author: { role }, status: "finished_successfully", content: { parts: [text] } });
+      return Response.json({
+        conversation_id: "native-ui", gizmo_id: membership, current_node: "reply", mapping: {
+          root: { parent: null, message: null },
+          user: { parent: "root", message: message("user", "user", "Native prompt") },
+          reply: { parent: "user", message: message("reply", "assistant", "Native reply") },
+        },
+      });
+    }
+    return stubBackend(account)(url, init);
+  };
+  try {
+    const project = (await request("POST", "/projects", { name: "Native UI", upstreamProjectId: projectId })).json();
+    const makeThread = async (title) => (await request("POST", `/projects/${project.id}/threads`, { title })).json().id;
+    const first = await makeThread("First");
+    const second = await makeThread("Second");
+    const attach = (id) => request("POST", `/threads/${id}/bind`, { upstreamConversationId: "native-ui" });
+    assert.equal((await attach(first)).statusCode, 409);
+    membership = projectId;
+    const attached = await attach(first);
+    assert.equal(attached.statusCode, 200, attached.body);
+    assert.equal(attached.json().imported, 2);
+    assert.deepEqual(attached.json().messages.map(({ content }) => content), ["Native prompt", "Native reply"]);
+    assert.equal((await attach(first)).json().imported, 0);
+    assert.equal((await attach(second)).statusCode, 409);
+    assert.equal((await request("GET", `/threads/${second}`)).json().upstreamConversationId, null);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test("a required project-only memory policy fails closed on default and unknown native modes", async () => {
+  const account = "native-project-memory";
+  useAccount(account);
+  const projectId = "g-p-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const sent = [];
+  const backend = stubBackend(account, { sent });
+  const savedFetch = globalThis.fetch;
+  let mode;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url)).pathname.endsWith(`/gizmos/${projectId}`)) {
+      return Response.json({ gizmo: { gizmo: { id: projectId, memory_mode: mode } } });
+    }
+    return backend(url, init);
+  };
+  try {
+    const created = await request("POST", "/projects", { name: "Isolated", upstreamProjectId: projectId, requireProjectOnlyMemory: true });
+    assert.equal(created.statusCode, 201);
+    const { id } = (await request("POST", `/projects/${created.json().id}/threads`, { title: "Isolated" })).json();
+    const chat = () => request("POST", `/threads/${id}/chat`, { prompt: "Keep inside Project" });
+    assert.match((await chat()).body, /has not confirmed project-only memory/);
+    mode = "default";
+    assert.match((await chat()).body, /has not confirmed project-only memory/);
+    assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), false);
+    mode = "project_only";
+    assert.equal((await request("GET", `/projects/${created.json().id}/native`)).json().upstreamMemoryMode, mode);
+    assert.match((await chat()).body, /did not allocate an empty Project conversation/);
+    assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), true);
+    assert.equal(sent.some(({ pathname }) => pathname.endsWith("/f/conversation")), false);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test("dedicated workbench serves its permalink and does not forward unowned paths", async () => {
   const page = await app.inject({
     url: "/mirror/workbench?thread=placeholder",
