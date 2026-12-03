@@ -18,6 +18,7 @@ const settingsSchema = z.object({
   intervalSeconds: z.number().int().min(60).max(86_400).default(3_600),
 }).strict();
 type Settings = z.infer<typeof settingsSchema>;
+export type BoardFollowBinding = Pick<Settings, "accountId" | "projectId" | "conversationId">;
 const schedulerPollMs = 10_000;
 
 type Candidate = {
@@ -93,7 +94,10 @@ function openLedger(dataDir: string): DatabaseSync {
   return database;
 }
 
-export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string) {
+export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string): {
+  holdReason: (accountId: string) => BoardScheduleHold | undefined;
+  binding?: BoardFollowBinding;
+} {
   const settings = loadSettings();
   const dataDir = process.env.MIRROR_DATA_DIR?.trim();
   const db = settings && dataDir && path.isAbsolute(dataDir) ? openLedger(dataDir) : undefined;
@@ -273,7 +277,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
       ...(hold && { holdReason: hold }) };
   });
 
-  if (!db || !settings) return holdReason;
+  if (!db || !settings) return { holdReason };
   app.addHook("onReady", async () => {
     timer = setInterval(() => { try { tick(); } catch { app.log.error("Mirror scheduled task follow failed"); } }, schedulerPollMs);
     timer.unref();
@@ -283,5 +287,5 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     clearInterval(timer);
     db.close();
   });
-  return holdReason;
+  return { holdReason, binding: settings };
 }

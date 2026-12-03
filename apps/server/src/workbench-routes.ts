@@ -15,6 +15,7 @@ import { resolveWorkbenchFolder, workbenchFoldersEnabled, workbenchPrompt } from
 import { readNexusDockStatus, workbenchNexusEnabled } from "./workbench-nexus.js";
 import { readWorkbenchNexusReceipts, workbenchNexusPrompt } from "./workbench-native.js";
 import { registerWorkbenchBoardRoutes } from "./workbench-board.js";
+import type { BoardFollowBinding } from "./project-board-follow-scheduler.js";
 import { nativeConversationId, nativeProjectId, projectConflict } from "./workbench-project.js";
 
 const settings = z.object({
@@ -77,10 +78,11 @@ export function registerWorkbenchRoutes(
   app: FastifyInstance,
   accountKey: () => string,
   streamChat: (req: FastifyRequest, reply: FastifyReply, options: RunChatOptions) => Promise<void>,
+  boardFollowBinding?: BoardFollowBinding,
 ): void {
   const prefix = "/api/workbench";
   const dedicated = process.env.MIRROR_WORKBENCH_ONLY === "1";
-  registerWorkbenchBoardRoutes(app, accountKey);
+  registerWorkbenchBoardRoutes(app, accountKey, boardFollowBinding);
   app.get(`${prefix}/projects`, () => ({
     projects: listWorkbenchProjects(accountKey()),
     folderEnabled: workbenchFoldersEnabled(),

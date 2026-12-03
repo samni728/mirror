@@ -608,6 +608,13 @@ export function getWorkbenchBoard(accountId: string) {
   }
 }
 
+export function getWorkbenchBoardTask(accountId: string, taskId: string): BoardTask | undefined {
+  return db.prepare(`
+    SELECT ${boardTaskFields} FROM workbench_board_tasks t JOIN workbench_projects p ON p.id = t.project_id
+    WHERE p.account_id = ? AND t.id = ?
+  `).get(accountId, taskId) as BoardTask | undefined;
+}
+
 export function saveWorkbenchBoardTask(
   accountId: string,
   change: { projectId: string; fields: BoardTaskFields } | { taskId: string; fields: Partial<BoardTaskFields> },
@@ -615,10 +622,7 @@ export function saveWorkbenchBoardTask(
   db.exec("BEGIN IMMEDIATE");
   try {
     const updatedAt = new Date().toISOString();
-    const existing = "taskId" in change ? db.prepare(`
-      SELECT ${boardTaskFields} FROM workbench_board_tasks t JOIN workbench_projects p ON p.id = t.project_id
-      WHERE p.account_id = ? AND t.id = ?
-    `).get(accountId, change.taskId) as BoardTask | undefined : undefined;
+    const existing = "taskId" in change ? getWorkbenchBoardTask(accountId, change.taskId) : undefined;
     const task = "projectId" in change
       ? { id: randomUUID(), projectId: change.projectId, ...change.fields, updatedAt }
       : existing && { ...existing, ...change.fields, updatedAt };
@@ -647,7 +651,7 @@ function writeWorkbenchBoardTask(task: BoardTask): void {
   `).run(task.id, task.projectId, task.title, task.state, task.dueDate, task.threadId, task.updatedAt, task.progress);
 }
 
-type ConversationTaskProject = WorkbenchProject | Pick<WorkbenchProject, "name" | "upstreamProjectId">;
+export type ConversationTaskProject = WorkbenchProject | Pick<WorkbenchProject, "name" | "upstreamProjectId">;
 type NativeTaskSource = {
   upstreamConversationId: string;
   snapshot: Record<string, unknown>;
@@ -719,20 +723,36 @@ function attachConversationForTask(accountId: string, source: NativeTaskSource, 
 }
 
 export function registerWorkbenchConversationTask(
-  accountId: string, source: { threadId: string } | NativeTaskSource, title: string, dueDate: string | null,
+  accountId: string, source: { threadId: string } | NativeTaskSource,
+  assignment: { title: string; dueDate: string | null } | { taskId: string },
 ): { task: BoardTask; created: boolean } {
   db.exec("BEGIN IMMEDIATE");
   try {
+    let original: BoardTask | undefined;
+    if ("taskId" in assignment) {
+      original = getWorkbenchBoardTask(accountId, assignment.taskId);
+      if (!original) throw Object.assign(new Error("Task not found"), { statusCode: 404 });
+      if (!("threadId" in source) && (!("id" in source.project) || source.project.id !== original.projectId)) {
+        throw projectConflict("该任务所属项目已变更，请刷新后重试。");
+      }
+    }
+    const title = "title" in assignment ? assignment.title : original!.title;
     const threadId = "threadId" in source ? source.threadId : attachConversationForTask(accountId, source, title);
     const thread = getWorkbenchThread(accountId, threadId);
     if (!thread) throw Object.assign(new Error("Thread not found"), { statusCode: 404 });
     const { projectId } = thread.thread;
-    const existing = db.prepare(`SELECT ${boardTaskFields} FROM workbench_board_tasks t
+
+    if (original && original.projectId !== projectId) throw projectConflict("请选择该任务所属项目的对话。");
+    if (original?.threadId && original.threadId !== threadId) throw projectConflict("该任务已有原对话，请刷新后查看。");
+    const existing = original ?? db.prepare(`SELECT ${boardTaskFields} FROM workbench_board_tasks t
       WHERE t.thread_id = ? AND t.project_id = ? ORDER BY t.updated_at DESC, t.id LIMIT 1`)
       .get(threadId, projectId) as BoardTask | undefined;
-    const task: BoardTask = existing ?? { id: randomUUID(), projectId, threadId, title, state: "planned",
-      progress: 0, dueDate, updatedAt: new Date().toISOString() };
-    if (!existing) writeWorkbenchBoardTask(task);
+    const updatedAt = new Date().toISOString();
+    const task: BoardTask = existing
+      ? (original && !original.threadId ? { ...original, threadId, updatedAt } : existing)
+      : { id: randomUUID(), projectId, threadId, title, state: "planned", progress: 0,
+        dueDate: "dueDate" in assignment ? assignment.dueDate : null, updatedAt };
+    if (task !== existing) writeWorkbenchBoardTask(task);
     db.exec("COMMIT");
     return { task, created: !existing };
   } catch (error) {

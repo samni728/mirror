@@ -93,6 +93,7 @@
 .pb-repository { margin: 5px 0; }
 .pb-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding: 9px 0; }
 .pb-form label { display: grid; gap: 3px; }
+.pb-original-conversation { flex: 1 0 100%; min-width: 0; }
 .pb-form :is(input, select, textarea) { box-sizing: border-box; width: 100%; min-width: 0; color: var(--pb-text); border: 1px solid var(--pb-border); border-radius: 8px; padding: 7px 9px; background: var(--pb-bg); font: inherit; }
 .pb-form textarea { resize: vertical; }
 .pb-form .pb-actions, .pb-form .pb-error { grid-column: 1 / -1; }

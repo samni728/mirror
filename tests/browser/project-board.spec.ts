@@ -259,4 +259,42 @@ test("registers a native conversation under its own Project from the board", asy
     project: { name: "账单", upstreamProjectId },
   }]);
 });
+
+test("opens the exact original conversation after linking a registered official task", async ({ page }) => {
+  const task = { id: "planning-row", projectId: "project-a", title: "交付进程", threadId: null,
+    state: "in_progress", progress: 60, dueDate: null, updatedAt: "2026-12-03T18:00:00Z" };
+  const thread = { id: "saved-thread", title: "原来的开发对话", upstreamConversationId: "original-development" };
+  const recorded: unknown[] = [];
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    const threadId = recorded.length ? thread.id : null;
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [{
+      projectId: task.projectId, taskId: "tsk_example", localTaskId: task.id, title: "正式交付任务", threadId,
+      status: "active", completedSteps: 3, totalSteps: 5, review: "not_started",
+      available: false, enabled: false, officialProjectVerified: false,
+    }] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/tasks/planning-row/original-conversation")) {
+      expect(route.request().method()).toBe("PUT");
+      recorded.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ...task, threadId: thread.id } });
+    }
+    return route.fulfill({ json: { projects: [{ id: task.projectId, name: "发布", upstreamProjectId: null,
+      threads: threadId ? [thread] : [] }], tasks: [{ ...task, threadId }], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  const row = page.getByRole("listitem").filter({ hasText: "正式交付任务" });
+  await row.getByRole("button", { name: "关联原对话" }).click();
+  await row.getByLabel("原对话链接").fill("https://unrelated.example/c/original-development");
+  await row.getByRole("button", { name: "保存关联" }).click();
+  await expect(row.getByRole("alert")).toBeVisible();
+  expect(recorded).toHaveLength(0);
+  await row.getByLabel("原对话链接").fill("https://chatgpt.com/c/original-development");
+  await row.getByRole("button", { name: "保存关联" }).click();
+  await expect(row.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=saved-thread");
+  await page.reload();
+  await expect(row.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=saved-thread");
+  expect(recorded).toEqual([{ upstreamConversationId: "original-development" }]);
+});
 });

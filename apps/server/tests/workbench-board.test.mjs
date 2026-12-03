@@ -135,6 +135,64 @@ test.describe("server / native workbench board", () => {
     assert.deepEqual(thread.messages.map(({ content }) => content), ["Ask", "Reply"]);
   });
 
+  test("attaches a verified original conversation to an existing task without modifying its progress", async (t) => {
+    const account = "existing-task-owner";
+    const id = "f197cabd-4156-499d-ab14-01722219622c";
+    const upstreamProjectId = "g-p-" + "7".repeat(32);
+    useAccount(account);
+    updateMintedToken("test-access", Date.now() + 3_600_000, null);
+    t.mock.method(ChatGptBackendClient.prototype, "fetchMe", async () => ({}));
+    t.mock.method(ChatGptBackendClient.prototype, "confirmAccountOwner", (candidate) => candidate === account);
+    t.mock.method(ChatGptBackendClient.prototype, "fetchGizmo", async (id) => ({ id, memory_scope: "project_v2" }));
+    let nativeProject = "g-p-" + "8".repeat(32);
+    const fetchConversation = t.mock.method(ChatGptBackendClient.prototype, "fetchConversation", async (conversationId) => ({
+      id: conversationId, gizmo_id: nativeProject, title: "Original project conversation",
+      current_node: "answer", mapping: {
+        root: { parent: null },
+        user: { parent: "root", message: { id: "user", author: { role: "user" }, status: "finished_successfully", content: { parts: ["Plan the handoff"] } } },
+        answer: { parent: "user", message: { id: "answer", author: { role: "assistant" }, status: "finished_successfully", content: { parts: ["Handoff summary"] } } },
+      },
+    }));
+    const project = createWorkbenchProject(account, { name: "Task", folder: "", model: "auto", instructions: "", memory: "", upstreamProjectId });
+    const metadata = { title: "Finish acceptance", state: "review", progress: 60, dueDate: "2026-12-08" };
+    const created = await request("POST", `/board/projects/${project.id}/tasks`, metadata);
+    assert.equal(created.statusCode, 201, created.body);
+    const originalTask = created.json();
+    const target = `/board/tasks/${originalTask.id}/original-conversation`;
+    const source = { upstreamConversationId: id };
+
+    assert.equal((await request("PUT", target, source)).statusCode, 409);
+    assert.equal((await request("GET", "/board")).json().projects[0].threads.length, 0);
+    nativeProject = upstreamProjectId;
+    const results = await Promise.all([request("PUT", target, source), request("PUT", target, source)]);
+    for (const response of results) assert.equal(response.statusCode, 200, response.body);
+    const linked = results[0].json();
+    assert.deepEqual(results[1].json(), linked);
+    assert.deepEqual(linked, { ...originalTask, ...metadata, threadId: linked.threadId, updatedAt: linked.updatedAt });
+    assert.ok(linked.threadId);
+    const thread = (await request("GET", `/threads/${linked.threadId}`)).json();
+    assert.equal(thread.upstreamConversationId, id);
+    assert.equal(thread.upstreamProjectMembership, "verified");
+    assert.deepEqual(thread.messages.map(({ content }) => content), ["Plan the handoff", "Handoff summary"]);
+
+    const otherThread = await createThread(project, "A different local conversation");
+    assert.equal((await request("PUT", target, { threadId: otherThread.id })).statusCode, 409);
+    assert.equal((await request("PUT", target, { upstreamConversationId: id + "-other" })).statusCode, 409);
+    const secondTask = (await request("POST", `/board/projects/${project.id}/tasks`, { title: "Another task" })).json();
+    const localLink = await request("PUT", `/board/tasks/${secondTask.id}/original-conversation`, { threadId: linked.threadId });
+    assert.equal(localLink.statusCode, 200, localLink.body);
+    assert.equal(localLink.json().threadId, linked.threadId);
+    const board = (await request("GET", "/board")).json();
+    assert.equal(board.tasks.length, 2);
+    assert.equal(board.projects[0].threads.length, 2);
+    assert.equal(board.tasks.find((task) => task.id === originalTask.id).threadId, linked.threadId);
+
+    useAccount("some-other-task-owner");
+    const fetchCount = fetchConversation.mock.callCount();
+    assert.equal((await request("PUT", target, source)).statusCode, 404);
+    assert.equal(fetchConversation.mock.callCount(), fetchCount);
+  });
+
   test("starts a task from a local project Thread without creating another conversation", async () => {
     useAccount("local-intake-owner");
     const project = await createProject("Notes");
@@ -168,6 +226,17 @@ test.describe("server / native workbench board", () => {
     assert.deepEqual(board.coordination, {
       threadId: thread.id, title: thread.title, nativePath: `https://chatgpt.com/g/${upstreamProjectId}/c/${upstream}`,
     });
+    const developmentThread = await createThread(project, "Original development thread");
+    const development = getWorkbenchThread(owner, developmentThread.id);
+    updateConversation({ ...getConversation(development.conversationId), conversationId: "99911111-aaaa-4333-8444-555bbbbbcdef" });
+    addMessage({ conversationId: development.conversationId, role: "user", status: "completed", upstreamNodeId: null, content: "Original request", events: [] });
+    setWorkbenchVerifiedProject(development.conversationId, upstreamProjectId);
+    assert.equal((await request("GET", "/board")).json().coordination, undefined);
+    const tracked = await request("POST", `/board/projects/${project.id}/tasks`, { title: "Development task" });
+    assert.equal(tracked.statusCode, 201, tracked.body);
+    const linked = await request("PUT", `/board/tasks/${tracked.json().id}/original-conversation`, { threadId: developmentThread.id });
+    assert.equal(linked.statusCode, 200, linked.body);
+    assert.deepEqual((await request("GET", "/board")).json().coordination, board.coordination);
     useAccount("other-task-coordination-owner");
     assert.equal((await request("GET", "/board")).json().coordination, undefined);
   });

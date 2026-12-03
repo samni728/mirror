@@ -115,6 +115,17 @@ function existingThreadUrl(id: string): string {
   return embeddedWorkbenchPath(`/mirror/workbench?thread=${encodeURIComponent(id)}`);
 }
 
+function originalConversationId(value: string): string | undefined {
+  try {
+    const url = new URL(value, window.location.origin);
+    if (url.username || url.password ||
+      (url.origin !== window.location.origin && url.origin !== "https://chatgpt.com")) return;
+    return /^\/(?:g\/g-p-[a-f0-9]{32}(?:-[^/]+)?\/)?c\/([A-Za-z0-9_-]{1,128})\/?$/.exec(url.pathname)?.[1];
+  } catch {
+    return;
+  }
+}
+
 function projectPath(id: string): string { return `/projects/${encodeURIComponent(id)}`; }
 function taskPath(id: string): string { return `/tasks/${encodeURIComponent(id)}`; }
 
@@ -215,6 +226,47 @@ function ConversationTaskEditor({ discussion, projects, onSave, onCancel }: {
     <label>计划日期<input name="dueDate" type="date" /></label>
     {error && <p className="pb-error" role="alert">{error}</p>}
     <div className="pb-actions"><button type="submit" className="pb-primary" disabled={saving}>保存任务</button>
+      <button type="button" onClick={onCancel} disabled={saving}>取消</button></div>
+  </form>;
+}
+
+function OriginalConversationEditor({ taskId, threads, onSave, onCancel }: {
+  taskId: string; threads: Thread[]; onSave: () => void; onCancel: () => void;
+}) {
+  const [threadId, setThreadId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const fields = new FormData(event.currentTarget);
+    const upstreamConversationId = threadId ? undefined : originalConversationId(String(fields.get("conversation") ?? "").trim());
+    if (!threadId && !upstreamConversationId) {
+      setError("请粘贴 Mirror 或 ChatGPT 的原对话链接。");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      await boardRequest(taskPath(taskId) + "/original-conversation",
+        change("PUT", threadId ? { threadId } : { upstreamConversationId }));
+      onSave();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "原对话关联失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="pb-form pb-original-conversation" onSubmit={(event) => void save(event)} aria-label="关联任务的原对话">
+    {threads.length > 0 && <label>项目对话<select value={threadId} onChange={(event) => setThreadId(event.target.value)}>
+      <option value="">粘贴原对话链接</option>
+      {threads.map((thread) => <option key={thread.id} value={thread.id}>{thread.title}</option>)}
+    </select></label>}
+    {!threadId && <label>原对话链接<input name="conversation" required maxLength={2048} autoComplete="off" spellCheck={false} /></label>}
+    {error && <p className="pb-error" role="alert">{error}</p>}
+    <div className="pb-actions"><button type="submit" className="pb-primary" disabled={saving}>保存关联</button>
       <button type="button" onClick={onCancel} disabled={saving}>取消</button></div>
   </form>;
 }
@@ -467,6 +519,7 @@ export default function ProjectBoard() {
   const [recentRevision, setRecentRevision] = useState(0);
   const [recentStatus, setRecentStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
   const [taskDiscussion, setTaskDiscussion] = useState<UnlinkedDiscussion>();
+  const [linkingTask, setLinkingTask] = useState<string>();
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
@@ -646,20 +699,25 @@ export default function ProjectBoard() {
               <p className="pb-meta">当前没有符合条件的任务。</p>}
             <ul className="pb-task-list">{visible.map((row) => {
               const task = row.official;
+              const localTaskId = task ? task.localTaskId : row.id;
+              const rowProject = projects.get(row.projectId);
               const receipt = row.follow;
               const receiptPath = receipt?.coordinationPath === undefined ? snapshot.coordination?.nativePath : receipt.coordinationPath;
               const showFollow = task && (task.status === "active" || task.enabled);
               const explanation = showFollow ? followExplanation(task, follow, authorization) : undefined;
               const explanationId = explanation ? `follow-reason-${row.projectId}-${row.id}` : undefined;
               return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
-                <div><strong>{row.title}</strong><small>{projects.get(row.projectId)?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
+                <div><strong>{row.title}</strong><small>{rowProject?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
                 {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
                 {matchesFilter(row, "approval", follow) && <span className="pb-state pb-review">待授权</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
                 <div className="pb-actions">
                   {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
-                    <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
+                    localTaskId && rowProject
+                      ? <button type="button" aria-expanded={linkingTask === localTaskId}
+                          onClick={() => setLinkingTask(linkingTask === localTaskId ? undefined : localTaskId)}>关联原对话</button>
+                      : <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
                   {needsReceiptReview(row) && receiptPath && <a href={receiptPath}
                     target={embedded ? "_top" : undefined}>查看调度对话</a>}
                   {receipt && needsReceiptReview(row) && <button type="button" aria-label={`核对回执 ${row.title}`}
@@ -672,6 +730,9 @@ export default function ProjectBoard() {
                       onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进
                   </label>}
                 </div>
+                {!row.threadId && localTaskId && rowProject && linkingTask === localTaskId &&
+                  <OriginalConversationEditor key={localTaskId} taskId={localTaskId} threads={rowProject.threads}
+                    onCancel={() => setLinkingTask(undefined)} onSave={() => { setLinkingTask(undefined); reload(); }} />}
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&
