@@ -1,8 +1,9 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("browser / Mirror project board", () => {
-test("opens the board, follows a project relation, and starts a project Work thread", async ({ page }) => {
-  const alpha = { id: "alpha", name: "Alpha", upstreamProjectId: null, threads: [], repository: null, branch: "main", localCommit: null };
+test("shows conversations and chooses the project mode in the new conversation form", async ({ page }) => {
+  const alpha = { id: "alpha", name: "Alpha", defaultThreadMode: "work", upstreamProjectId: null,
+    threads: [{ id: "saved", title: "既有对话", mode: "work" }], repository: null, branch: "main", localCommit: null };
   const beta = { ...alpha, id: "beta", name: "Beta" };
   await page.route("**/api/workbench/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
@@ -21,8 +22,15 @@ test("opens the board, follows a project relation, and starts a project Work thr
   await expect(page.getByText("发布核对").last()).toBeVisible();
   await page.locator("details summary").filter({ hasText: "Beta" }).click();
   await expect(page.getByText("共享发布协议")).toBeVisible();
-  await page.getByRole("link", { name: "新建 Work Thread" }).click();
-  await expect(page).toHaveURL(/\/mirror\/workbench\?project=alpha&new=1&mode=work/);
+  await expect(page.getByRole("link", { name: "既有对话" })).toHaveAttribute("href", "/mirror/workbench?thread=saved");
+  await expect(page.getByText("Work", { exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "新建对话" }).click();
+  await expect(page).toHaveURL(/\/mirror\/workbench\?project=alpha&new=1$/);
   await expect(page.getByRole("dialog").getByRole("combobox", { name: /模式/ })).toHaveValue("work");
+  await page.goto("/mirror/project-board");
+  await page.getByRole("link", { name: "新建项目" }).click();
+  const project = page.getByRole("dialog", { name: "新建项目" });
+  await expect(project.getByRole("combobox", { name: "默认对话模式" })).toHaveValue("chat");
+  await project.getByRole("combobox", { name: "默认对话模式" }).selectOption("work");
 });
 });

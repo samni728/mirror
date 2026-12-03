@@ -216,6 +216,7 @@ test.describe("browser / workbench", () => {
       name: "NexusDock 演示",
       folder: "team/demo",
       model: "gpt-test",
+      defaultThreadMode: "chat",
       instructions: "遵循项目交付规则",
       memory: "保留上次的部署决定",
     }]);

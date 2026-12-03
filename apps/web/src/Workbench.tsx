@@ -17,6 +17,7 @@ interface ProjectSettings {
   name: string;
   folder: string;
   model: string;
+  defaultThreadMode?: "chat" | "work";
   instructions: string;
   memory: string;
   upstreamProjectId?: string | null;
@@ -276,6 +277,7 @@ function ProjectEditor({
     name: project?.name ?? emptySettings.name,
     folder: project?.folder ?? emptySettings.folder,
     model: project?.model ?? emptySettings.model,
+    defaultThreadMode: project?.defaultThreadMode ?? "chat",
     instructions: project?.instructions ?? emptySettings.instructions,
     memory: project?.memory ?? emptySettings.memory,
     ...(project?.upstreamProjectId ? { upstreamProjectId: project.upstreamProjectId } : {}),
@@ -283,7 +285,7 @@ function ProjectEditor({
   }));
   const [memoryMode, setMemoryMode] = useState(project?.upstreamMemoryMode);
   const [title, setTitle] = useState("");
-  const [mode, setMode] = useState(editor.kind === "thread" ? editor.mode ?? "chat" : "chat");
+  const [mode, setMode] = useState(editor.kind === "thread" ? editor.mode ?? editor.project.defaultThreadMode ?? "chat" : "chat");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -364,7 +366,7 @@ function ProjectEditor({
           </label>
           <label className="wb-field">
             模式
-            <select value={mode} onChange={(event) => setMode(event.target.value === "work" ? "work" : "chat")} disabled={Boolean(editor.taskId)}>
+            <select value={mode} onChange={(event) => setMode(event.target.value === "work" ? "work" : "chat")}>
               <option value="chat">Chat</option>
               <option value="work">Work · Mirror 任务</option>
             </select>
@@ -383,6 +385,13 @@ function ProjectEditor({
                 <small id="wb-model-help">应用于新建的 Thread。</small>
               </label>
             </div>
+            <label className="wb-field">
+              默认对话模式
+              <select value={settings.defaultThreadMode} onChange={(event) => field("defaultThreadMode", event.target.value)}>
+                <option value="chat">Chat</option>
+                <option value="work">Work · Mirror 任务</option>
+              </select>
+            </label>
             <label className="wb-field">
               ChatGPT Project ID
               <input maxLength={36} pattern="g-p-[a-f0-9]{32}" placeholder="g-p-…" disabled={Boolean(project?.upstreamProjectId)} value={settings.upstreamProjectId ?? ""} onChange={(event) => field("upstreamProjectId", event.target.value)} />
@@ -703,8 +712,11 @@ export default function Workbench() {
     const requested = projects.find((item) => item.id === intent.get("project"));
     const next = intent.get("new");
     if (next === "project") setEditor({ kind: "project" });
-    if (next === "1" && requested) setEditor({ kind: "thread", project: requested,
-      mode: intent.get("mode") === "work" ? "work" : "chat", taskId: intent.get("task") ?? undefined });
+    if (next === "1" && requested) {
+      const mode = intent.get("mode");
+      setEditor({ kind: "thread", project: requested, mode: mode === "chat" || mode === "work" ? mode : undefined,
+        taskId: intent.get("task") ?? undefined });
+    }
   }, [loading, loadError, projects, intent]);
 
   function choose(projectId: string, threadId: string | null) {

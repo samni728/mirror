@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 
 type AgentFields = { name: string; role: string; instructions: string };
 type AgentProfile = AgentFields & { updatedAt: string };
@@ -8,10 +8,6 @@ type Draft = { id?: string; title: string; content: string };
 
 const emptyProfile: AgentFields = { name: "", role: "", instructions: "" };
 const fullWidth = { gridColumn: "1 / -1" };
-const textareaStyle: CSSProperties = {
-  boxSizing: "border-box", width: "100%", minWidth: 0, padding: 6, color: "inherit",
-  border: "1px solid #cbd5c8", borderRadius: 6, background: "#fff", font: "inherit", resize: "vertical",
-};
 
 async function localRequest<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...options });
@@ -104,7 +100,7 @@ function AgentProfilePanel({ projectId }: { projectId: string }) {
             onChange={(event) => setProfile({ ...profile, name: event.target.value })} /></label>
           <label>Agent 职责<input maxLength={200} disabled={!!pending} value={profile.role}
             onChange={(event) => setProfile({ ...profile, role: event.target.value })} /></label>
-          <label style={fullWidth}>Agent 工作说明<textarea style={textareaStyle} maxLength={16_000} rows={4}
+          <label style={fullWidth}>Agent 工作说明<textarea maxLength={16_000} rows={4}
             disabled={!!pending} value={profile.instructions} onChange={(event) => setProfile({ ...profile, instructions: event.target.value })} /></label>
           <div className="pb-actions"><button type="submit" className="pb-primary" disabled={!!pending}>
             {pending === "profile" ? "正在保存…" : "保存 Agent 配置"}
@@ -123,7 +119,7 @@ function AgentProfilePanel({ projectId }: { projectId: string }) {
         {draft && <form className="pb-form" aria-label="本地文档编辑" onSubmit={(event) => void saveNote(event)}>
           <label style={fullWidth}>文档标题<input maxLength={120} disabled={!!pending} required value={draft.title}
             onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-          <label style={fullWidth}>正文<textarea style={textareaStyle} maxLength={24_000} rows={8}
+          <label style={fullWidth}>正文<textarea maxLength={24_000} rows={8}
             disabled={!!pending} value={draft.content} onChange={(event) => setDraft({ ...draft, content: event.target.value })} /></label>
           <div className="pb-actions">
             <button type="submit" className="pb-primary" disabled={!!pending}>{pending === "note" ? "正在保存…" : "保存文档"}</button>

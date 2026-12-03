@@ -36,6 +36,21 @@ test.after(async () => {
 });
 
 test.describe("Mirror project workbench", () => {
+test("new conversations use the saved project mode unless explicitly selected", async () => {
+  useAccount("workspace-thread-mode");
+  const created = await request("POST", "/projects", { name: "Task", defaultThreadMode: "work" });
+  assert.equal(created.statusCode, 201);
+  const project = created.json();
+  assert.equal((await request("GET", "/projects")).json().projects[0].defaultThreadMode, "work");
+  const url = `/projects/${project.id}/threads`;
+  const first = (await request("POST", url, { title: "Use project mode" })).json();
+  assert.equal(first.mode, "work");
+  assert.equal((await request("POST", url, { title: "Explicit mode", mode: "chat" })).json().mode, "chat");
+  assert.equal((await request("PATCH", `/projects/${project.id}`, { defaultThreadMode: "chat" })).statusCode, 200);
+  assert.equal((await request("POST", url, { title: "New project mode" })).json().mode, "chat");
+  assert.equal((await request("GET", `/threads/${first.id}`)).json().mode, "work");
+});
+
 test("projects and threads use existing Mirror access control and account isolation", async () => {
   useAccount("workspace-owner");
   assert.equal((await request("GET", "/projects", undefined, { host: "localhost" })).statusCode, 401);

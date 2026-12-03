@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import { embeddedWorkbenchPath, inEmbeddedWorkbench } from "./workbench-embedded.js";
 import LocalAgentProfile from "./LocalAgentProfile.js";
 
-type Mode = "chat" | "work";
 type Period = "day" | "week" | "month" | "all";
 type TaskState = "planned" | "in_progress" | "blocked" | "review" | "completed";
 type RelationKind = "depends_on" | "affects" | "related";
@@ -10,7 +9,7 @@ type Task = {
   id: string; projectId: string; title: string; state: TaskState; progress: number;
   dueDate: string | null; threadId: string | null; updatedAt: string;
 };
-type Thread = { id: string; title: string; mode: Mode; updatedAt: string; upstreamConversationId: string | null };
+type Thread = { id: string; title: string; upstreamConversationId: string | null };
 type Project = {
   id: string; name: string; upstreamProjectId: string | null; threads: Thread[];
   repository: string | null; branch: string; localCommit: string | null;
@@ -59,8 +58,8 @@ function inPeriod(task: Task, period: Period, today: Date): boolean {
   return task.dueDate >= dateKey(start) && task.dueDate <= dateKey(end);
 }
 
-function threadUrl(projectId: string, mode: Mode, taskId?: string): string {
-  const query = new URLSearchParams({ project: projectId, new: "1", mode });
+function threadUrl(projectId: string, taskId?: string): string {
+  const query = new URLSearchParams({ project: projectId, new: "1" });
   if (taskId) query.set("task", taskId);
   return embeddedWorkbenchPath(`/mirror/workbench?${query}`);
 }
@@ -286,11 +285,15 @@ function ProjectDetail({ project, snapshot, reload, select }: {
   return <article className="pb-panel pb-detail" aria-label={`${project.name}项目详情`}>
     <header className="pb-row"><div><h2>{project.name}</h2>
       <p className="pb-meta">{project.upstreamProjectId ? `ChatGPT Project · ${project.upstreamProjectId}` : "未绑定 ChatGPT Project"}</p></div>
-      <div className="pb-actions">
-        <a className="pb-button" href={threadUrl(project.id, "chat")}>新建 Chat Thread</a>
-        <a className="pb-button pb-primary" href={threadUrl(project.id, "work")}>新建 Work Thread</a>
-      </div>
     </header>
+    <section className="pb-section" aria-label="项目对话">
+      <div className="pb-row"><h3>对话</h3>
+        <a className="pb-button" href={threadUrl(project.id)}>新建对话</a>
+      </div>
+      {project.threads.length ? <ul className="pb-threads">{project.threads.map((thread) => <li key={thread.id}>
+        <a href={existingThreadUrl(thread.id)}>{thread.title}<span aria-hidden="true">›</span></a>
+      </li>)}</ul> : <p className="pb-meta">暂无对话。</p>}
+    </section>
     <section className="pb-section"><div className="pb-row"><h3>任务进程</h3><button type="button" onClick={() => setEditing(null)}>新建任务</button></div>
       {editing !== undefined && <TaskEditor key={editing?.id ?? "new"} task={editing} project={project} onCancel={() => setEditing(undefined)} onSave={() => { setEditing(undefined); reload(); }} />}
       {!tasks.length && <p className="pb-meta">这个项目还没有任务。</p>}
@@ -298,15 +301,11 @@ function ProjectDetail({ project, snapshot, reload, select }: {
         <div><strong>{task.title}</strong><small>{task.dueDate ?? "未安排日期"}</small></div>
         <State state={task.state} /><Progress value={task.progress} />
         <div className="pb-actions">
-          <a href={task.threadId ? existingThreadUrl(task.threadId) : threadUrl(project.id, "work", task.id)}>{task.threadId ? "继续原 Thread" : "开始 Work"}</a>
+          {task.threadId ? <a href={existingThreadUrl(task.threadId)}>查看对话</a> : task.state !== "completed" &&
+            <a href={threadUrl(project.id, task.id)}>新建关联对话</a>}
           <button type="button" onClick={() => setEditing(task)}>编辑</button>
         </div>
       </li>)}</ul>
-    </section>
-    <section className="pb-section"><h3>Thread</h3>
-      {project.threads.length ? <ul className="pb-threads">{project.threads.map((thread) => <li key={thread.id}>
-        <span className="pb-mode">{thread.mode === "work" ? "Work" : "Chat"}</span><a href={existingThreadUrl(thread.id)}>{thread.title}</a>
-      </li>)}</ul> : <p className="pb-meta">暂无 Thread。</p>}
     </section>
     <section className="pb-section"><h3>项目关联</h3>
       {!relations.length && <p className="pb-meta">尚未添加跨项目关联。</p>}
@@ -383,7 +382,7 @@ export default function ProjectBoard() {
               const complete = projectTasks.filter((task) => task.state === "completed").length;
               const progress = projectTasks.length ? Math.round(projectTasks.reduce((sum, task) => sum + task.progress, 0) / projectTasks.length) : null;
               return <button key={item.id} type="button" className="pb-project" aria-label={`查看 ${item.name}`} aria-pressed={selected === item.id} onClick={() => select(item.id)}>
-                <span><strong>{item.name}</strong><small>{projectTasks.length} 项任务 · {item.threads.length} 条 Thread</small></span>
+                <span><strong>{item.name}</strong><small>{projectTasks.length} 项任务 · {item.threads.length} 条对话</small></span>
                 {projectTasks.length > 0 && complete === projectTasks.length ? <State state="completed" /> : <Progress value={progress} />}
               </button>;
             })}</div>

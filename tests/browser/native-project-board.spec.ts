@@ -10,10 +10,10 @@ test.describe("browser / native ChatGPT project board", () => {
             <button data-sidebar-destination="home" aria-label="Home">Home</button>
             <button data-sidebar-destination="builtin:customize" aria-label="Plugins">Plugins</button>
           </div></nav>
-          <div data-sidebar-navigation-root><a href="/c/example">原来的 ChatGPT 会话</a></div>
+          <div data-sidebar-navigation-root><a href="#original-chat">原来的 ChatGPT 会话</a></div>
         </aside>
         <main data-app-shell-main-surface style="margin-inline-start:245px">
-          <header data-app-shell-titlebar>ChatGPT</header>
+          <header data-app-shell-titlebar><button>Chat</button><button>Work</button></header>
           <div data-app-shell-main-content-layout style="height:700px">
             <textarea id="prompt-textarea" aria-label="ChatGPT 输入">保留这条草稿</textarea>
           </div>
@@ -25,6 +25,8 @@ test.describe("browser / native ChatGPT project board", () => {
     await page.addScriptTag({ content: injectionJs });
     const rail = page.locator("nav[data-app-navigation-rail]");
     const entry = rail.getByRole("button", { name: "项目进度" });
+    const nativeModes = page.locator("[data-app-shell-titlebar]");
+    await expect(nativeModes.getByRole("button", { name: "Work" })).toBeVisible();
     await expect(entry).toBeVisible();
     expect(await entry.evaluate((el) => el.previousElementSibling?.getAttribute("data-sidebar-destination"))).toBe("builtin:customize");
     await entry.click();
@@ -34,8 +36,11 @@ test.describe("browser / native ChatGPT project board", () => {
     const frame = center.frameLocator('iframe[title="项目进度"]');
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
     await expect(frame.getByRole("navigation", { name: "Mirror" })).toHaveCount(0);
-    await page.getByRole("button", { name: "返回 ChatGPT" }).click();
+    await expect(page.getByRole("button", { name: "返回 ChatGPT" })).toHaveCount(0);
+    await expect(nativeModes).toBeHidden();
+    await page.getByRole("link", { name: "原来的 ChatGPT 会话" }).click();
     await expect(entry).toHaveAttribute("aria-expanded", "false");
+    await expect(nativeModes.getByRole("button", { name: "Work" })).toBeVisible();
     await expect(page.getByLabel("ChatGPT 输入")).toHaveValue("保留这条草稿");
   });
 });

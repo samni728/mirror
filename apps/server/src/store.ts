@@ -344,6 +344,7 @@ export interface WorkbenchProject {
   name: string;
   folder: string;
   model: string;
+  defaultThreadMode: WorkbenchThreadMode;
   instructions: string;
   memory: string;
   upstreamProjectId: string | null;
@@ -363,9 +364,11 @@ interface WorkbenchThreadSummary {
   upstreamConversationId: string | null;
 }
 
-type ProjectSettings = Omit<WorkbenchProject, "id" | "upstreamProjectId" | "requireProjectOnlyMemory" | keyof WorkbenchRepositorySettings> &
-  Partial<Pick<WorkbenchProject, "upstreamProjectId" | "requireProjectOnlyMemory">>;
+type WorkbenchOptionalSettings = "upstreamProjectId" | "requireProjectOnlyMemory" | "defaultThreadMode";
+type ProjectSettings = Omit<WorkbenchProject, "id" | WorkbenchOptionalSettings | keyof WorkbenchRepositorySettings> &
+  Partial<Pick<WorkbenchProject, WorkbenchOptionalSettings>>;
 const projectFields = `p.id, p.name, p.folder, p.model, p.instructions, p.memory,
+  p.default_thread_mode AS defaultThreadMode,
   p.upstream_project_id AS upstreamProjectId, p.require_project_only_memory AS requireProjectOnlyMemory,
   p.repository, p.branch, p.local_commit AS localCommit`;
 type WorkbenchProjectRow = Omit<WorkbenchProject, "requireProjectOnlyMemory"> & { requireProjectOnlyMemory: number };
@@ -420,27 +423,29 @@ export function createWorkbenchProject(accountId: string, settings: ProjectSetti
   const upstreamProjectId = settings.upstreamProjectId ?? null;
   const requireProjectOnlyMemory = settings.requireProjectOnlyMemory ?? false;
   db.prepare(`
-    INSERT INTO workbench_projects (id, account_id, name, folder, model, instructions, memory, upstream_project_id, require_project_only_memory)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO workbench_projects (id, account_id, name, folder, model, instructions, memory,
+      upstream_project_id, require_project_only_memory, default_thread_mode)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, accountId, settings.name, settings.folder, settings.model, settings.instructions, settings.memory,
-    upstreamProjectId, Number(requireProjectOnlyMemory));
+    upstreamProjectId, Number(requireProjectOnlyMemory), settings.defaultThreadMode ?? "chat");
   return getWorkbenchProject(accountId, id)!;
 }
 
 export function updateWorkbenchProject(accountId: string, project: WorkbenchProject): WorkbenchProject {
   db.prepare(`
     UPDATE workbench_projects SET name = ?, folder = ?, model = ?, instructions = ?, memory = ?,
-      upstream_project_id = ?, require_project_only_memory = ?
+      upstream_project_id = ?, require_project_only_memory = ?, default_thread_mode = ?
     WHERE account_id = ? AND id = ?
   `).run(project.name, project.folder, project.model, project.instructions, project.memory,
-    project.upstreamProjectId, Number(project.requireProjectOnlyMemory), accountId, project.id);
+    project.upstreamProjectId, Number(project.requireProjectOnlyMemory), project.defaultThreadMode, accountId, project.id);
   return project;
 }
 
-export function createWorkbenchThread(accountId: string, projectId: string, title: string, mode: WorkbenchThreadMode = "chat", taskId?: string) {
+export function createWorkbenchThread(accountId: string, projectId: string, title: string, requestedMode?: WorkbenchThreadMode, taskId?: string) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const project = getWorkbenchProject(accountId, projectId);
+    const mode = requestedMode ?? project?.defaultThreadMode ?? "chat";
     if (project && taskId) {
       const task = db.prepare("SELECT state, thread_id AS threadId FROM workbench_board_tasks WHERE id = ? AND project_id = ?")
         .get(taskId, projectId) as { state: BoardTaskState; threadId: string | null } | undefined;

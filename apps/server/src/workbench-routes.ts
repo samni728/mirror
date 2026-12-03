@@ -21,6 +21,7 @@ const settings = z.object({
   name: z.string().trim().min(1).max(120),
   folder: z.string().trim().max(512).default(""),
   model: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).default("auto"),
+  defaultThreadMode: z.enum(["chat", "work"]).default("chat"),
   instructions: z.string().trim().max(16_384).default(""),
   memory: z.string().trim().max(16_384).default(""),
   upstreamProjectId: z.string().trim().regex(nativeProjectId).nullable().default(null),
@@ -30,6 +31,7 @@ const settingsPatch = z.object({
   name: settings.shape.name.optional(),
   folder: settings.shape.folder.removeDefault().optional(),
   model: settings.shape.model.removeDefault().optional(),
+  defaultThreadMode: settings.shape.defaultThreadMode.removeDefault().optional(),
   instructions: settings.shape.instructions.removeDefault().optional(),
   memory: settings.shape.memory.removeDefault().optional(),
   upstreamProjectId: settings.shape.upstreamProjectId.removeDefault().optional(),
@@ -38,7 +40,7 @@ const settingsPatch = z.object({
 const idParam = z.object({ id: z.string().uuid() });
 const threadBody = z.object({
   title: z.string().trim().min(1).max(120),
-  mode: z.enum(["chat", "work"]).default("chat"),
+  mode: settings.shape.defaultThreadMode.removeDefault().optional(),
   taskId: z.string().uuid().optional(),
 }).strict();
 const restoreBody = z.object({

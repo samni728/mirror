@@ -181,6 +181,10 @@ const migrations = [
       CREATE INDEX workbench_local_notes_project_idx ON workbench_local_notes (project_id, updated_at DESC);
     `);
   },
+  function workbenchProjectThreadMode(db: DatabaseSync): void {
+    db.exec(`ALTER TABLE workbench_projects ADD COLUMN default_thread_mode TEXT NOT NULL DEFAULT 'chat'
+      CHECK (default_thread_mode IN ('chat', 'work'));`);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;
