@@ -24,14 +24,14 @@ type Candidate = {
   projectId: string; nodeId: string; taskId: string; nexusProject: string;
   title: string; status: string; phase: string; stepId: string | null; stepStatus: string | null;
   checkpointVersion: string | null; checkpointAt?: string; enabled: boolean; observedAt: string;
-  officialProjectVerified: boolean;
+  officialProjectVerified: boolean; requiresApproval?: boolean;
 };
 type Selected = Candidate & { stepId: string; checkpointVersion: string };
 
 export function selectBoardFollowTasks(tasks: Candidate[], now: number, alreadyClaimed: (task: Selected) => boolean, stalledAfterMs = 0): Selected[] {
   return tasks.flatMap((task) => {
     const age = now - Date.parse(task.observedAt);
-    if (!task.enabled || !task.officialProjectVerified || task.status !== "active" || task.phase !== "execute" ||
+    if (!task.enabled || !task.officialProjectVerified || task.requiresApproval || task.status !== "active" || task.phase !== "execute" ||
       task.stepStatus !== "in_progress" || !task.stepId || !task.checkpointVersion || !Number.isFinite(age) || age < -5_000 || age > freshnessMs ||
       !/^[a-z][a-z0-9_-]{0,63}$/.test(task.nexusProject) || ![task.nodeId, task.taskId, task.stepId].every((id) => identifier.test(id))) return [];
     if (stalledAfterMs) {

@@ -2,11 +2,13 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   deleteWorkbenchBoardRelation,
+  findVerifiedWorkbenchThread,
   getWorkbenchBoard,
   saveWorkbenchBoardRelation,
   saveWorkbenchBoardTask,
   updateWorkbenchRepository,
 } from "./store.js";
+import { nativeConversationId, nativeProjectId } from "./workbench-project.js";
 
 const prefix = "/api/workbench/board";
 const idParam = z.object({ id: z.string().uuid() });
@@ -52,7 +54,19 @@ const relationBody = z.object({
 }).strict();
 
 export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: () => string): void {
-  app.get(prefix, () => getWorkbenchBoard(accountKey()));
+  app.get(prefix, () => {
+    const account = accountKey();
+    const board = getWorkbenchBoard(account);
+    const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
+    const links = board.projects.flatMap(({ name, upstreamProjectId, threads }) => {
+      if (name !== "Task" || !upstreamProjectId || !nativeProjectId.test(upstreamProjectId)) return [];
+      return threads.flatMap(({ id, title, upstreamConversationId }) =>
+        upstreamConversationId && nativeConversationId.test(upstreamConversationId) &&
+          findVerifiedWorkbenchThread(account, upstreamProjectId, upstreamConversationId)
+          ? [{ threadId: id, title, nativePath: `${base}/g/${upstreamProjectId}/c/${upstreamConversationId}` }] : []);
+    });
+    return links.length === 1 ? { ...board, coordination: links[0] } : board;
+  });
 
   app.post(`${prefix}/projects/:id/tasks`, { bodyLimit: 4096 }, (req, reply) => {
     const { id } = idParam.parse(req.params);

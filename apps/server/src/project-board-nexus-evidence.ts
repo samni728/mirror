@@ -12,6 +12,8 @@ const taskEvidence = z.object({
   totalSteps: z.number().int().nonnegative(),
   review: z.enum(["pass", "failed", "not_started", "unknown"]),
   observedAt: z.string().datetime(),
+  updatedAt: z.string().datetime().optional(),
+  requiresApproval: z.boolean().optional(),
 }).refine((task) => task.completedSteps <= task.totalSteps);
 const evidenceFile = z.array(z.object({ accountId: z.string().min(1), projectId: z.string().uuid(), tasks: z.array(taskEvidence).max(30) })).max(100);
 
@@ -29,19 +31,23 @@ async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
   finally { await handle.close(); }
 }
 
+export async function readOfficialBoardTasks(accountId: string, projects: ReturnType<typeof getWorkbenchBoard>["projects"]) {
+  const allowed = new Set(projects.map(({ id }) => id));
+  const history = await loadEvidence();
+  const tasks = readLiveBoardTasks(accountId, projects);
+  const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
+  const historical = history.filter((item) => item.accountId === accountId && allowed.has(item.projectId)).flatMap(({ projectId, tasks }) =>
+    tasks.filter(({ id }) => !live.has(`${projectId}/${id}`)).map(({ id: taskId, ...task }) =>
+      ({ ...task, projectId, taskId, available: false, enabled: false, officialProjectVerified: false, phase: undefined, threadId: null })));
+  return [...tasks, ...historical];
+}
+
 export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () => string): void {
   app.get("/api/workbench/board/official", async (_request, reply) => {
     const accountId = accountKey();
-    const projects = getWorkbenchBoard(accountId).projects;
-    const allowed = new Set(projects.map(({ id }) => id));
-    const history = await loadEvidence();
+    const tasks = await readOfficialBoardTasks(accountId, getWorkbenchBoard(accountId).projects);
     if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
-    const tasks = readLiveBoardTasks(accountId, projects);
-    const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
-    const historical = history.filter((item) => item.accountId === accountId && allowed.has(item.projectId)).flatMap(({ projectId, tasks }) =>
-      tasks.filter(({ id }) => !live.has(`${projectId}/${id}`)).map(({ id: taskId, ...task }) =>
-        ({ ...task, projectId, taskId, available: false, enabled: false, officialProjectVerified: false })));
-    return reply.header("Cache-Control", "no-store").send({ tasks: [...tasks, ...historical] });
+    return reply.header("Cache-Control", "no-store").send({ tasks });
   });
   app.get("/api/workbench/board/projects/:id/official", async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);

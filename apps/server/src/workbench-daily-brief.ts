@@ -1,0 +1,104 @@
+import type { FastifyInstance } from "fastify";
+import { readOfficialBoardTasks } from "./project-board-nexus-evidence.js";
+import { getSession, getWorkbenchBoard, getWorkbenchDailyBrief, saveWorkbenchDailyBrief } from "./store.js";
+
+type Board = ReturnType<typeof getWorkbenchBoard>;
+type OfficialTasks = Awaited<ReturnType<typeof readOfficialBoardTasks>>;
+type BriefItem = { id: string; projectId: string; title: string; threadId?: string | null; status: string; dueDate?: string | null };
+type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
+
+function localDay(clock: Intl.DateTimeFormat, date: Date): { day: string; hour: number } {
+  const parts = Object.fromEntries(clock.formatToParts(date).map(({ type, value }) => [type, value]));
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+}
+
+function offsetDay(day: string, offset: number): string {
+  const date = new Date(day + "T12:00:00Z");
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+function localClock(timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+  });
+}
+
+function validDate(value?: string): Date | undefined {
+  if (!value) return;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+export function projectDailyBrief(board: Board, official: OfficialTasks, clock: Intl.DateTimeFormat, now: Date): DailyBrief {
+  const { day } = localDay(clock, now);
+  const weekday = new Date(day + "T12:00:00Z").getUTCDay();
+  const start = offsetDay(day, -((weekday + 6) % 7));
+  const end = offsetDay(start, 6);
+  const completed: BriefItem[] = [];
+  const attention: BriefItem[] = [];
+  const due: BriefItem[] = [];
+  const covered = new Set(official.map(({ projectId }) => projectId));
+  for (const { id, title, projectId, state: status, threadId, updatedAt, dueDate } of board.tasks) {
+    const item = { id, title, projectId, status, threadId, dueDate };
+    if (status !== "completed" && dueDate) due.push(item);
+    if (covered.has(projectId)) continue;
+    if (status === "completed" && localDay(clock, new Date(updatedAt)).day === day) completed.push(item);
+    if (status === "review" || status === "blocked") attention.push(item);
+  }
+  for (const task of official) {
+    const item = { id: task.taskId, title: task.title, projectId: task.projectId, status: task.status, threadId: task.threadId };
+    const updatedAt = validDate(task.updatedAt);
+    if (task.review === "pass" && task.status === "completed" && updatedAt && localDay(clock, updatedAt).day === day) completed.push(item);
+    if (task.status === "completed" || task.status === "cancelled") continue;
+    if (task.requiresApproval) attention.push({ ...item, status: "approval" });
+    else if (task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") attention.push({ ...item, status: "review" });
+    else if (task.status === "blocked") attention.push(item);
+  }
+  due.sort((a, b) => a.dueDate!.localeCompare(b.dueDate!));
+  return { day, generatedAt: now.toISOString(), completed, attention,
+    weekDue: due.filter(({ dueDate }) => dueDate! >= start && dueDate! <= end),
+    overdue: due.filter(({ dueDate }) => dueDate! < day) };
+}
+
+export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: () => string): void {
+  const timeZone = process.env.MIRROR_BOARD_DAILY_TIMEZONE?.trim();
+  let clock: Intl.DateTimeFormat | undefined;
+  if (timeZone) {
+    try { clock = localClock(timeZone); }
+    catch { app.log.warn("Invalid Mirror daily brief time zone"); }
+  }
+  let timer: NodeJS.Timeout | undefined;
+  let running = false;
+  let closed = false;
+
+  async function tick() {
+    if (!timeZone || !clock || running || closed || !getSession()) return;
+    const now = new Date();
+    const { day, hour } = localDay(clock, now);
+    if (hour < 10) return;
+    const account = accountKey();
+    const prior = getWorkbenchDailyBrief(account, timeZone);
+    if (prior && (JSON.parse(prior) as DailyBrief).day >= day) return;
+    running = true;
+    try {
+      const board = getWorkbenchBoard(account);
+      const official = await readOfficialBoardTasks(account, board.projects);
+      if (closed || !getSession() || accountKey() !== account) return;
+      saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, official, clock, now)));
+    } finally {
+      running = false;
+    }
+  }
+
+  app.get("/api/workbench/board/daily-brief", (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!clock || !timeZone) return { configured: false };
+    const prior = getWorkbenchDailyBrief(accountKey(), timeZone);
+    return { configured: true, timeZone, brief: prior ? JSON.parse(prior) as DailyBrief : null };
+  });
+  if (!clock) return;
+  const run = () => void tick().catch(() => app.log.warn("Unable to generate Mirror daily brief"));
+  app.addHook("onReady", async () => { run(); timer = setInterval(run, 60_000); timer.unref(); });
+  app.addHook("onClose", async () => { closed = true; clearInterval(timer); });
+}

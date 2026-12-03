@@ -64,8 +64,9 @@ const officialTask = z.object({
     title: z.string().max(200).transform((value) => value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim()).pipe(z.string().min(1)),
     status: z.enum(["active", "blocked", "cancelled", "completed"]), phase: taskPhase,
     updated_at: timestamp, steps: z.array(officialStep).max(200),
+    approval_required: z.boolean().optional(),
     current_step_id: officialId.nullish(),
-    current_step: z.object({ id: officialId, status: stepState.optional() }).nullish(),
+    current_step: z.object({ id: officialId, status: stepState.optional(), approval_required: z.boolean().optional() }).nullish(),
     review_status: z.enum(["not_started", "pending", "pass", "failed"]).optional(),
     final_review: z.object({ status: reviewStatus, missing_checks: z.array(z.unknown()).max(100).optional() }).nullish(),
   }),
@@ -102,6 +103,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
     title: task.title, status: awaitingReview ? "unknown" : task.status, phase: awaitingReview ? "review" : task.phase,
     stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: step?.updated_at ?? task.updated_at,
     checkpointAt: step?.updated_at ?? task.updated_at,
+    requiresApproval: task.approval_required === true || task.current_step?.approval_required === true,
     officialProjectVerified: task.project === target.nexusProject,
     completedSteps, totalSteps, progress: totalSteps ? Math.floor(completedSteps * 100 / totalSteps) : null, review,
     observedAt: new Date().toISOString(), updatedAt: task.updated_at,
@@ -229,7 +231,8 @@ export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => s
       const target = configured.find((entry) => entry.projectId === projectId && entry.taskId === taskId);
       const task = target && getStoredLiveNexusTask(accountId, target);
       if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
-      if (selection.enabled && (!isFresh(task) || !task.officialProjectVerified || task.status !== "active")) {
+      if (selection.enabled && (!isFresh(task) || !task.officialProjectVerified || task.status !== "active" ||
+          task.phase !== "execute" || task.stepStatus !== "in_progress" || !task.stepId || task.requiresApproval)) {
         return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
       }
       targets.push(target);

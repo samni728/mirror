@@ -136,6 +136,18 @@ function writeSetting(key: string, value: string): void {
   ).run(key, value, new Date().toISOString());
 }
 
+export function getWorkbenchDailyBrief(accountId: string, timeZone: string): string | null {
+  return readSetting(`workbench_daily_brief:${JSON.stringify([accountId, timeZone])}`);
+}
+
+export function saveWorkbenchDailyBrief(accountId: string, timeZone: string, day: string, payload: string): void {
+  db.prepare(`
+    INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+    WHERE json_extract(settings.value, '$.day') < ?
+  `).run(`workbench_daily_brief:${JSON.stringify([accountId, timeZone])}`, payload, new Date().toISOString(), day);
+}
+
 function migrateLegacyStore(): void {
   if (!existsSync(LEGACY_STORE_FILE) || readSetting("session")) return;
   try {
@@ -362,6 +374,7 @@ interface WorkbenchThreadSummary {
   mode: WorkbenchThreadMode;
   updatedAt: string;
   upstreamConversationId: string | null;
+  lastUserMessageAt?: string | null;
 }
 
 type WorkbenchOptionalSettings = "upstreamProjectId" | "requireProjectOnlyMemory" | "defaultThreadMode";
@@ -402,7 +415,9 @@ export function listWorkbenchProjects(accountId: string) {
   const projects = (db.prepare(`SELECT ${projectFields} FROM workbench_projects p WHERE p.account_id = ? ORDER BY p.name, p.id`)
     .all(accountId) as WorkbenchProjectRow[]).map(mapWorkbenchProject);
   const threads = db.prepare(`
-    SELECT t.project_id AS projectId, t.id, t.title, t.mode, c.updated_at AS updatedAt, c.upstream_id AS upstreamConversationId
+    SELECT t.project_id AS projectId, t.id, t.title, t.mode, c.updated_at AS updatedAt, c.upstream_id AS upstreamConversationId,
+      (SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id
+        AND m.role = 'user' AND m.status = 'completed') AS lastUserMessageAt
     FROM workbench_threads t JOIN conversations c ON c.id = t.conversation_id
     WHERE c.account_id = ? ORDER BY c.updated_at DESC, c.id
   `).all(accountId) as unknown as Array<{ projectId: string } & WorkbenchThreadSummary>;
@@ -693,6 +708,7 @@ export interface LiveNexusTaskEvidence {
   stepStatus: string | null;
   checkpointVersion: string;
   checkpointAt?: string;
+  requiresApproval?: boolean;
   officialProjectVerified: boolean;
   completedSteps: number;
   totalSteps: number;

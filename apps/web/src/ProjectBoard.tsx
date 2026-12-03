@@ -9,24 +9,31 @@ type Task = {
   id: string; projectId: string; title: string; state: TaskState; progress: number;
   dueDate: string | null; threadId: string | null; updatedAt: string;
 };
-type Thread = { id: string; title: string; upstreamConversationId: string | null };
+type Thread = { id: string; title: string; upstreamConversationId: string | null; lastUserMessageAt?: string | null };
 type Project = {
   id: string; name: string; upstreamProjectId: string | null; threads: Thread[];
   repository: string | null; branch: string; localCommit: string | null;
 };
 type Relation = { sourceId: string; targetId: string; kind: RelationKind; summary: string; updatedAt: string };
-type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[] };
+type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
+  coordination?: { threadId: string; title: string; nativePath: string } };
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
 type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
-  status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; completedSteps: number; totalSteps: number;
-  review: string; observedAt?: string; available: boolean; enabled: boolean; officialProjectVerified: boolean; };
+  status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepId?: string | null; stepStatus?: string | null;
+  completedSteps: number; totalSteps: number;
+  review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
+  available: boolean; enabled: boolean; officialProjectVerified: boolean; };
 type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
-  progress: number | null; threadId?: string | null; official?: OfficialTask };
+  progress: number | null; threadId?: string | null; official?: OfficialTask; updatedAt?: string; discussionPending?: boolean };
+type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed";
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: Array<{
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[];
 }> };
+type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null };
+type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
+type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefReport | null };
 
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
 const relationNames: Record<RelationKind, string> = { depends_on: "依赖", affects: "影响", related: "相关" };
@@ -268,6 +275,49 @@ const receiptStates: Record<string, string> = {
   uncertain: "回执待核实", not_dispatched: "本轮未调度", preflight_resumable: "发送前暂停",
 };
 
+const boardFilters: Record<BoardFilter, string> = {
+  all: "全部", attention: "待我处理", discussion: "今天聊过待跟进", approval: "待授权",
+  ready: "可交给 Agent", delegated: "已交给 Agent", in_progress: "进行中", completed: "已完成",
+};
+
+function canDelegate(task: OfficialTask, configured: boolean | undefined): boolean {
+  return Boolean(configured && task.available && task.officialProjectVerified && !task.requiresApproval && task.status === "active" &&
+    task.phase === "execute" && task.stepStatus === "in_progress" && task.stepId);
+}
+
+function matchesFilter(row: BoardRow, filter: BoardFilter, configured: boolean | undefined): boolean {
+  if (filter === "all") return true;
+  if (filter === "approval") return Boolean(row.official?.requiresApproval && row.state !== "completed" && row.state !== "cancelled");
+  if (filter === "attention") return !row.official?.requiresApproval && (row.state === "review" || row.state === "blocked");
+  if (filter === "discussion") return Boolean(row.discussionPending);
+  if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, configured));
+  if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
+  return row.state === filter;
+}
+
+function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id: string) => void }) {
+  const brief = snapshot.brief;
+  const groups = brief ? [
+    ["今日已完成", brief.completed], ["需要处理", brief.attention], ["本周计划", brief.weekDue], ["已到期", brief.overdue],
+  ] as const : [];
+  return <details className="pb-panel pb-brief">
+    <summary><strong>10:00 工作简报</strong>
+      {brief && <small>{brief.day} · 已完成 {brief.completed.length} · 待处理 {brief.attention.length} · 本周 {brief.weekDue.length}</small>}
+    </summary>
+    {!brief && <p className="pb-meta">下一次 10:00 生成简报 · {snapshot.timeZone}</p>}
+    {brief && <div className="pb-brief-groups">{groups.map(([title, items]) => <section key={title}>
+      <h3>{title}</h3>
+      {!items.length && <p className="pb-meta">暂无</p>}
+      <ul className="pb-task-list">{items.map((item) => <li key={item.id}>
+        {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
+          <button type="button" className="pb-brief-link" onClick={() => select(item.projectId)}>{item.title}</button>}
+        {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
+        {item.status === "approval" && <span className="pb-state pb-review">待授权</span>}
+      </li>)}</ul>
+    </section>)}</div>}
+  </details>;
+}
+
 export default function ProjectBoard() {
   const embedded = inEmbeddedWorkbench();
   const [snapshot, setSnapshot] = useState<Snapshot>();
@@ -277,7 +327,8 @@ export default function ProjectBoard() {
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [official, setOfficial] = useState<OfficialTask[]>([]);
   const [follow, setFollow] = useState<FollowSnapshot>();
-  const [filter, setFilter] = useState<BoardRow["state"] | "all">("all");
+  const [brief, setBrief] = useState<BriefSnapshot>();
+  const [filter, setFilter] = useState<BoardFilter>("all");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
   const project = snapshot?.projects.find((item) => item.id === selected);
@@ -286,16 +337,21 @@ export default function ProjectBoard() {
   const scheduled = tasks.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = tasks.filter((item) => !item.dueDate);
   const officialProjects = new Set(official.map(({ projectId }) => projectId));
-  const rows: BoardRow[] = [
-    ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
-      progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null, official: task })),
-    ...tasks.filter((task) => !officialProjects.has(task.projectId)),
-  ];
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
+  const rows: BoardRow[] = ([
+    ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
+      progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null, official: task, updatedAt: task.updatedAt })),
+    ...tasks.filter((task) => !officialProjects.has(task.projectId)),
+  ] satisfies BoardRow[]).map((row) => {
+    if (!row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
+    const lastMessage = projects.get(row.projectId)?.threads.find((item) => item.id === row.threadId)?.lastUserMessageAt;
+    if (!lastMessage || !row.updatedAt) return row;
+    const saidAt = new Date(lastMessage);
+    return { ...row, discussionPending: dateKey(saidAt) === dateKey(today) && saidAt <= today && saidAt.getTime() > Date.parse(row.updatedAt) };
+  });
   const selection = rows.filter((row) => (!selected || selected === row.projectId));
-  const visible = selection.filter((row) => filter === "all" || row.state === filter);
-  const canChange = (task: OfficialTask) => Boolean(task.enabled ||
-    (follow?.configured && task.available && task.officialProjectVerified && task.status === "active"));
+  const visible = selection.filter((row) => matchesFilter(row, filter, follow?.configured));
+  const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow?.configured);
   const available = visible.flatMap(({ official }) => official && canChange(official) ? [official] : []);
   const showFollowControls = visible.some(({ official }) => official?.status === "active" || official?.enabled);
   const followAll = available.some((task) => !task.enabled);
@@ -340,13 +396,15 @@ export default function ProjectBoard() {
     async function load() {
       if (running) return;
       running = true;
-      const [taskResult, followResult] = await Promise.allSettled([
+      const [taskResult, followResult, briefResult] = await Promise.allSettled([
         boardRequest<{ tasks: OfficialTask[] }>("/official", options),
         boardRequest<FollowSnapshot>("/follow-status", options),
+        boardRequest<BriefSnapshot>("/daily-brief", options),
       ]);
       if (!controller.signal.aborted) {
         if (taskResult.status === "fulfilled") setOfficial(taskResult.value.tasks);
         if (followResult.status === "fulfilled") setFollow(followResult.value);
+        if (briefResult.status === "fulfilled") setBrief(briefResult.value);
       }
       running = false;
     }
@@ -360,13 +418,16 @@ export default function ProjectBoard() {
       <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
     </header>}
     <main className="pb-main">
-      <div className="pb-row pb-masthead"><h1>项目总览</h1><a className="pb-button pb-primary" href={embeddedWorkbenchPath("/mirror/workbench?new=project")}>新建项目</a></div>
+      <div className="pb-row pb-masthead"><h1>项目总览</h1><div className="pb-actions">
+        {snapshot?.coordination && <a className="pb-button" href={snapshot.coordination.nativePath} target={embedded ? "_top" : undefined}>打开调度对话</a>}
+        <a className="pb-button pb-primary" href={embeddedWorkbenchPath("/mirror/workbench?new=project")}>新建项目</a>
+      </div></div>
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>
-        <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(["all", "in_progress", "blocked", "review", "completed"] as const).map((key) => {
-          const count = selection.filter((row) => key === "all" || row.state === key).length;
-          const label = key === "all" ? "全部" : boardStates[key];
+        {brief?.configured && <DailyBrief snapshot={brief} select={select} />}
+        <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(Object.entries(boardFilters) as [BoardFilter, string][]).map(([key, label]) => {
+          const count = selection.filter((row) => matchesFilter(row, key, follow?.configured)).length;
           return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => setFilter(key)}>
             <span>{label}</span><strong>{count}</strong>
           </button>;
@@ -407,6 +468,8 @@ export default function ProjectBoard() {
               return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
                 <div><strong>{row.title}</strong><small>{projects.get(row.projectId)?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
+                {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
+                {matchesFilter(row, "approval", follow?.configured) && <span className="pb-state pb-review">待授权</span>}
                 <div className="pb-actions">
                   {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
@@ -416,9 +479,10 @@ export default function ProjectBoard() {
                   </label>}
                 </div>
                 {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
-                {receipt && <details className="pb-task-evidence"><summary>{receiptStates[receipt.state] ?? "回执待核实"}</summary>
-                  <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>
-                  {receipt.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
+                {task && <details className="pb-task-evidence"><summary>{receipt ? receiptStates[receipt.state] ?? "回执待核实" : "调度记录"}</summary>
+                  <small>Task ID <code>{task.taskId}</code>{task.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
+                  {receipt && <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>}
+                  {receipt?.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
                 </details>}
               </li>;
             })}</ul>

@@ -36,12 +36,19 @@
 .pb-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 20px; }
 .pb-counts > div { padding: 12px 15px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; border-radius: 14px; background: var(--pb-surface); }
 .pb-counts strong { font-size: 25px; line-height: 1; font-variant-numeric: tabular-nums; }
-.pb-board-filters { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.pb-board-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .pb-app .pb-board-filters button { display: flex; justify-content: space-between; align-items: center; gap: 5px; flex-wrap: wrap; padding: 12px; border-radius: 12px; }
 .pb-app .pb-board-filters button[aria-pressed=true] { background: var(--pb-hover); border-color: var(--pb-active); }
 .pb-columns { display: grid; grid-template-columns: minmax(225px, .82fr) minmax(330px, 1.55fr); gap: 18px; align-items: start; }
 .pb-overviews { display: grid; gap: 16px; }
 .pb-overviews > details > summary { cursor: pointer; font-weight: 600; }
+.pb-brief { margin-bottom: 16px; }
+.pb-brief > summary { cursor: pointer; }
+.pb-brief > summary small { margin-inline-start: 12px; color: var(--pb-muted); }
+.pb-brief-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
+.pb-brief-groups a { color: inherit; }
+.pb-app .pb-brief-link { background: transparent; border: 0; padding: 0; min-height: 0; text-underline-offset: 3px; text-decoration: underline; }
+.pb-brief-groups time { font-size: 12px; color: var(--pb-muted); }
 .pb-panel { padding: 19px; min-width: 0; background: var(--pb-bg); border: 1px solid var(--pb-border); border-radius: 17px; }
 .pb-panel h2 { margin: 0; font-size: 18px; font-weight: 650; }
 .pb-panel h3 { margin: 0; font-size: 15px; font-weight: 640; }
@@ -105,11 +112,15 @@
     color-scheme: dark;
   }
 }
-@media (max-width: 800px) { .pb-columns { grid-template-columns: 1fr; } }
+@media (max-width: 800px) {
+  .pb-columns { grid-template-columns: 1fr; }
+  .pb-board-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 520px) {
   .pb-top { align-items: flex-start; flex-direction: column; gap: 6px; padding-block: 9px; }
   .pb-top nav { gap: 12px; }
   .pb-counts { grid-template-columns: repeat(2, 1fr); }
   .pb-form { grid-template-columns: 1fr; }
   .pb-panel { padding: 13px; }
+  .pb-brief-groups { grid-template-columns: 1fr; }
 }

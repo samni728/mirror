@@ -11,7 +11,8 @@ process.env.MIRROR_WORKBENCH_ONLY = "1";
 process.env.MIRROR_API_KEY = "board-fixture-key";
 
 const { buildApp } = await import("../dist/index.js");
-const { saveVerifiedSession, deleteConversation, getWorkbenchThread, updateConversation, getConversation } = await import("../dist/store.js");
+const { saveVerifiedSession, deleteConversation, getWorkbenchThread, updateConversation, getConversation,
+  createWorkbenchProject, setWorkbenchVerifiedProject, addMessage } = await import("../dist/store.js");
 const { migrateDatabase } = await import("../dist/schema.js");
 const app = await buildApp();
 const headers = { host: "localhost", authorization: "Bearer board-fixture-key" };
@@ -34,6 +35,28 @@ test.after(async () => {
 });
 
 test.describe("server / native workbench board", () => {
+  test("the shared coordination link resolves a unique verified Task Project conversation", async () => {
+    const owner = "board-task-coordination";
+    const upstreamProjectId = "g-p-" + "1".repeat(32);
+    const upstream = "11111111-aaaa-4333-8444-555bbbbbcdef";
+    useAccount(owner);
+    const project = createWorkbenchProject(owner, { name: "Task", folder: "", model: "auto", instructions: "", memory: "", upstreamProjectId });
+    const thread = await createThread(project, "Existing shared thread");
+    const { conversationId } = getWorkbenchThread(owner, thread.id);
+    updateConversation({ ...getConversation(conversationId), conversationId: upstream });
+    assert.equal((await request("GET", "/board")).json().coordination, undefined);
+    const actualUserTurn = addMessage({ conversationId, role: "user", status: "completed", upstreamNodeId: null, content: "Follow up", events: [] });
+    addMessage({ conversationId, role: "assistant", status: "completed", upstreamNodeId: null, content: "Answer", events: [] });
+    setWorkbenchVerifiedProject(conversationId, upstreamProjectId);
+    const board = (await request("GET", "/board")).json();
+    assert.equal(board.projects[0].threads[0].lastUserMessageAt, actualUserTurn.createdAt);
+    assert.deepEqual(board.coordination, {
+      threadId: thread.id, title: thread.title, nativePath: `https://chatgpt.com/g/${upstreamProjectId}/c/${upstream}`,
+    });
+    useAccount("other-task-coordination-owner");
+    assert.equal((await request("GET", "/board")).json().coordination, undefined);
+  });
+
   test("a migrated legacy project and Thread receive only board defaults", () => {
     const db = new DatabaseSync(":memory:");
     try {
