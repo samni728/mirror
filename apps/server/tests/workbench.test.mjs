@@ -530,6 +530,86 @@ test("a required project-only memory policy fails closed on default and unknown 
   }
 });
 
+test("explicitly restoring legacy Threads verifies the entire selection and retains its original identities", async () => {
+  const account = "recover-workbench-threads";
+  useAccount(account);
+  const projectId = "g-p-22222222222222222222222222222222";
+  const otherProjectId = "g-p-33333333333333333333333333333333";
+  const ids = ["5e44191d-cd15-4221-aa33-7bced62c8561", "58bc3825-24bf-4822-b1d8-7bb64daa3665", "70d81919-33bd-4f9f-9154-f46a11da49a7"];
+  const legacy = ids.map((id, index) => {
+    const oldProject = store.createWorkbenchProject("default", { name: "Old " + index, folder: "", model: "old-model", instructions: "old-context", memory: "" });
+    const thread = store.createWorkbenchThread("default", oldProject.id, "Original " + index);
+    const local = store.getWorkbenchThread("default", thread.id).conversationId;
+    store.updateConversation({ ...store.getConversation(local), conversationId: id, currentNodeId: "answer", initialized: true });
+    const user = store.addMessage({ conversationId: local, upstreamNodeId: "question", role: "user", content: "Original prompt", status: "done", events: [] });
+    const answer = store.addMessage({ conversationId: local, upstreamNodeId: "answer", role: "assistant", content: "Original reply", status: "finished_successfully", events: [] });
+    return { thread, local, messageIds: [user.id, answer.id] };
+  });
+  let wrongProject = true;
+  let wrongBranch = false;
+  const upstreamRequests = [];
+  const original = globalThis.fetch;
+  const backend = stubBackend(account);
+  globalThis.fetch = async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    upstreamRequests.push(init?.method ?? "GET");
+    if (pathname === "/api/auth/session") {
+      const claims = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url");
+      return Response.json({ accessToken: `header.${claims}.signature` });
+    }
+    if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ id: projectId, memory_scope: "project_v2" });
+    const id = ids.find((item) => pathname.endsWith("/conversation/" + item));
+    if (!id) return backend(url, init);
+    const membership = id === ids[1] && wrongProject ? otherProjectId : projectId;
+    const wrong = id === ids[1] && wrongBranch;
+    const tip = id === ids[1] ? "next-answer" : "answer";
+    const message = (node, role) => ({ id: node, author: { role }, status: "finished_successfully", content: { parts: [node] } });
+    return Response.json({ conversation_id: id, gizmo_id: membership, current_node: tip, mapping: {
+      root: { parent: null, message: null },
+      question: { parent: "root", message: message("question", "user") },
+      answer: { parent: "question", message: message("answer", "assistant") },
+      "next-user": { parent: wrong ? "root" : "answer", message: message("next-user", "user") },
+      "next-answer": { parent: "next-user", message: message("next-answer", "assistant") },
+    } });
+  };
+  try {
+    const signIn = await app.inject({ method: "POST", url: "/api/session", headers, payload: { sessionToken: "explicit-legacy-restore-fixture-owner" } });
+    assert.equal(signIn.statusCode, 200, signIn.body);
+    assert.equal(signIn.json().accountId, account);
+    const reloadedStore = await import("../dist/store.js?workbench-restore-restart");
+    for (const item of legacy) assert.ok(reloadedStore.getWorkbenchThread("default", item.thread.id));
+    const target = (await request("POST", "/projects", { name: "Verified archive", upstreamProjectId: projectId, requireProjectOnlyMemory: true })).json();
+    const restore = () => request("POST", `/projects/${target.id}/restore-threads`, { conversationIds: ids.slice(0, 2) });
+    assert.equal((await restore()).statusCode, 409);
+    for (const item of legacy) assert.ok(store.getWorkbenchThread("default", item.thread.id));
+    wrongProject = false;
+    wrongBranch = true;
+    assert.equal((await restore()).statusCode, 409);
+    for (const item of legacy) assert.ok(store.getWorkbenchThread("default", item.thread.id));
+    wrongBranch = false;
+    const first = await restore();
+    assert.equal(first.statusCode, 200, first.body);
+    assert.deepEqual(first.json().threads, [
+      { ...legacy[0].thread, upstreamConversationId: ids[0], needsSync: false },
+      { ...legacy[1].thread, upstreamConversationId: ids[1], needsSync: true },
+    ]);
+    assert.deepEqual((await restore()).json(), first.json());
+    assert.ok(store.getWorkbenchThread("default", legacy[2].thread.id));
+    for (const item of legacy.slice(0, 2)) {
+      const detail = await request("GET", `/threads/${item.thread.id}`);
+      assert.equal(detail.json().thread.projectId, target.id);
+      assert.equal(detail.json().upstreamProjectMembership, "verified");
+      assert.equal(detail.json().model, "old-model");
+      assert.deepEqual(detail.json().messages.map(({ id }) => id), item.messageIds);
+      assert.equal(store.getWorkbenchThread(account, item.thread.id).conversationId, item.local);
+      assert.equal(store.getWorkbenchThread("default", item.thread.id), undefined);
+    }
+    assert.ok(upstreamRequests.every((method) => method === "GET"));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("dedicated workbench serves its permalink and does not forward unowned paths", async () => {
   const page = await app.inject({
     url: "/mirror/workbench?thread=placeholder",

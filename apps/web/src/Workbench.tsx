@@ -6,6 +6,11 @@ interface ThreadSummary {
   title: string;
 }
 
+interface RestoredThread extends ThreadSummary {
+  upstreamConversationId: string;
+  needsSync: boolean;
+}
+
 interface ProjectSettings {
   name: string;
   folder: string;
@@ -173,6 +178,79 @@ function NexusStatusDialog({ onClose }: { onClose: () => void }) {
       </div>
     </dialog>
   );
+}
+
+function RestoreThreadsDialog({ project, onClose, onRestored, onOpen }: {
+  project: Project;
+  onClose: () => void;
+  onRestored: (threads: RestoredThread[]) => void;
+  onOpen: (threadId: string) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [input, setInput] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [restored, setRestored] = useState<RestoredThread[]>([]);
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+
+  async function restore(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending || restored.length) return;
+    const conversationIds = input.trim().split(/\s+/);
+    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+    if (conversationIds.length > 8 || new Set(conversationIds).size !== conversationIds.length || conversationIds.some((id) => !uuid.test(id))) {
+      setError("请填写 1 至 8 个不同的 ChatGPT Conversation ID，每行一个。");
+      return;
+    }
+    setPending(true);
+    setError("");
+    try {
+      const { threads } = await request<{ threads: RestoredThread[] }>(
+        projectPath(project.id) + "/restore-threads", jsonRequest("POST", { conversationIds }),
+      );
+      setRestored(threads);
+      onRestored(threads);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <dialog ref={dialog} className="wb-dialog" aria-labelledby="wb-restore-title" onCancel={(event) => {
+    event.preventDefault();
+    if (!pending) onClose();
+  }}>
+    <form onSubmit={(event) => void restore(event)}>
+      <div className="wb-dialog-head">
+        <h2 id="wb-restore-title">恢复原有 Thread</h2>
+        <button type="button" className="wb-icon-button" aria-label="关闭" onClick={onClose} disabled={pending}>×</button>
+      </div>
+      {restored.length ? <div role="status">
+        <p>已恢复 {restored.length} 条 Thread。</p>
+        <ul>{restored.map((thread) => <li key={thread.id}>
+          <button type="button" className="wb-button" onClick={() => onOpen(thread.id)}>{thread.title}</button>
+          {thread.needsSync && <small> 打开后可同步 ChatGPT 的新消息。</small>}
+        </li>)}</ul>
+      </div> : <label className="wb-field">
+        ChatGPT Conversation ID
+        <textarea autoFocus required rows={5} value={input} maxLength={400} disabled={pending} onChange={(event) => setInput(event.target.value)} />
+        <small>先在 ChatGPT 中将对话移到「{project.name}」绑定的 Project。每行填写一个原对话 ID，保留原 Thread 和消息。</small>
+      </label>}
+      {error && <p className="wb-error" role="alert">{error}</p>}
+      <div className="wb-dialog-actions">
+        <button type="button" className="wb-button" onClick={onClose} disabled={pending}>{restored.length ? "完成" : "取消"}</button>
+        {!restored.length && <button type="submit" className="wb-button wb-primary" disabled={pending || !input.trim()}>
+          {pending ? "正在核实…" : "核实并恢复"}
+        </button>}
+      </div>
+    </form>
+  </dialog>;
 }
 
 function ProjectEditor({
@@ -557,10 +635,12 @@ export default function Workbench() {
   const [folderEnabled, setFolderEnabled] = useState(false);
   const [nexusEnabled, setNexusEnabled] = useState(false);
   const [nativeNexusDockEnabled, setNativeNexusDockEnabled] = useState(false);
+  const [legacyThreadRestoreEnabled, setLegacyThreadRestoreEnabled] = useState(false);
   const [showNexusStatus, setShowNexusStatus] = useState(false);
   const [selectedThread, setSelectedThread] = useState(() => new URLSearchParams(window.location.search).get("thread"));
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
+  const [restoreProject, setRestoreProject] = useState<Project | null>(null);
   const [mobileNav, setMobileNav] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -571,12 +651,13 @@ export default function Workbench() {
     const controller = new AbortController();
     setLoading(true);
     setLoadError("");
-    void request<{ projects: Project[]; folderEnabled: boolean; nexusEnabled?: boolean; nativeNexusDockEnabled?: boolean }>("/projects", { signal: controller.signal }).then((data) => {
+    void request<{ projects: Project[]; folderEnabled: boolean; nexusEnabled?: boolean; nativeNexusDockEnabled?: boolean; legacyThreadRestoreEnabled?: boolean }>("/projects", { signal: controller.signal }).then((data) => {
       if (!controller.signal.aborted) {
         setProjects(data.projects);
         setFolderEnabled(data.folderEnabled);
         setNexusEnabled(Boolean(data.nexusEnabled));
         setNativeNexusDockEnabled(Boolean(data.nativeNexusDockEnabled));
+        setLegacyThreadRestoreEnabled(Boolean(data.legacyThreadRestoreEnabled));
         setLoading(false);
       }
     }).catch((error) => {
@@ -680,6 +761,9 @@ export default function Workbench() {
             <h2>{missingThread ? "找不到此 Thread" : project ? "选择或新建 Thread" : "创建第一个项目"}</h2>
             <p>{project ? "在项目里保存会话，随时回到同一个 Thread 继续。" : "用项目文件夹、提示词和记忆组织你的 ChatGPT 会话。"}</p>
             {!project && <button type="button" className="wb-button wb-primary" onClick={() => setEditor({ kind: "project" })}>创建项目</button>}
+            {project?.upstreamProjectId && legacyThreadRestoreEnabled && (
+              <button type="button" className="wb-button" onClick={() => setRestoreProject(project)}>恢复原有 Thread</button>
+            )}
           </div>
         )}
       </main>
@@ -696,6 +780,17 @@ export default function Workbench() {
         onThread={(projectId, thread) => {
           setProjects((existing) => existing.map((item) => item.id === projectId ? { ...item, threads: [thread, ...item.threads] } : item));
           choose(projectId, thread.id);
+        }}
+      />}
+      {restoreProject && <RestoreThreadsDialog project={restoreProject} onClose={() => setRestoreProject(null)}
+        onRestored={(threads) => setProjects((existing) => existing.map((item) => {
+          if (item.id !== restoreProject.id) return item;
+          const ids = new Set(threads.map(({ id }) => id));
+          return { ...item, threads: [...threads, ...item.threads.filter(({ id }) => !ids.has(id))] };
+        }))}
+        onOpen={(id) => {
+          choose(restoreProject.id, id);
+          setRestoreProject(null);
         }}
       />}
       {showNexusStatus && <NexusStatusDialog onClose={() => setShowNexusStatus(false)} />}

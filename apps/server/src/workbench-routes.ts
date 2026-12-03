@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { assertWorkbenchProjectIdle, inspectWorkbenchNativeProject, syncWebConversation, type RunChatOptions } from "./chat-service.js";
+import { assertWorkbenchProjectIdle, inspectWorkbenchNativeProject, restoreWorkbenchThreads, syncWebConversation, type RunChatOptions } from "./chat-service.js";
 import {
   createWorkbenchProject,
   createWorkbenchThread,
@@ -36,6 +36,10 @@ const settingsPatch = z.object({
 }).strict();
 const idParam = z.object({ id: z.string().uuid() });
 const threadBody = z.object({ title: z.string().trim().min(1).max(120) }).strict();
+const restoreBody = z.object({
+  conversationIds: z.array(z.string().trim().uuid()).min(1).max(8)
+    .refine((ids) => new Set(ids).size === ids.length, "Provide each Conversation ID once"),
+}).strict();
 const chatBody = z.object({
   prompt: z.string().trim().min(1).max(32_000),
   includeContext: z.boolean().default(false),
@@ -68,11 +72,13 @@ export function registerWorkbenchRoutes(
   streamChat: (req: FastifyRequest, reply: FastifyReply, options: RunChatOptions) => Promise<void>,
 ): void {
   const prefix = "/api/workbench";
+  const dedicated = process.env.MIRROR_WORKBENCH_ONLY === "1";
   app.get(`${prefix}/projects`, () => ({
     projects: listWorkbenchProjects(accountKey()),
     folderEnabled: workbenchFoldersEnabled(),
     nexusEnabled: workbenchNexusEnabled(),
-    nativeNexusDockEnabled: process.env.MIRROR_WORKBENCH_ONLY === "1",
+    nativeNexusDockEnabled: dedicated,
+    legacyThreadRestoreEnabled: dedicated && accountKey() !== "default",
   }));
 
   app.post(`${prefix}/nexus/status`, async (_req, reply) => {
@@ -137,6 +143,15 @@ export function registerWorkbenchRoutes(
     const thread = createWorkbenchThread(accountKey(), id, title);
     if (!thread) return reply.code(404).send({ error: "Project not found" });
     return reply.code(201).send(thread);
+  });
+
+  app.post(`${prefix}/projects/:id/restore-threads`, { bodyLimit: 4096 }, async (req, reply) => {
+    if (!dedicated) return reply.code(404).send({ error: "Thread restore is available on the dedicated workbench" });
+    const account = accountKey();
+    if (account === "default") throw projectConflict("Sign in to a verified ChatGPT account before restoring Threads");
+    const { id } = idParam.parse(req.params);
+    const { conversationIds } = restoreBody.parse(req.body);
+    return { threads: await restoreWorkbenchThreads(id, account, conversationIds) };
   });
 
   app.get(`${prefix}/threads/:id`, (req, reply) => {

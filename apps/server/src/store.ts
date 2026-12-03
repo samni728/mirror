@@ -1,5 +1,6 @@
 import { migrateDatabase } from "./schema.js";
 import { readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts, type WorkbenchNexusMessageNode } from "./workbench-native.js";
+import { projectConflict } from "./workbench-project.js";
 import { resolveDataDirectory } from "./storage-config.js";
 import {
   createCipheriv,
@@ -150,7 +151,9 @@ function migrateLegacyStore(): void {
 }
 migrateLegacyStore();
 const storedSession = getSession();
-if (storedSession?.accountId && !storedSession.workspaceOwner) claimDefaultAccountData(storedSession.accountId);
+if (storedSession?.accountId && !storedSession.workspaceOwner && process.env.MIRROR_WORKBENCH_ONLY !== "1") {
+  claimDefaultAccountData(storedSession.accountId);
+}
 
 export function databaseHealthy(): boolean {
   return (db.prepare("SELECT 1 AS ok").get() as { ok: number }).ok === 1;
@@ -803,6 +806,82 @@ function hasCompletedRemoteReply(mapping: Record<string, unknown>, tip: string):
     cursor = node.parent;
   }
   return false;
+}
+
+function verifyRestorableWorkbenchHistory(conversationId: string, head: string, snapshot: Record<string, unknown>): void {
+  const mapping = remoteEntry(snapshot.mapping);
+  const tip = snapshot.current_node;
+  if (!mapping || typeof tip !== "string" || !hasCompletedRemoteReply(mapping, tip)) {
+    throw projectConflict("The ChatGPT conversation does not have a confirmed final reply");
+  }
+  const messages = listMessages(conversationId);
+  if (!messages.length || messages.some(({ upstreamNodeId, status, attachments }) =>
+    !upstreamNodeId || (status !== "done" && status !== "finished_successfully") || attachments?.length)) {
+    throw projectConflict("The original Thread contains messages or files whose ownership could not be verified");
+  }
+
+  const seen = new Set<string>();
+  let remaining = messages.length;
+  let reachedHead = false;
+  let cursor = tip;
+  while (Object.hasOwn(mapping, cursor) && !seen.has(cursor)) {
+    seen.add(cursor);
+    if (cursor === head) reachedHead = true;
+    const entry = remoteEntry(mapping[cursor]);
+    const message = visibleRemoteMessage(entry);
+    const prior = messages[remaining - 1];
+    if (reachedHead && message && prior?.upstreamNodeId === message.id && prior.role === message.role) remaining--;
+    if (reachedHead && remaining === 0) return;
+    if (typeof entry?.parent !== "string") break;
+    cursor = entry.parent;
+  }
+  throw projectConflict("The original Thread no longer matches this ChatGPT conversation branch");
+}
+
+export function restoreVerifiedWorkbenchThreads(
+  accountId: string,
+  verifiedProject: WorkbenchProject,
+  evidence: Array<{ upstreamConversationId: string; snapshot: Record<string, unknown> }>,
+) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const project = getWorkbenchProject(accountId, verifiedProject.id);
+    if (!project?.upstreamProjectId || project.upstreamProjectId !== verifiedProject.upstreamProjectId ||
+      project.requireProjectOnlyMemory !== verifiedProject.requireProjectOnlyMemory) {
+      throw projectConflict("The Workbench Project settings changed. Reload and try again.");
+    }
+    const find = db.prepare(`
+      SELECT t.id, t.title, t.project_id AS projectId, c.id AS conversationId, c.current_node_id AS head, c.account_id AS accountId
+      FROM workbench_threads t JOIN conversations c ON c.id=t.conversation_id
+      JOIN workbench_projects p ON p.id=t.project_id AND p.account_id=c.account_id
+      WHERE c.upstream_id=? AND c.is_private=0 AND c.is_branch=0
+        AND (p.account_id=? OR (p.account_id='default' AND p.upstream_project_id IS NULL))
+      LIMIT 2`);
+    const moveConversation = db.prepare("UPDATE conversations SET account_id=?, gizmo_id=? WHERE id=? AND account_id='default'");
+    const moveThread = db.prepare("UPDATE workbench_threads SET project_id=?, verified_project_id=? WHERE id=?");
+    const moveTranscript = db.prepare("UPDATE openai_transcripts SET account_id=? WHERE conversation_id=? AND account_id='default'");
+    const result = evidence.map(({ upstreamConversationId, snapshot }) => {
+      const matches = find.all(upstreamConversationId, accountId) as Array<{
+        id: string; title: string; projectId: string; conversationId: string; head: string; accountId: string;
+      }>;
+      if (matches.length !== 1) throw projectConflict("Choose a conversation with exactly one original Workbench Thread");
+      const thread = matches[0];
+      if (thread.accountId === "default") {
+        verifyRestorableWorkbenchHistory(thread.conversationId, thread.head, snapshot);
+        moveConversation.run(accountId, project.upstreamProjectId, thread.conversationId);
+        moveThread.run(project.id, project.upstreamProjectId, thread.id);
+        moveTranscript.run(accountId, thread.conversationId);
+      } else if (thread.projectId !== project.id) {
+        throw projectConflict("This conversation already belongs to another Workbench Project");
+      }
+      return { id: thread.id, title: thread.title, upstreamConversationId, needsSync: snapshot.current_node !== thread.head };
+    });
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function appendRemoteConversation(

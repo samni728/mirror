@@ -115,6 +115,46 @@ async function stubWorkbench(
 }
 
 test.describe("browser / workbench", () => {
+  test("restores a legacy Thread by exact conversation ID and opens its original link", async ({ page }) => {
+    const originalConversation = "5e44191d-cd15-4221-aa33-7bced62c8561";
+    const project = {
+      id: "project-a", name: "旧聊天归档", folder: "", instructions: "", memory: "", model: "auto",
+      upstreamProjectId: "g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      threads: [] as Array<{id: string; title: string}>,
+    };
+    const original = { id: "legacy-thread-a", title: "原来的测试聊天" };
+    await page.route("**/api/workbench/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/projects")) {
+        return route.fulfill({ json: { projects: [project], folderEnabled: false, legacyThreadRestoreEnabled: true } });
+      }
+      if (path.endsWith("/restore-threads")) {
+        expect(route.request().postDataJSON()).toEqual({ conversationIds: [originalConversation] });
+        project.threads = [original];
+        return route.fulfill({ json: { threads: [{ ...original, upstreamConversationId: originalConversation, needsSync: true }] } });
+      }
+      if (path.endsWith("/legacy-thread-a")) {
+        return route.fulfill({ json: {
+          thread: { ...original, projectId: project.id }, model: "auto",
+          upstreamConversationId: originalConversation, upstreamProjectId: project.upstreamProjectId, upstreamProjectMembership: "verified",
+          messages: [{ id: "history", role: "assistant", content: "原有消息内容", status: "done" }],
+        } });
+      }
+      return route.fulfill({ status: 404, json: { error: "Unexpected workbench request" } });
+    });
+    await page.goto("/mirror/workbench");
+    await page.getByRole("button", { name: "恢复原有 Thread" }).click();
+    const dialog = page.getByRole("dialog", { name: "恢复原有 Thread" });
+    await dialog.getByLabel("ChatGPT Conversation ID", { exact: false }).fill(originalConversation);
+    await dialog.getByRole("button", { name: "核实并恢复" }).click();
+    await expect(dialog.getByText("打开后可同步 ChatGPT 的新消息。")).toBeVisible();
+    await dialog.getByRole("button", { name: original.title }).click();
+    await expect(page).toHaveURL(/thread=legacy-thread-a$/);
+    await expect(page.getByText("原有消息内容")).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("原有消息内容")).toBeVisible();
+  });
+
   test("links a native Project chat and retains the Project conversation path after reload", async ({ page }) => {
     const projectId = "g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const project = {

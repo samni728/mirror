@@ -20,8 +20,10 @@ import {
   getSession,
   appendRemoteConversation,
   getWorkbenchConversationProject,
+  getWorkbenchProject,
   findVerifiedWorkbenchThread,
   listWorkbenchConversationIds,
+  restoreVerifiedWorkbenchThreads,
   setWorkbenchVerifiedProject,
   updateConversation,
   updateMessage,
@@ -400,6 +402,29 @@ export async function inspectWorkbenchNativeProject(id: string, accountId: strin
   const mode = await abortable(readNativeProject(new ChatGptBackendClient(credentials), id, signal), signal);
   assertSessionRevision(revision);
   return mode;
+}
+
+export async function restoreWorkbenchThreads(projectId: string, accountId: string, conversationIds: string[]) {
+  const project = getWorkbenchProject(accountId, projectId);
+  if (!project?.upstreamProjectId) throw projectConflict("Link this Workbench Project to a ChatGPT Project first");
+  const nativeId = project.upstreamProjectId;
+  const revision = getSessionRevision();
+  const signal = AbortSignal.timeout(25_000);
+  const credentials = await abortable(getValidCredentials(), signal);
+  assertSessionRevision(revision);
+  const client = new ChatGptBackendClient(credentials);
+  if (!credentials.workspaceId) {
+    await abortable(client.fetchMe(signal), signal);
+    if (!client.confirmAccountOwner(accountId)) throw projectConflict("Sign in to the verified ChatGPT account before restoring Threads");
+  }
+  await abortable(requireNativeProject(client, nativeId, project.requireProjectOnlyMemory, signal), signal);
+  const evidence = await abortable(Promise.all(conversationIds.map(async (upstreamConversationId) => {
+    const snapshot = await client.fetchConversation(upstreamConversationId, signal);
+    assertProjectMembership(snapshot, nativeId, upstreamConversationId);
+    return { upstreamConversationId, snapshot };
+  })), signal);
+  assertSessionRevision(revision);
+  return restoreVerifiedWorkbenchThreads(accountId, project, evidence);
 }
 
 function verifyWorkbenchMembership(id: string, snapshot: Record<string, unknown>, projectId: string, upstreamId: string): void {

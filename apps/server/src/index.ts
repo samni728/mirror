@@ -244,7 +244,7 @@ app.post("/api/session", async (req) => {
     candidate.credentials.deviceId,
     body.turnstileToken ?? candidate.turnstileToken,
   );
-  if (client.accountId) claimDefaultAccountData(client.accountId);
+  if (client.accountId && !workbenchOnly) claimDefaultAccountData(client.accountId);
   updateMintedToken(
     candidate.credentials.accessToken,
     candidate.expiresAt,
