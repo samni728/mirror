@@ -17,6 +17,9 @@ type Project = {
 type Relation = { sourceId: string; targetId: string; kind: RelationKind; summary: string; updatedAt: string };
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
   coordination?: { threadId: string; title: string; nativePath: string } };
+type NativeConversation = { id: string; title: string; updatedAt: string; upstreamProjectId: string | null; nativePath: string };
+type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; projectId?: string;
+  href: string; native: boolean };
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
 type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
   localTaskId?: string | null; dueDate?: string | null;
@@ -61,6 +64,32 @@ function change(method: string, value: unknown): RequestInit {
 
 function dateKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function isToday(timestamp: string, today: Date): boolean {
+  const date = new Date(timestamp);
+  return date <= today && dateKey(date) === dateKey(today);
+}
+
+function unlinkedDiscussions(snapshot: Snapshot, rows: BoardRow[], recent: NativeConversation[], today: Date): UnlinkedDiscussion[] {
+  const linked = new Set(rows.map((row) => row.threadId));
+  linked.add(snapshot.coordination?.threadId);
+  const handled = new Set<string>();
+  const projectIds = new Map(snapshot.projects.filter((project) => project.upstreamProjectId)
+    .map((project) => [project.upstreamProjectId, project.id]));
+  const local = snapshot.projects.flatMap((project) => project.threads.flatMap((thread) => {
+    const tracked = linked.has(thread.id);
+    const updatedAt = thread.lastUserMessageAt;
+    const discussed = updatedAt && isToday(updatedAt, today);
+    if ((tracked || discussed) && thread.upstreamConversationId) handled.add(thread.upstreamConversationId);
+    if (tracked || !updatedAt || !discussed) return [];
+    return [{ id: thread.id, title: thread.title, updatedAt, projectId: project.id,
+      href: existingThreadUrl(thread.id), native: false }];
+  }));
+  const native = recent.filter((item) => !handled.has(item.id) && isToday(item.updatedAt, today))
+    .map((item) => ({ id: item.id, title: item.title, updatedAt: item.updatedAt,
+      projectId: projectIds.get(item.upstreamProjectId), href: item.nativePath, native: true }));
+  return [...local, ...native].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
 function inPeriod(task: Pick<BoardRow, "dueDate">, period: Period, today: Date): boolean {
@@ -350,6 +379,9 @@ export default function ProjectBoard() {
   const [authorization, setAuthorization] = useState<NexusAuthorization>();
   const [follow, setFollow] = useState<FollowSnapshot>();
   const [brief, setBrief] = useState<BriefSnapshot>();
+  const [recent, setRecent] = useState<NativeConversation[]>([]);
+  const [recentRevision, setRecentRevision] = useState(0);
+  const [recentStatus, setRecentStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
@@ -369,12 +401,14 @@ export default function ProjectBoard() {
     const lastMessage = projects.get(row.projectId)?.threads.find((item) => item.id === row.threadId)?.lastUserMessageAt;
     if (!lastMessage || !row.updatedAt) return row;
     const saidAt = new Date(lastMessage);
-    return { ...row, discussionPending: dateKey(saidAt) === dateKey(today) && saidAt <= today && saidAt.getTime() > Date.parse(row.updatedAt) };
+    return { ...row, discussionPending: isToday(lastMessage, today) && saidAt.getTime() > Date.parse(row.updatedAt) };
   });
   const scheduled = rows.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = rows.filter((item) => !item.dueDate);
   const selection = rows.filter((row) => (!selected || selected === row.projectId));
   const visible = selection.filter((row) => matchesFilter(row, filter, follow?.configured));
+  const discussions = snapshot ? unlinkedDiscussions(snapshot, rows, recent, today)
+    .filter((discussion) => !selected || discussion.projectId === selected) : [];
   const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow?.configured);
   const available = visible.flatMap(({ official }) => official && canChange(official) ? [official] : []);
   const showFollowControls = visible.some(({ official }) => official?.status === "active" || official?.enabled);
@@ -412,6 +446,19 @@ export default function ProjectBoard() {
     });
     return () => controller.abort();
   }, [revision]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setRecentStatus("loading");
+    void boardRequest<{ items: NativeConversation[] }>("/recent-conversations", { signal: controller.signal }).then(({ items }) => {
+      if (controller.signal.aborted) return;
+      setRecent(Array.isArray(items) ? items : []);
+      setRecentStatus("loaded");
+    }, () => {
+      if (!controller.signal.aborted) setRecentStatus("unavailable");
+    });
+    return () => controller.abort();
+  }, [recentRevision]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -454,7 +501,8 @@ export default function ProjectBoard() {
       {snapshot && <>
         {brief?.configured && <DailyBrief snapshot={brief} select={select} />}
         <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(Object.entries(boardFilters) as [BoardFilter, string][]).map(([key, label]) => {
-          const count = selection.filter((row) => matchesFilter(row, key, follow?.configured)).length;
+          const count = selection.filter((row) => matchesFilter(row, key, follow?.configured)).length +
+            (key === "discussion" ? discussions.length : 0);
           return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => setFilter(key)}>
             <span>{label}</span><strong>{count}</strong>
           </button>;
@@ -489,7 +537,8 @@ export default function ProjectBoard() {
             {follow && <p className="pb-meta">{(authorization && authorizationLabels[authorization]) ??
               (follow.configured ? `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
             {followError && <p className="pb-error" role="alert">{followError}</p>}
-            {visible.length === 0 && <p className="pb-meta">当前没有符合条件的任务。</p>}
+            {visible.length === 0 && (filter !== "discussion" || discussions.length === 0) &&
+              <p className="pb-meta">当前没有符合条件的任务。</p>}
             <ul className="pb-task-list">{visible.map((row) => {
               const task = row.official;
               const receipt = row.follow;
@@ -517,6 +566,19 @@ export default function ProjectBoard() {
                 </details>}
               </li>;
             })}</ul>
+            {filter === "discussion" && <section className="pb-section" aria-label="待关联任务的对话">
+              <div className="pb-row"><h3>待关联任务的对话</h3>
+                <button type="button" disabled={recentStatus === "loading"} onClick={() => setRecentRevision((value) => value + 1)}>刷新会话</button>
+              </div>
+              {recentStatus === "loading" && <p className="pb-meta" role="status">正在读取近期会话…</p>}
+              {recentStatus === "unavailable" && <p className="pb-meta">近期原生会话读取失败，请刷新重试。</p>}
+              {discussions.length === 0 && recentStatus === "loaded" && <p className="pb-meta">今天暂无待关联的对话。</p>}
+              <ul className="pb-task-list">{discussions.map((discussion) => <li key={`${discussion.native}/${discussion.id}`}>
+                <div><a href={discussion.href} target={discussion.native && embedded ? "_top" : undefined}>{discussion.title}</a>
+                  <small>{discussion.projectId ? projects.get(discussion.projectId)?.name : "未关联项目"}</small></div>
+                <span className="pb-state">{discussion.native ? "原对话今日更新" : "今天有用户发言"}</span>
+              </li>)}</ul>
+            </section>}
           </section>
           {project && <ProjectDetail key={project.id} project={project} snapshot={snapshot} reload={reload} select={select} />}
         </div></div>

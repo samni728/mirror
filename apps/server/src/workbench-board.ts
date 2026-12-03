@@ -1,8 +1,12 @@
 import type { FastifyInstance } from "fastify";
+import { ChatGptBackendClient } from "@mirror/protocol";
 import { z } from "zod";
+import { getValidCredentials } from "./auth.js";
 import {
+  assertSessionRevision,
   deleteWorkbenchBoardRelation,
   findVerifiedWorkbenchThread,
+  getSessionRevision,
   getWorkbenchBoard,
   saveWorkbenchBoardRelation,
   saveWorkbenchBoardTask,
@@ -66,6 +70,27 @@ export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: (
           ? [{ threadId: id, title, nativePath: `${base}/g/${upstreamProjectId}/c/${upstreamConversationId}` }] : []);
     });
     return links.length === 1 ? { ...board, coordination: links[0] } : board;
+  });
+
+  app.get(`${prefix}/recent-conversations`, async (_req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (accountKey() === "default") return { items: [] };
+    const revision = getSessionRevision();
+    const credentials = await getValidCredentials();
+    assertSessionRevision(revision);
+    const client = new ChatGptBackendClient(credentials);
+    const { items } = await client.fetchConversations(
+      { offset: 0, limit: 50, archived: false, requireActivityTime: true }, AbortSignal.timeout(15_000));
+    assertSessionRevision(revision);
+    const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
+    const seen = new Set<string>();
+    return { items: items.flatMap(({ id, title, updateTime, gizmoId, isArchived }) => {
+      if (isArchived || !nativeConversationId.test(id) || seen.has(id) || !Number.isFinite(Date.parse(updateTime))) return [];
+      seen.add(id);
+      const upstreamProjectId = gizmoId && nativeProjectId.test(gizmoId) ? gizmoId : null;
+      const nativePath = `${base}${upstreamProjectId ? `/g/${upstreamProjectId}` : ""}/c/${id}`;
+      return [{ id, title, updatedAt: updateTime, upstreamProjectId, nativePath }];
+    }) };
   });
 
   app.post(`${prefix}/projects/:id/tasks`, { bodyLimit: 4096 }, (req, reply) => {

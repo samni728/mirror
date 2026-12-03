@@ -57,6 +57,7 @@ test("filters the overview and opts available official tasks in together", async
       return route.fulfill({ status: 204 });
     }
     if (url.pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, intervalSeconds: 3600, tasks: [] } });
+    if (url.pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
     if (url.pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [
       { projectId: "project-a", taskId: "first", localTaskId: "plan-check", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
         available: true, officialProjectVerified: true, enabled: saved.length > 0, threadId: "original-thread", updatedAt: checkpoint },
@@ -137,5 +138,53 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
   await expect(page.getByText("需要核对调度回执", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "查看调度对话", exact: true })).toHaveAttribute("href", "https://chatgpt.com/g/g-p-example/c/existing-chat");
   await expect(page.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=task-thread");
+});
+
+test("finds today's native and Workbench conversations that still need a task", async ({ page }) => {
+  const today = "2026-12-03T16:15:00Z";
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await page.clock.setFixedTime(new Date("2026-12-03T19:05:00Z"));
+  const native = (id: string, title: string, updatedAt = today) => ({
+    id, title, updatedAt, upstreamProjectId: null, nativePath: "/c/" + id,
+  });
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [
+      native("native-untracked", "原生会话 · 准备发布"),
+      native("native-local-copy", "同一个已登记的会话"),
+      native("native-shared", "原生批量调度"),
+      native("native-closed", "已跟随完结任务的对话"),
+      native("native-old", "昨天更新的对话", "2026-12-02T16:00:00Z"),
+      native("native-future", "未来时间戳", "2026-12-05T16:00:00Z"),
+    ] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [] } });
+    if (pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief")) {
+      return route.fulfill({ json: { configured: false, tasks: [] } });
+    }
+    return route.fulfill({ json: {
+      projects: [{ id: "project-a", name: "网站", threads: [
+        { id: "workbench", title: "已发言的本地对话", lastUserMessageAt: today, upstreamConversationId: "native-local-copy" },
+        { id: "closed", title: "已验收对话", lastUserMessageAt: today, upstreamConversationId: "native-closed" },
+        { id: "shared-thread", title: "批量调度", lastUserMessageAt: today, upstreamConversationId: "native-shared" },
+      ] }],
+      tasks: [{ id: "closed-task", title: "已验收", projectId: "project-a", threadId: "closed", state: "completed",
+        progress: 100, dueDate: null, updatedAt: today }],
+      relations: [], coordination: { threadId: "shared-thread", nativePath: "/g/g-p-example/c/native-shared" },
+    } });
+  });
+  await page.goto("/mirror/project-board");
+  await page.getByRole("button", { name: "今天聊过待跟进 2" }).click({ timeout: 6000 });
+  const unlinked = page.getByRole("region", { name: "待关联任务的对话" });
+  await expect(unlinked.getByRole("link", { name: "原生会话 · 准备发布" })).toHaveAttribute("href", "/c/native-untracked");
+  await expect(unlinked.getByRole("link", { name: "已发言的本地对话" })).toHaveAttribute("href", "/mirror/workbench?thread=workbench");
+  await expect(unlinked.getByText("原对话今日更新")).toBeVisible();
+  await expect(unlinked.getByText("今天有用户发言")).toBeVisible();
+  await expect(unlinked.getByRole("link")).toHaveCount(2);
+  await page.getByRole("button", { name: "查看 网站" }).click();
+  await expect(page.getByRole("button", { name: "今天聊过待跟进 1" })).toBeVisible();
+  await expect(unlinked.getByRole("link")).toHaveCount(1);
+  expect(pageErrors).toEqual([]);
 });
 });

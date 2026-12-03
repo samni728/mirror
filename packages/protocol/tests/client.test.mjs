@@ -190,6 +190,21 @@ test("fetchConversations reports raw.total when it is a real number", () =>
     },
   ));
 
+test("a recent conversation lookup requires an actual upstream activity timestamp", () =>
+  withFetch(
+    async () => Response.json({ items: [
+      { id: "unstamped" },
+      { id: "incorrect", update_time: "not a date" },
+      { id: "dated", update_time: "2026-12-03T18:00:00Z" },
+      { id: "created", create_time: "2026-12-03T17:00:00Z" },
+    ] }),
+    async () => {
+      const client = new ChatGptBackendClient(fakeCreds());
+      const result = await client.fetchConversations({ requireActivityTime: true });
+      assert.deepEqual(result.items.map((item) => item.id), ["dated", "created"]);
+    },
+  ));
+
 test("fetchConversation fetches by id", () =>
   withFetch(
     async (url) => {

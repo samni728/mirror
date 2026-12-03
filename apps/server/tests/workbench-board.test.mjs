@@ -12,7 +12,8 @@ process.env.MIRROR_API_KEY = "board-fixture-key";
 
 const { buildApp } = await import("../dist/index.js");
 const { saveVerifiedSession, deleteConversation, getWorkbenchThread, updateConversation, getConversation,
-  createWorkbenchProject, setWorkbenchVerifiedProject, addMessage } = await import("../dist/store.js");
+  createWorkbenchProject, setWorkbenchVerifiedProject, addMessage, updateMintedToken } = await import("../dist/store.js");
+const { ChatGptBackendClient } = await import("@mirror/protocol");
 const { migrateDatabase } = await import("../dist/schema.js");
 const app = await buildApp();
 const headers = { host: "localhost", authorization: "Bearer board-fixture-key" };
@@ -35,6 +36,30 @@ test.after(async () => {
 });
 
 test.describe("server / native workbench board", () => {
+  test("lists one page of active native conversation summaries for the verified session", async (t) => {
+    useAccount("verified-board-conversations");
+    updateMintedToken("test-access", Date.now() + 3_600_000, null);
+    const at = "2026-12-03T18:00:00Z";
+    const project = "g-p-" + "1".repeat(32);
+    const item = { id: "current-chat", title: "Today", updateTime: at, gizmoId: project };
+    const fetchPage = t.mock.method(ChatGptBackendClient.prototype, "fetchConversations", async () => ({
+      items: [item, { ...item, id: "archived", isArchived: true }, { ...item, id: "invalid/path" },
+        { ...item, id: "unstamped", updateTime: "unknown" }, { ...item, id: "current-chat" }],
+      total: 150,
+    }));
+    const authFailure = await request("GET", "/board/recent-conversations", undefined, { host: "localhost" });
+    assert.equal(authFailure.statusCode, 401);
+    const result = await request("GET", "/board/recent-conversations");
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.headers["cache-control"], "no-store");
+    assert.deepEqual(result.json().items, [
+      { id: item.id, title: item.title, updatedAt: at, upstreamProjectId: project,
+        nativePath: `https://chatgpt.com/g/${project}/c/${item.id}` },
+    ]);
+    assert.equal(fetchPage.mock.callCount(), 1);
+    assert.deepEqual(fetchPage.mock.calls[0].arguments[0], { offset: 0, limit: 50, archived: false, requireActivityTime: true });
+  });
+
   test("the shared coordination link resolves a unique verified Task Project conversation", async () => {
     const owner = "board-task-coordination";
     const upstreamProjectId = "g-p-" + "1".repeat(32);

@@ -317,7 +317,7 @@ export class ChatGptBackendClient {
   }
 
   async fetchConversations(
-    opts: { offset?: number; limit?: number; archived?: boolean } = {},
+    opts: { offset?: number; limit?: number; archived?: boolean; requireActivityTime?: boolean } = {},
     signal?: AbortSignal,
   ): Promise<{ items: RemoteConversationSummary[]; total: number }> {
     const params = new URLSearchParams({
@@ -329,11 +329,13 @@ export class ChatGptBackendClient {
     return {
       items: items.filter(isObject).flatMap((item) => {
         if (typeof item.id !== "string") return [];
+        const activityTime = item.update_time ?? item.create_time;
+        if (opts.requireActivityTime && (typeof activityTime !== "string" || !Number.isFinite(Date.parse(activityTime)))) return [];
         return [{
           id: item.id,
           title: typeof item.title === "string" ? item.title : "New chat",
           createTime: String(item.create_time ?? new Date().toISOString()),
-          updateTime: String(item.update_time ?? item.create_time ?? new Date().toISOString()),
+          updateTime: String(activityTime ?? new Date().toISOString()),
           currentNodeId: typeof item.current_node === "string" ? item.current_node : null,
           gizmoId: typeof item.gizmo_id === "string" ? item.gizmo_id : null,
           isArchived: item.is_archived === true,
