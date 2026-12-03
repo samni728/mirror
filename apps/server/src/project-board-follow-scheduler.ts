@@ -7,7 +7,7 @@ import { z } from "zod";
 import { findVerifiedWorkbenchThread, fingerprintValue, getSession } from "./store.js";
 import { listLiveNexusTasks } from "./workbench-nexus-task-sync.js";
 import type { NativeReceipt } from "./workbench-native.js";
-import { hasFollowProofForEachTask, hasVerifiedUnsentFollow, readScheduledFollowProofs, recheckScheduledFollow, type FollowResult, type OfficialTaskReference,
+import { hasFollowProofForEachTask, hasVerifiedReadOnlyFollow, hasVerifiedUnsentFollow, readScheduledFollowProofs, recheckScheduledFollow, type FollowResult, type OfficialTaskReference,
   type ScheduledFollowInput, type WorkbenchFollowRunner } from "./workbench-follow.js";
 import { nativeProjectId } from "./workbench-project.js";
 
@@ -70,10 +70,11 @@ interface BatchRow {
 }
 
 function canRetryBatch(batch: BatchRow): boolean {
-  if (batch.state !== "not_dispatched") return false;
+  if (batch.state !== "not_dispatched" && batch.state !== "completed") return false;
   try {
     const input = JSON.parse(batch.request_json) as ScheduledFollowInput;
-    return batch.id === input.idempotency_key && hasVerifiedUnsentFollow(input);
+    return batch.id === input.idempotency_key &&
+      (batch.state === "completed" ? hasVerifiedReadOnlyFollow(input) : hasVerifiedUnsentFollow(input));
   } catch { return false; }
 }
 

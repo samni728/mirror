@@ -41,7 +41,7 @@ async function waitFor(read, predicate) {
 }
 
 test.describe("server / Mirror board automatic follow integration", () => {
-  test("one shared turn follows only two selected tasks and official review controls completion after restart", async (t) => {
+  test("two selected tasks share a turn, repeat only verified observations, and complete through official review", async (t) => {
     const now = Date.parse("2026-12-03T18:30:00Z");
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
     store.saveVerifiedSession("fixture-session", account, "fixture-device");
@@ -77,8 +77,8 @@ test.describe("server / Mirror board automatic follow integration", () => {
     }]));
     const calls = [];
     const sent = [];
-    const provider = stubBackend(account, { turnFrames: () => [
-      assistantAddFrame(upstreamId, "next-tip", "The model reports both tasks complete"), "[DONE]",
+    const provider = stubBackend(account, { turnFrames: (_body, iteration) => [
+      assistantAddFrame(upstreamId, `tip-${iteration}`, "The model reports both tasks complete"), "[DONE]",
     ] });
     const wire = ({ nodeId, taskId, nexusProject }) => ({
       nexus_project: nexusProject, node_id: nodeId, task_id: taskId, step_id: stepId,
@@ -105,29 +105,32 @@ test.describe("server / Mirror board automatic follow integration", () => {
         const mapping = {};
         const bridge = "api_tool.call_tool";
         const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/task_manage";
-        const node = (id, parent, role, extra = {}) => ({
-          parent, message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) },
-            status: "finished_successfully", ...extra },
-        });
-        const userId = sent[0]?.messages[0].id;
-        if (userId) {
-          mapping[userId] = node(userId, "known-tip", "user");
+        const add = (id, parent, role, extra = {}) => {
+          mapping[id] = { parent, children: [], message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) },
+            recipient: "all", status: "finished_successfully", ...extra } };
+          mapping[parent]?.children.push(id);
+        };
+        for (const [index, submission] of sent.entries()) {
+          const iteration = index + 1;
+          const userId = submission.messages[0].id;
+          add(userId, index === 0 ? "known-tip" : `tip-${index}`, "user");
           let parent = userId;
-          for (const [index, target] of selected.entries()) {
-            const callId = `call-${index}`;
-            const resultId = `result-${index}`;
-            mapping[callId] = node(callId, parent, "assistant", { recipient: bridge, metadata: {
-              turn_id: "shared-turn", connector_tool_payload: { path: resource, args: { ...wire(target), action: "get" } },
+          for (const [position, target] of selected.entries()) {
+            const callId = `call-${iteration}-${position}`;
+            const resultId = `result-${iteration}-${position}`;
+            const action = iteration === 2 && position === 1 ? "checkpoint" : "get";
+            add(callId, parent, "assistant", { recipient: bridge, metadata: {
+              turn_id: `shared-turn-${iteration}`, connector_tool_payload: { path: resource, args: { ...wire(target), action } },
             } });
-            mapping[resultId] = node(resultId, callId, "tool", { metadata: {
-              turn_id: "shared-turn", invoked_resource: { app_name: "nexusdock", resource_uri: resource },
+            add(resultId, callId, "tool", { metadata: {
+              turn_id: `shared-turn-${iteration}`, invoked_resource: { app_name: "nexusdock", resource_uri: resource },
             } });
             parent = resultId;
           }
-          mapping["next-tip"] = node("next-tip", parent, "assistant", { recipient: "all", end_turn: true });
+          add(`tip-${iteration}`, parent, "assistant", { end_turn: true, content: { content_type: "text", parts: ["done"] } });
         }
         return Response.json({ conversation_id: upstreamId, gizmo_id: upstreamProjectId,
-          current_node: userId ? "next-tip" : "known-tip", mapping });
+          current_node: sent.length ? `tip-${sent.length}` : "known-tip", mapping });
       }
       if (pathname.endsWith("/f/conversation")) sent.push(JSON.parse(init.body));
       return provider(url, init);
@@ -161,10 +164,31 @@ test.describe("server / Mirror board automatic follow integration", () => {
       assert.doesNotMatch(prompt, /local-project-(instructions|memory)/);
       const readReceipts = ({ tasks }) => Object.fromEntries(tasks.map(({ taskId, receipts }) =>
         [taskId, receipts.map(({ resultId }) => resultId)]));
-      assert.deepEqual(readReceipts(readback), { [first.taskId]: ["result-0"], [second.taskId]: ["result-1"] });
+      assert.deepEqual(readReceipts(readback), { [first.taskId]: ["result-1-0"], [second.taskId]: ["result-1-1"] });
       assert.equal(new Set(readback.tasks.map(({ batchId }) => batchId)).size, 1);
       assert.ok(readback.tasks.every(({ coordinationPath }) => coordinationPath === `/g/${upstreamProjectId}/c/${upstreamId}`));
+      assert.ok(readback.tasks.every(({ reason }) => reason === "verified_read_only"));
       assert.ok((await readOfficial()).tasks.every(({ status }) => status === "active"));
+
+      // The original checkpoint and its source version are unchanged on the next tick.
+      await app.close();
+      app = await buildApp();
+      assert.ok((await readFollow()).tasks.every(({ reason }) => reason === "verified_read_only"));
+      t.mock.timers.tick(60_000);
+      const next = await waitFor(readFollow, ({ tasks }) => tasks.length === 2 &&
+        tasks.every(({ state, batchId }) => state === "completed" && batchId !== readback.tasks[0].batchId));
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].conversation_id, upstreamId);
+      assert.equal(sent[1].parent_message_id, "tip-1");
+      assert.deepEqual(readReceipts(next), { [first.taskId]: ["result-2-0"], [second.taskId]: ["result-2-1"] });
+      assert.ok(next.tasks.every(({ reason }) => reason === null));
+
+      const beforeCheckpointRefresh = calls.length;
+      t.mock.timers.tick(60_000);
+      await waitFor(readOfficial, ({ tasks }) =>
+        calls.length >= beforeCheckpointRefresh + 3 && tasks.every(({ status }) => status === "active"));
+      assert.ok((await readFollow()).tasks.every(({ batchId }) => batchId === next.tasks[0].batchId));
+      assert.equal(sent.length, 2);
 
       const completed = (target, review) => ({ ...officialTasks.get(target.taskId), phase: "closeout", status: "completed",
         updated_at: new Date().toISOString(), steps: [{ id: stepId, phase: "execute", status: "completed" }], final_review: { status: review } });
@@ -181,17 +205,17 @@ test.describe("server / Mirror board automatic follow integration", () => {
 
       await app.close();
       app = await buildApp();
-      assert.deepEqual(readReceipts(await readFollow()), readReceipts(readback));
+      assert.deepEqual(readReceipts(await readFollow()), readReceipts(next));
       const restoredOfficial = new Map((await readOfficial()).tasks.map((task) => [task.taskId, task]));
       assert.equal(restoredOfficial.get(first.taskId).status, "completed");
       assert.equal(restoredOfficial.get(second.taskId).phase, "review");
       assert.equal((await readBoard(app, "")).coordination.threadId, thread.id);
       assert.equal(store.listMessages(conversationId)[0].content, "Existing project history");
-      assert.equal(store.listMessages(conversationId).length, 3);
+      assert.equal(store.listMessages(conversationId).length, 5);
       const previousReads = calls.length;
       t.mock.timers.tick(60_000);
       await waitFor(readOfficial, () => calls.length >= previousReads + 3);
-      assert.equal(sent.length, 1);
+      assert.equal(sent.length, 2);
     } finally {
       await app.close();
       t.mock.timers.reset();

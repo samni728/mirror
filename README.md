@@ -81,7 +81,9 @@ For device-authorized task reads, stage `task-sync.awaiting-device.json` alongsi
 
 If NexusDock explicitly rejects a configured task read for device scope or connection authorization, the task returns to the approval queue with the applicable reason. Mirror keeps the last verified progress. A successful scoped read clears the notice. Review the selected devices in NexusDock Security if the returned permission is insufficient.
 
-After building, run `node --test apps/server/tests/workbench-board-follow-integration.test.mjs` to exercise the board's scheduler and SQLite with test transports. The fixture selects two tasks in separate projects, verifies one shared turn and both receipts, and checks that completion follows official Final Review after reopening the app.
+After a whole shared turn is verified as read-only, the same eligible checkpoints can be checked again at the next configured interval. Mirror verifies the complete conversation branch and every paired tool response. A turn with an execution or unknown tool action does not release the same checkpoint for another automatic attempt.
+
+After building, run `node --test apps/server/tests/workbench-board-follow-integration.test.mjs` to exercise the board's scheduler and SQLite with test transports. The fixture selects two tasks in separate projects, verifies the shared turn and both receipts, exercises another check after a read-only turn, and checks that completion follows official Final Review after reopening the app.
 
 For a legacy proxy instance with an approved workspace and an unassigned local board, first take a SQLite backup. Run `node scripts/nexus-board-enroll.mjs --bind-workspace --offline` against the staged private data directory before starting that instance. It verifies the same signed ChatGPT workspace, all existing upstream conversations, and native Project membership. The SQLite transaction preserves the active session, local Project and Thread IDs, messages, and transcript mappings. Review the separately configured historical NexusDock evidence scope when promoting a migrated directory.
 

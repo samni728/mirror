@@ -57,10 +57,14 @@ test("filters the overview and opts available official tasks in together", async
       saved.push(body);
       return route.fulfill({ status: 204 });
     }
-    if (url.pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, intervalSeconds: 3600, tasks: [] } });
+    if (url.pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, intervalSeconds: 3600, tasks: saved.length ? [
+      { projectId: "project-a", nodeId: "front-node", taskId: "first", batchId: "batch-1", stepId: "check",
+        state: "completed", reason: "verified_read_only", updatedAt: checkpoint,
+        receipts: [{ resultId: "get-result", callId: "get-call", action: "get" }] },
+    ] : [] } });
     if (url.pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
     if (url.pathname.endsWith("/official")) return route.fulfill({ json: { authorization: "task_access_denied", tasks: [
-      { projectId: "project-a", taskId: "first", localTaskId: "plan-check", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
+      { projectId: "project-a", nodeId: "front-node", taskId: "first", localTaskId: "plan-check", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
         available: true, officialProjectVerified: true, enabled: saved.length > 0, threadId: "original-thread", updatedAt: checkpoint },
       { projectId: "project-a", taskId: "review", title: "等待验收", status: "active", phase: "final_review", completedSteps: 1, totalSteps: 2,
         review: "not_started", available: true, officialProjectVerified: true, enabled: false },
@@ -114,6 +118,7 @@ test("filters the overview and opts available official tasks in together", async
   await page.getByRole("button", { name: "全部跟进" }).click();
   await page.getByRole("button", { name: "已交给 Agent 1" }).click();
   await expect(page.getByRole("checkbox", { name: "自动跟进 检查前端" })).toBeChecked();
+  await expect(page.getByText("已核实只读查询 · 待下次巡检", { exact: true })).toBeVisible();
   expect(saved).toEqual([{ enabled: true, tasks: [{ projectId: "project-a", taskId: "first" }] }]);
 });
 

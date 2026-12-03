@@ -8,7 +8,8 @@ import Fastify from "fastify";
 const data = await mkdtemp(path.join(tmpdir(), "mirror-board-follow-"));
 process.env.MIRROR_DATA_DIR = data;
 const { selectBoardFollowTasks, registerBoardFollowScheduler } = await import("../dist/project-board-follow-scheduler.js");
-const { readWorkbenchNexusReceipts, workbenchNexusReceipts, recoverWorkbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
+const { isVerifiedReadOnlyNexusTurn, readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts,
+  recoverWorkbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
 const store = await import("../dist/store.js");
 
 test.describe("Mirror board follow scheduling", () => {
@@ -87,6 +88,37 @@ test.describe("Mirror board follow scheduling", () => {
     assert.deepEqual(receipts.map(({ taskId, resultId }) => ({ taskId, resultId })), [{ taskId: "task-1", resultId: "result1" }]);
     assert.deepEqual(recoverWorkbenchNexusTurnReceipts(snapshot, "wrong"), []);
     assert.deepEqual(recoverWorkbenchNexusTurnReceipts({ ...snapshot, current_node: "result1" }, "user1"), []);
+  });
+
+  test("requires the entire native turn to consist of paired reads before it can be repeated", () => {
+    const bridge = "api_tool.call_tool";
+    const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/task_manage";
+    const entry = (id, parent, children, role, fields = {}) => ({
+      parent, children, message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) },
+        status: "finished_successfully", recipient: "all", ...fields },
+    });
+    const snapshot = { current_node: "reply", mapping: {
+      user: entry("user", null, ["call"], "user"),
+      call: entry("call", "user", ["result"], "assistant", { recipient: bridge,
+        metadata: { turn_id: "same", connector_tool_payload: { path: resource, args: { node_id: "node", task_id: "task", action: "get" } } } }),
+      result: entry("result", "call", ["reply"], "tool", { metadata: { turn_id: "same",
+        invoked_resource: { app_name: "nexusdock", resource_uri: resource } } }),
+      reply: entry("reply", "result", [], "assistant", { end_turn: true, content: { content_type: "text" } }),
+    } };
+    const verified = (value) => isVerifiedReadOnlyNexusTurn(value, "reply", "user",
+      readWorkbenchNexusReceipts(workbenchNexusTurnReceipts(value, "reply", "user")));
+    assert.equal(verified(snapshot), true);
+    const sideBranch = structuredClone(snapshot);
+    sideBranch.mapping.other = entry("other", "user", [], "assistant", { recipient: "other_tool" });
+    assert.equal(verified(sideBranch), false);
+    const unknownTool = structuredClone(snapshot);
+    unknownTool.mapping.result.children = ["other"];
+    unknownTool.mapping.other = entry("other", "result", ["reply"], "assistant", { recipient: "other_tool" });
+    unknownTool.mapping.reply.parent = "other";
+    assert.equal(verified(unknownTool), false);
+    const missingResult = structuredClone(snapshot);
+    delete missingResult.mapping.result;
+    assert.equal(verified(missingResult), false);
   });
 
   test("recovers separate durable task receipts after an uncertain two-task batch without another dispatch", async (t) => {

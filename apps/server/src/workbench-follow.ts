@@ -57,7 +57,7 @@ export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undef
 type ResumeBody = z.infer<typeof requestBody>;
 export type ScheduledFollowInput = z.infer<typeof sharedFollow>;
 export type OfficialTaskReference = z.infer<typeof taskReference>;
-type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown";
+type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown" | "verified_read_only";
 type State = "completed" | "in_progress" | "uncertain" | "not_dispatched" | "preflight_resumable";
 
 function result(body: ResumeBody, state: State, reason?: Reason) {
@@ -118,6 +118,23 @@ export function hasVerifiedUnsentFollow(body: ScheduledFollowInput): boolean {
     (state.reason !== "active_turn" && state.reason !== "preflight_rejected")) return false;
   const evidence = readWorkbenchFollowRecovery(body.idempotency_key, scopeHash);
   return evidence?.userMessageId === null && evidence.proofs.length === 0;
+}
+
+function verifiedReadOnlyFollowProofs(body: ScheduledFollowInput, scopeHash: string): boolean {
+  const evidence = readWorkbenchFollowRecovery(body.idempotency_key, scopeHash);
+  if (!evidence?.userMessageId) return false;
+  const verified = scopedFollowProofs(body, evidence.proofs);
+  return verified.length === evidence.proofs.length && verified.every(({ action, readOnlyTurn }) => action === "get" && readOnlyTurn === true) &&
+    hasFollowProofForEachTask(body, verified);
+}
+
+export function hasVerifiedReadOnlyFollow(body: ScheduledFollowInput): boolean {
+  const account = getSession()?.accountId;
+  if (!account) return false;
+  const scopeHash = fingerprintValue([account, canonicalFollowScope(body)]);
+  const state = getWorkbenchFollowReceipt(body.idempotency_key);
+  return state?.scopeHash === scopeHash && state.state === "completed" && state.nexusToolVerified === true &&
+    verifiedReadOnlyFollowProofs(body, scopeHash);
 }
 
 export async function recheckScheduledFollow(body: ScheduledFollowInput): Promise<boolean> {
@@ -181,7 +198,9 @@ function createWorkbenchFollowRunner(logError: () => void) {
       return active.has(body.idempotency_key) || receipt.dispatchPhase === "preflight"
         ? result(body, "in_progress") : result(body, "uncertain", "outcome_unknown");
     }
-    const response = result(body, receipt.state, "reason" in receipt ? receipt.reason : undefined);
+    const readOnly = receipt.state === "completed" && receipt.nexusToolVerified === true &&
+      "tasks" in body && verifiedReadOnlyFollowProofs(body, scopeHash);
+    const response = result(body, receipt.state, readOnly ? "verified_read_only" : "reason" in receipt ? receipt.reason : undefined);
     return receipt.state === "completed" && typeof receipt.nexusToolVerified === "boolean"
       ? { ...response, nexus_tool_verified: receipt.nexusToolVerified } : response;
   }
@@ -228,12 +247,15 @@ function createWorkbenchFollowRunner(logError: () => void) {
           dispatched = true;
         },
       },
-    }).then(({ result: turn, nexusToolVerified, nexusToolReceipts }) => {
+    }).then(({ result: turn, nexusToolVerified, nexusToolReceipts, nexusReadOnlyTurn }) => {
+      const complete = turn.status === "finished_successfully" || turn.status === "done";
       const proofs = scopedFollowProofs(body, nexusToolReceipts ?? []);
-      finishWorkbenchFollow(key, turn.status === "finished_successfully" || turn.status === "done"
-        ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
-        : { state: "uncertain", reason: "outcome_unknown" }, owner, proofs);
-      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), proofs);
+      const readOnly = complete && "tasks" in body && nexusReadOnlyTurn &&
+        proofs.length === nexusToolReceipts?.filter(({ tool }) => tool === "task_manage").length && hasFollowProofForEachTask(body, proofs);
+      const persisted = readOnly ? proofs.map((proof) => ({ ...proof, readOnlyTurn: true as const })) : proofs;
+      finishWorkbenchFollow(key, complete ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
+        : { state: "uncertain", reason: "outcome_unknown" }, owner, persisted);
+      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), persisted);
     }, () => {
       finishWorkbenchFollow(key, dispatched ? { state: "uncertain", reason: "outcome_unknown" }
         : { state: "not_dispatched", reason: "preflight_rejected" }, owner);

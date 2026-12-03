@@ -35,6 +35,7 @@ export interface NativeReceipt {
   taskId?: string;
   nodeId?: string;
   action?: string;
+  readOnlyTurn?: true;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -141,6 +142,56 @@ export function workbenchNexusTurnReceipts(
     cursor = typeof node?.parent === "string" ? node.parent : "";
   }
   return [];
+}
+
+export function isVerifiedReadOnlyNexusTurn(
+  snapshot: Record<string, unknown>, replyId: string, userId: string | null, receipts: NativeReceipt[],
+): boolean {
+  const mapping = record(snapshot.mapping);
+  if (!mapping || !userId || snapshot.current_node !== replyId || !receipts.length ||
+      receipts.some(({ tool, action }) => tool === "task_manage" && action !== "get")) return false;
+
+  // A receipt only identifies a paired call. Require the entire turn so a
+  // missing, unknown, or parallel tool invocation cannot be treated as read-only.
+  const childrenByParent = new Map<string, string[]>();
+  for (const [id, item] of Object.entries(mapping)) {
+    const parent = record(item)?.parent;
+    if (typeof parent !== "string") continue;
+    const children = childrenByParent.get(parent) ?? [];
+    children.push(id);
+    childrenByParent.set(parent, children);
+  }
+  const calls = new Set(receipts.map(({ callId }) => callId));
+  const results = new Set(receipts.map(({ resultId }) => resultId));
+  const visited = new Set<string>();
+  let cursor = userId;
+  while (!visited.has(cursor) && Object.hasOwn(mapping, cursor)) {
+    visited.add(cursor);
+    const node = record(mapping[cursor]);
+    const message = record(node?.message);
+    const role = record(message?.author)?.role;
+    const content = record(message?.content)?.content_type;
+    const children = childrenByParent.get(cursor) ?? [];
+    const declared = node?.children;
+    if (!message || message.id !== cursor || message.status !== "finished_successfully" ||
+        !Array.isArray(declared) || declared.length !== children.length ||
+        declared.some((id, index) => id !== children[index])) return false;
+    if (cursor === replyId) {
+      return role === "assistant" && message.recipient === "all" && message.end_turn === true && content === "text" &&
+        children.length === 0 && calls.size === 0 && results.size === 0;
+    }
+    if (children.length !== 1 || message.end_turn === true) return false;
+    if (cursor === userId) {
+      if (role !== "user" || message.recipient !== "all") return false;
+    } else if (role === "tool") {
+      if (!results.delete(cursor)) return false;
+    } else if (role === "assistant" && message.recipient === toolBridge) {
+      if (!calls.delete(cursor)) return false;
+    } else if (role !== "assistant" || message.recipient !== "all" ||
+        (content !== "text" && content !== "thoughts" && content !== "reasoning_recap")) return false;
+    cursor = children[0];
+  }
+  return false;
 }
 
 export function recoverWorkbenchNexusTurnReceipts(snapshot: Record<string, unknown>, userId: string): NativeReceipt[] {

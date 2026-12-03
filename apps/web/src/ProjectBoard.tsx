@@ -502,6 +502,7 @@ const receiptStates: Record<string, string> = {
 function receiptLabel(receipt: FollowTask, scheduled = false): string {
   if (receipt.state === "not_dispatched" && receipt.retryable && scheduled) return "本轮未发送 · 待下次巡检";
   if (receipt.state !== "completed") return receiptStates[receipt.state] ?? "回执待核实";
+  if (receipt.reason === "verified_read_only" && scheduled) return "已核实只读查询 · 待下次巡检";
   if (!receipt.receipts.length) return "回合结束 · 任务回执待核对";
   return receipt.receipts.every((item) => item.action === "get") ? "已收到任务查询回执" : "已收到 NexusDock 工具回执";
 }

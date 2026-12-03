@@ -1,4 +1,4 @@
-import { readWorkbenchNexusReceipts, workbenchNexusTurnReceipts } from "./workbench-native.js";
+import { isVerifiedReadOnlyNexusTurn, readWorkbenchNexusReceipts, workbenchNexusTurnReceipts } from "./workbench-native.js";
 import { assertProjectMembership, nativeConversationId, projectConflict, readNativeProject, requireNativeProject } from "./workbench-project.js";
 import { abortable, turnDeadline } from "./deadlines.js";
 import { randomUUID } from "node:crypto";
@@ -118,6 +118,7 @@ export async function runChat(
   storedAssistantMessageId: string;
   nexusToolVerified?: boolean;
   nexusToolReceipts?: ReturnType<typeof readWorkbenchNexusReceipts>;
+  nexusReadOnlyTurn?: boolean;
 }> {
   // Do not throwIfAborted() here, before the conversation/messages
   // exist: an already-aborted signal must still leave a real
@@ -333,6 +334,7 @@ export async function runChat(
     committed = true;
     let nexusToolVerified = opts.useNexusDock ? false : undefined;
     let nexusToolReceipts: ReturnType<typeof readWorkbenchNexusReceipts> | undefined;
+    let nexusReadOnlyTurn = false;
     if (!transient && opts.useNexusDock && result.conversationId && result.messageId) {
       // Persist the completed turn before waiting for the optional proof.
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
@@ -343,6 +345,7 @@ export async function runChat(
           updateMessage(assistant.id, result.text || fullText, result.status ?? "done", result.messageId, [...events, ...receipts]);
           nexusToolVerified = true;
           nexusToolReceipts = readWorkbenchNexusReceipts(receipts);
+          nexusReadOnlyTurn = Boolean(follow && isVerifiedReadOnlyNexusTurn(snapshot, result.messageId, result.userMessageId, nexusToolReceipts));
         }
       }
     }
@@ -352,6 +355,7 @@ export async function runChat(
       storedAssistantMessageId: assistant.id,
       nexusToolVerified,
       ...(nexusToolReceipts ? { nexusToolReceipts } : {}),
+      ...(nexusReadOnlyTurn ? { nexusReadOnlyTurn } : {}),
     };
     if (projectId) {
       for (const event of events) opts.onEvent?.(event);
