@@ -102,6 +102,13 @@ const migrations = [
         CHECK (nexus_tool_verified IN (0, 1));
     `);
   },
+  function workbenchFollowDispatchOwner(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_follow_receipts ADD COLUMN dispatch_owner TEXT
+        CHECK (dispatch_owner IS NULL OR dispatch_owner = 'released'
+          OR dispatch_owner LIKE 'preflight:%' OR dispatch_owner LIKE 'sending:%')
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

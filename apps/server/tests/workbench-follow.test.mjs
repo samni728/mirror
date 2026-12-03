@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { assistantAddFrame, stubBackend } from "./helpers/backend.mjs";
 
@@ -267,6 +268,50 @@ test.describe("server / workbench scheduled continuation", () => {
       assert.deepEqual((await post(app, unknown)).json(), reply(unknown, "uncertain", "outcome_unknown"));
       assert.equal(attempted, 1);
     } finally {
+      restore();
+      await app.close();
+    }
+  });
+
+  test("an expired unsubmitted preflight can be recovered with the same receipt and Thread", async () => {
+    const localId = seed();
+    const app = await buildApp();
+    const old = payload("7");
+    const legacy = payload("8");
+    const fenced = payload("9");
+    const firstOwner = "1ab126b9-af57-4169-b410-381380d12022";
+    const sent = [];
+    const restore = installBackend({ sent });
+    const hash = ({ idempotency_key: _, ...scope }) => store.fingerprintValue([account, scope]);
+    const db = new DatabaseSync(path.join(dir, "state", "mirror.db"));
+    try {
+      assert.equal(store.enterWorkbenchFollow(old.idempotency_key, hash(old), firstOwner), true);
+      assert.deepEqual((await status(app, old)).json(), reply(old, "in_progress"));
+      assert.equal(store.enterWorkbenchFollow(legacy.idempotency_key, hash(legacy)), true);
+      assert.equal(store.enterWorkbenchFollow(fenced.idempotency_key, hash(fenced), firstOwner), true);
+      store.saveVerifiedSession("after-preflight-different-session", "different-verified-account", "test-device");
+      assert.equal(store.markWorkbenchFollowDispatch(fenced.idempotency_key, firstOwner, account), false);
+      store.saveVerifiedSession("test-session", account, "test-device");
+      store.updateMintedToken("test-access", Date.now() + 3_600_000, null);
+      assert.equal(store.markWorkbenchFollowDispatch(fenced.idempotency_key, firstOwner, account), true);
+      db.prepare("UPDATE workbench_follow_receipts SET updated_at=? WHERE state='entered'").run("2020-01-01T00:00:00.000Z");
+      assert.deepEqual((await status(app, legacy)).json(), reply(legacy, "uncertain", "outcome_unknown"));
+      assert.deepEqual((await status(app, fenced)).json(), reply(fenced, "uncertain", "outcome_unknown"));
+      assert.deepEqual((await status(app, { ...old, step_id: "step_else" })).json(), reply(old, "not_dispatched", "key_scope_mismatch"));
+      assert.deepEqual((await status(app, old)).json(), reply(old, "preflight_resumable"));
+      assert.equal(store.markWorkbenchFollowDispatch(old.idempotency_key, firstOwner, account), false);
+      assert.deepEqual((await post(app, old)).json(), reply(old, "in_progress"));
+      store.finishWorkbenchFollow(old.idempotency_key, { state: "not_dispatched", reason: "preflight_rejected" }, firstOwner);
+      const completed = { ...reply(old, "completed"), nexus_tool_verified: false };
+      assert.deepEqual(await terminal(app, old), completed);
+      assert.deepEqual((await post(app, old)).json(), completed);
+      const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
+      assert.equal(turns.length, 1);
+      assert.equal(turns[0].body.conversation_id, upstreamId);
+      assert.equal(turns[0].body.parent_message_id, "known-tip");
+      assert.equal(store.listMessages(localId).length, 2);
+    } finally {
+      db.close();
       restore();
       await app.close();
     }

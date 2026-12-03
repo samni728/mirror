@@ -479,33 +479,68 @@ type WorkbenchFollowOutcome = { state: "completed"; nexusToolVerified?: boolean 
   { state: "not_dispatched"; reason: "active_turn" | "preflight_rejected" } |
   { state: "uncertain"; reason: "outcome_unknown" };
 
-export type WorkbenchFollowReceipt = (WorkbenchFollowOutcome | { state: "entered" }) & { scopeHash: string };
+type FollowDispatchPhase = "legacy" | "preflight" | "released" | "sending";
+export type WorkbenchFollowReceipt = (WorkbenchFollowOutcome | { state: "entered"; dispatchPhase: FollowDispatchPhase }) & { scopeHash: string };
 
 export function getWorkbenchFollowReceipt(key: string): WorkbenchFollowReceipt | undefined {
   const row = db.prepare(`
-    SELECT scope_hash AS scopeHash, state, reason, nexus_tool_verified AS nativeEvidence
+    SELECT scope_hash AS scopeHash, state, reason, nexus_tool_verified AS nativeEvidence, dispatch_owner AS dispatchOwner
     FROM workbench_follow_receipts WHERE idempotency_key = ?
-  `).get(key) as (WorkbenchFollowReceipt & { nativeEvidence: number | null }) | undefined;
+  `).get(key) as (WorkbenchFollowReceipt & { nativeEvidence: number | null; dispatchOwner: string | null }) | undefined;
   if (!row) return;
-  const { nativeEvidence, ...receipt } = row;
+  const { nativeEvidence, dispatchOwner, ...receipt } = row;
+  if (receipt.state === "entered") {
+    const dispatchPhase = dispatchOwner === "released" ? "released" :
+      dispatchOwner?.startsWith("preflight:") ? "preflight" : dispatchOwner?.startsWith("sending:") ? "sending" : "legacy";
+    return { ...receipt, dispatchPhase };
+  }
   return receipt.state === "completed" && nativeEvidence !== null
     ? { ...receipt, nexusToolVerified: nativeEvidence === 1 } : receipt;
 }
 
-export function enterWorkbenchFollow(key: string, scopeHash: string): boolean {
+export function enterWorkbenchFollow(key: string, scopeHash: string, owner?: string): boolean {
   return db.prepare(`
-    INSERT INTO workbench_follow_receipts (idempotency_key, scope_hash, state, updated_at)
-    VALUES (?, ?, 'entered', ?) ON CONFLICT (idempotency_key) DO NOTHING
-  `).run(key, scopeHash, new Date().toISOString()).changes === 1;
+    INSERT INTO workbench_follow_receipts (idempotency_key, scope_hash, state, updated_at, dispatch_owner)
+    VALUES (?, ?, 'entered', ?, ?) ON CONFLICT (idempotency_key) DO UPDATE
+    SET dispatch_owner = excluded.dispatch_owner, updated_at = excluded.updated_at
+    WHERE workbench_follow_receipts.state = 'entered' AND workbench_follow_receipts.dispatch_owner = 'released'
+      AND workbench_follow_receipts.scope_hash = excluded.scope_hash AND excluded.dispatch_owner IS NOT NULL
+  `).run(key, scopeHash, new Date().toISOString(), owner ? `preflight:${owner}` : null).changes === 1;
 }
 
-export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome): void {
+export function releaseWorkbenchFollowPreflight(key: string, scopeHash: string, expiredBefore: string): boolean {
+  return db.prepare(`
+    UPDATE workbench_follow_receipts SET dispatch_owner = 'released', updated_at = ?
+    WHERE idempotency_key = ? AND scope_hash = ? AND state = 'entered'
+      AND dispatch_owner LIKE 'preflight:%' AND updated_at <= ?
+  `).run(new Date().toISOString(), key, scopeHash, expiredBefore).changes === 1;
+}
+
+export function markWorkbenchFollowDispatch(key: string, owner: string, accountId: string): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Another process can replace the verified session without changing this process's revision counter.
+    const claimed = getSession()?.accountId === accountId && db.prepare(`
+      UPDATE workbench_follow_receipts SET dispatch_owner = ?, updated_at = ?
+      WHERE idempotency_key = ? AND state = 'entered' AND dispatch_owner = ?
+    `).run(`sending:${owner}`, new Date().toISOString(), key, `preflight:${owner}`).changes === 1;
+    db.exec("COMMIT");
+    return claimed;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome, owner?: string): void {
   const nativeEvidence = outcome.state === "completed" ? outcome.nexusToolVerified : undefined;
   db.prepare(`
-    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?, nexus_tool_verified = ?
+    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?, nexus_tool_verified = ?, dispatch_owner = NULL
     WHERE idempotency_key = ? AND state = 'entered'
+      AND ((? IS NULL AND dispatch_owner IS NULL) OR dispatch_owner IN (?, ?))
   `).run(outcome.state, "reason" in outcome ? outcome.reason : null, new Date().toISOString(),
-    nativeEvidence === undefined ? null : Number(nativeEvidence), key);
+    nativeEvidence === undefined ? null : Number(nativeEvidence), key, owner ?? null,
+    owner ? `preflight:${owner}` : null, owner ? `sending:${owner}` : null);
 }
 
 export interface StoredConversation extends ConversationSessionState {

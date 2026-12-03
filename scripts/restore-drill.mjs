@@ -20,6 +20,7 @@ const seed = `
   s.updateConversation({...c, conversationId:'fixture-upstream', currentNodeId:'fixture-parent'});
   s.saveInstructions(c.id, [{role:'system', content:'Fixture instructions'}]);
   s.addMessage({conversationId:c.id, upstreamNodeId:'fixture-parent', role:'assistant', content:'Fixture answer', status:'done', events:[]});
+  s.enterWorkbenchFollow('restore-fixture-receipt', 'restore-fixture-scope', 'restore-fixture-worker');
 `;
 const verify = `
   const assert = (await import('node:assert/strict')).default;
@@ -30,6 +31,7 @@ const verify = `
   assert.equal(c.currentNodeId, 'fixture-parent');
   assert.deepEqual(s.getInstructions(c.id), [{role:'system', content:'Fixture instructions'}]);
   assert.equal(s.listMessages(c.id)[0].content, 'Fixture answer');
+  assert.equal(s.getWorkbenchFollowReceipt('restore-fixture-receipt').dispatchPhase, 'legacy');
   const {DatabaseSync} = await import('node:sqlite');
   const db = new DatabaseSync(process.env.MIRROR_DATA_DIR + '/mirror.db', {readOnly:true});
   const {DATABASE_SCHEMA_VERSION} = await import('./apps/server/dist/schema.js');
@@ -57,7 +59,7 @@ try {
     assert.throws(() => run(["scripts/storage.mjs", "restore", backup, "--offline"], restoredEnv));
     const wrongKeyEnv = {...restoredEnv, MIRROR_STORE_KEY:randomBytes(32).toString("hex")};
     assert.throws(() => run(["--input-type=module", "-e", verify], wrongKeyEnv));
-    modes.push({mode, integrity:true, credentialsDecrypted:true, historyAndParentPreserved:true, sourceUnchanged:true, overwriteRejected:true, wrongKeyRejected:true});
+    modes.push({mode, integrity:true, credentialsDecrypted:true, historyAndParentPreserved:true, interruptedFollowConservative:true, sourceUnchanged:true, overwriteRejected:true, wrongKeyRejected:true});
   }
   console.log(JSON.stringify({kind:"mirror-offline-restore-drill", synthetic:true, liveContinuationVerified:false, modes}, null, 2));
 } catch {

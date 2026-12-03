@@ -1,16 +1,18 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { runChat, workbenchConversationBusy } from "./chat-service.js";
 import { bearerToken, configuredApiKeys, tokenMatches } from "./security.js";
 import {
   enterWorkbenchFollow, findVerifiedWorkbenchThread, fingerprintValue, finishWorkbenchFollow, getSession,
-  getWorkbenchFollowReceipt, type WorkbenchFollowReceipt,
+  getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
 } from "./store.js";
 import { workbenchNexusPrompt } from "./workbench-native.js";
-import { nativeProjectId } from "./workbench-project.js";
+import { nativeProjectId, projectConflict } from "./workbench-project.js";
 
 export const followResumePath = "/api/workbench/follows/resume";
+const preflightLeaseMs = 120_000;
 const officialId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
 const requestBody = z.object({
   idempotency_key: z.string().regex(/^[a-f0-9]{64}$/),
@@ -43,7 +45,7 @@ export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undef
 
 type ResumeBody = z.infer<typeof requestBody>;
 type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown";
-type State = "completed" | "in_progress" | "uncertain" | "not_dispatched";
+type State = "completed" | "in_progress" | "uncertain" | "not_dispatched" | "preflight_resumable";
 
 function result(body: ResumeBody, state: State, reason?: Reason) {
   return {
@@ -77,7 +79,9 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     if (!receipt) return result(body, "not_dispatched", "no_receipt");
     if (receipt.scopeHash !== scopeHash) return result(body, "not_dispatched", "key_scope_mismatch");
     if (receipt.state === "entered") {
-      return active.has(body.idempotency_key) ? result(body, "in_progress") : result(body, "uncertain", "outcome_unknown");
+      if (receipt.dispatchPhase === "released") return result(body, "preflight_resumable");
+      return active.has(body.idempotency_key) || receipt.dispatchPhase === "preflight"
+        ? result(body, "in_progress") : result(body, "uncertain", "outcome_unknown");
     }
     const response = result(body, receipt.state, "reason" in receipt ? receipt.reason : undefined);
     return receipt.state === "completed" && typeof receipt.nexusToolVerified === "boolean"
@@ -105,12 +109,24 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     if (!accountId) return result(body, "not_dispatched", "scope_mismatch");
     const scopeHash = fingerprintValue([accountId, scope]);
     const prior = getWorkbenchFollowReceipt(key);
-    if (statusOnly || prior) return readResult(body, scopeHash, prior);
+    if (statusOnly) {
+      if (prior?.scopeHash === scopeHash && prior.state === "entered" && prior.dispatchPhase === "preflight" && !active.has(key)) {
+        // The fence makes an expired worker unable to start the provider request.
+        releaseWorkbenchFollowPreflight(key, scopeHash, new Date(Date.now() - preflightLeaseMs).toISOString());
+        return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
+      }
+      return readResult(body, scopeHash, prior);
+    }
+    if (prior && (prior.scopeHash !== scopeHash || prior.state !== "entered" || prior.dispatchPhase !== "released")) {
+      return readResult(body, scopeHash, prior);
+    }
     const conversationId = findVerifiedWorkbenchThread(accountId, body.project_id, body.conversation_id);
     if (!conversationId) return result(body, "not_dispatched", "scope_mismatch");
-    if (!enterWorkbenchFollow(key, scopeHash)) return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
+    if (prior && workbenchConversationBusy(conversationId)) return readResult(body, scopeHash, prior);
+    const owner = randomUUID();
+    if (!enterWorkbenchFollow(key, scopeHash, owner)) return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
     if (workbenchConversationBusy(conversationId)) {
-      finishWorkbenchFollow(key, { state: "not_dispatched", reason: "active_turn" });
+      finishWorkbenchFollow(key, { state: "not_dispatched", reason: "active_turn" }, owner);
       return result(body, "not_dispatched", "active_turn");
     }
 
@@ -120,15 +136,18 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     void runChat({
       conversationId, prompt, upstreamPrompt: workbenchNexusPrompt(prompt, true), useNexusDock: true,
       scheduledFollow: {
-        projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: () => { dispatched = true; },
+        projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: () => {
+          if (!markWorkbenchFollowDispatch(key, owner, accountId)) throw projectConflict("The Follow authorization changed before sending");
+          dispatched = true;
+        },
       },
     }).then(({ result: turn, nexusToolVerified }) => {
       finishWorkbenchFollow(key, turn.status === "finished_successfully" || turn.status === "done"
         ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
-        : { state: "uncertain", reason: "outcome_unknown" });
+        : { state: "uncertain", reason: "outcome_unknown" }, owner);
     }, () => finishWorkbenchFollow(key, dispatched
       ? { state: "uncertain", reason: "outcome_unknown" }
-      : { state: "not_dispatched", reason: "preflight_rejected" }))
+      : { state: "not_dispatched", reason: "preflight_rejected" }, owner))
       .catch(() => req.log.error("Could not persist scheduled Follow outcome"))
       .finally(() => active.delete(key));
     return result(body, "in_progress");

@@ -53,6 +53,8 @@ For scheduled continuation from NexusDock, a workbench-only server can read a de
 
 On a workbench-only server, setting up a session can establish its workspace identity from the ChatGPT-verified workspace and owner. Renewed credentials must match that workspace. Projects and Threads created under that identity stay with the same workspace on sign-in. Earlier unassigned local records retain their original scope until you explicitly restore them. To restore old Workbench Threads, first move the intended chats into the native ChatGPT Project. In the Workbench project overview, open **恢复原有 Thread** and enter the original Conversation IDs. Mirror verifies the Project and the saved conversation branch before restoring the whole selection. Each Thread retains its original identifier, messages, configured model, and continuation point. Existing file attachments require separate ownership verification.
 
+Mirror records ownership of scheduled preparation before the model turn. If preparation expires after a process restart, a receipt check can release that worker so the next authorized sweep can resume using the same receipt. A durable send marker makes a possibly submitted turn uncertain until the receipt can be confirmed. An offline restore treats interrupted preparation conservatively because the backup can predate a send.
+
 Scheduled continuation requires an existing verified local account bound to the Thread. When ChatGPT returns only a profile user ID, Mirror may revalidate that existing owner from the workspace claims in the same credential accepted by ChatGPT. Legacy Threads with only a default local owner remain ineligible for scheduled continuation.
 
 For example, from a source checkout on Node.js 24:

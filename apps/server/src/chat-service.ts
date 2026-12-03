@@ -268,8 +268,7 @@ export async function runChat(
       if (!transient) updateConversation(conversation);
     }
 
-    messages ??= startMessages();
-    const [user, assistant] = messages;
+    if (!follow) messages ??= startMessages();
     const gizmoPayload =
       conversation.gizmoId && !conversation.conversationId
         ? await abortable(client
@@ -293,6 +292,7 @@ export async function runChat(
         assertSessionRevision(revision);
         assertFollowScope();
         follow.onDispatch();
+        messages ??= startMessages();
       }),
       onDelta: (delta, full) => {
         controller.signal.throwIfAborted();
@@ -310,6 +310,8 @@ export async function runChat(
 
     controller.signal.throwIfAborted();
     assertSessionRevision(revision);
+    if (!messages) throw projectConflict("The Follow provider dispatch was not recorded");
+    const [user, assistant] = messages;
     if (projectId && conversation.conversationId !== result.conversationId) {
       fullText = "";
       events.length = 0;
