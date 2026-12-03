@@ -191,6 +191,18 @@ const migrations = [
       ALTER TABLE workbench_follow_receipts ADD COLUMN nexus_proofs_json TEXT NOT NULL DEFAULT '[]';
     `);
   },
+  function workbenchNexusTaskLinks(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_nexus_task_links (
+        account_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        local_task_id TEXT NOT NULL UNIQUE REFERENCES workbench_board_tasks(id) ON DELETE CASCADE,
+        observed_summary TEXT NOT NULL,
+        PRIMARY KEY (account_id, node_id, task_id)
+      );
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

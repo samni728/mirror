@@ -21,26 +21,29 @@ type NativeConversation = { id: string; title: string; updatedAt: string; upstre
 type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; href: string } &
   ({ native: false; projectId: string } | { native: true; projectId?: string; upstreamProjectId: string | null });
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
-type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
-  localTaskId?: string | null; dueDate?: string | null;
-  status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepId?: string | null; stepStatus?: string | null;
+type OfficialSummary = { taskId: string; title: string;
+  status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepTitle?: string;
   completedSteps: number; totalSteps: number;
-  review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
+  review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean; };
+type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; threadId?: string | null;
+  localTaskId?: string | null; dueDate?: string | null; stepId?: string | null; stepStatus?: string | null;
   available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
+type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
+type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
 type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
 type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
 type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review";
-type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
+type BoardRow = { id: string; projectId: string | null; title: string; state: TaskState | "unknown" | "cancelled";
   progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; follow?: FollowTask;
-  updatedAt?: string; discussionPending?: boolean };
-type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed";
+  updatedAt?: string; discussionPending?: boolean; unassigned?: UnassignedTask };
+type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed" | "unassigned";
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
-type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null;
+type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
   progress?: number | null; observedAt?: string };
 type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
@@ -271,6 +274,42 @@ function OriginalConversationEditor({ taskId, threads, onSave, onCancel }: {
   </form>;
 }
 
+function AssignOfficialTask({ task, projects, localPlans, onSave, onCancel }: {
+  task: UnassignedTask; projects: Project[]; localPlans: Task[]; onSave: (task: Task) => void; onCancel: () => void;
+}) {
+  const [projectId, setProjectId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const plans = localPlans.filter((plan) => plan.projectId === projectId);
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!projectId || saving) return;
+    const localTaskId = new FormData(event.currentTarget).get("localTaskId") || undefined;
+    setSaving(true);
+    setError("");
+    try {
+      onSave(await boardRequest<Task>("/official/assign", change("POST", { taskId: task.taskId, nodeId: task.nodeId, projectId, localTaskId })));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "保存归属失败");
+    } finally { setSaving(false); }
+  }
+  return <form className="pb-form pb-original-conversation" onSubmit={(event) => void save(event)} aria-label="正式任务归属">
+    <label>项目<select required value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+      <option value="">选择项目</option>
+      {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+    </select></label>
+    {plans.length > 0 && <label>关联计划<select key={projectId} name="localTaskId">
+      <option value="">新建计划条目</option>
+      {plans.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+    </select></label>}
+    {error && <p className="pb-error" role="alert">{error}</p>}
+    <div className="pb-actions">
+      <button type="submit" className="pb-primary" disabled={saving || !projectId}>保存归属</button>
+      <button type="button" onClick={onCancel} disabled={saving}>取消</button>
+    </div>
+  </form>;
+}
+
 function Repository({ project, reload, compact = false }: { project: Project; reload: () => void; compact?: boolean }) {
   const [evidence, setEvidence] = useState<RemoteStatus | null>(null);
   const [pending, setPending] = useState(false);
@@ -399,8 +438,8 @@ function ProjectDetail({ project, snapshot, reload, select }: {
   </article>;
 }
 
-function officialState(task: OfficialTask): BoardRow["state"] {
-  if (task.status === "completed") return task.review === "pass" ? "completed" : "review";
+function officialState(task: OfficialSummary): BoardRow["state"] {
+  if (task.status === "completed") return task.review === "pass" && task.totalSteps > 0 && task.completedSteps === task.totalSteps ? "completed" : "review";
   if (task.status === "cancelled" || task.status === "blocked") return task.status;
   if (task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") return "review";
   return task.status === "active" ? "in_progress" : "unknown";
@@ -420,6 +459,7 @@ function receiptLabel(receipt: FollowTask): string {
 const boardFilters: Record<BoardFilter, string> = {
   all: "全部", attention: "待我处理", discussion: "今天聊过待跟进", approval: "待授权",
   ready: "可交给 Agent", delegated: "已交给 Agent", in_progress: "进行中", completed: "已完成",
+  unassigned: "待归属项目",
 };
 const authorizationLabels: Partial<Record<NexusAuthorization, string>> = {
   account_unverified: "实时连接待授权 · 当前工作区尚未绑定",
@@ -468,15 +508,19 @@ function needsReceiptReview(row: BoardRow): boolean {
 
 function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnapshot): boolean {
   if (filter === "all") return true;
-  if (filter === "approval") return Boolean(row.official?.requiresApproval && row.state !== "completed" && row.state !== "cancelled");
-  if (filter === "attention") return !row.official?.requiresApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
+  if (filter === "unassigned") return Boolean(row.unassigned && row.state !== "completed" && row.state !== "cancelled");
+  const waitingApproval = row.official?.requiresApproval || row.unassigned?.requiresApproval;
+  if (filter === "approval") return Boolean(waitingApproval && row.state !== "completed" && row.state !== "cancelled");
+  if (filter === "attention") return !waitingApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
   if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, schedule));
   if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
   return row.state === filter;
 }
 
-function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id: string) => void }) {
+function DailyBrief({ snapshot, select, openQueue }: {
+  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string) => void;
+}) {
   const brief = snapshot.brief;
   const groups = brief ? [
     ["今日已完成", brief.completed], ["需要处理", brief.attention], ["进行中", brief.inProgress ?? []],
@@ -492,7 +536,8 @@ function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id
       {!items.length && <p className="pb-meta">暂无</p>}
       <ul className="pb-task-list">{items.map((item) => <li key={item.id}>
         {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
-          <button type="button" className="pb-brief-link" onClick={() => select(item.projectId)}>{item.title}</button>}
+          <button type="button" className="pb-brief-link"
+            onClick={() => item.projectId ? select(item.projectId) : openQueue(item.status)}>{item.title}</button>}
         {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
         {item.status === "approval" && <span className="pb-state pb-review">待授权</span>}
         {title === "进行中" && <>
@@ -504,6 +549,19 @@ function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id
   </details>;
 }
 
+function InventoryCoverage({ sources }: { sources: InventorySource[] }) {
+  const reads = sources.filter((source) => source.state === "read");
+  const limited = reads.filter((source) => source.limitReached);
+  return <details className="pb-inventory-coverage">
+    <summary>正式任务快照 · 已读取 {reads.length}/{sources.length} 台设备{limited.length > 0 && ` · ${limited.length} 台仅最近 100 条`}</summary>
+    <ul className="pb-threads">{sources.map((source) => <li key={source.nodeId}>
+      {source.name} · {source.state === "read" ?
+        `${new Date(source.observedAt).toLocaleString()}${source.limitReached ? " · 最近 100 条" : ""}` :
+        source.state === "offline" ? "离线" : "读取失败"}
+    </li>)}</ul>
+  </details>;
+}
+
 export default function ProjectBoard() {
   const embedded = inEmbeddedWorkbench();
   const [snapshot, setSnapshot] = useState<Snapshot>();
@@ -512,6 +570,8 @@ export default function ProjectBoard() {
   const [period, setPeriod] = useState<Period>("week");
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [official, setOfficial] = useState<OfficialTask[]>([]);
+  const [unassigned, setUnassigned] = useState<UnassignedTask[]>([]);
+  const [inventorySources, setInventorySources] = useState<InventorySource[]>([]);
   const [authorization, setAuthorization] = useState<NexusAuthorization>();
   const [follow, setFollow] = useState<FollowSnapshot>();
   const [brief, setBrief] = useState<BriefSnapshot>();
@@ -520,7 +580,9 @@ export default function ProjectBoard() {
   const [recentStatus, setRecentStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
   const [taskDiscussion, setTaskDiscussion] = useState<UnlinkedDiscussion>();
   const [linkingTask, setLinkingTask] = useState<string>();
+  const [assigningTask, setAssigningTask] = useState<string>();
   const [filter, setFilter] = useState<BoardFilter>("all");
+  const [rowLimit, setRowLimit] = useState(24);
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
   const [checkingReceipt, setCheckingReceipt] = useState<string>();
@@ -532,19 +594,24 @@ export default function ProjectBoard() {
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
   const lastFollow = new Map(follow?.tasks.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const rows: BoardRow[] = ([
-    ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
+    ...official.map((task) => ({ id: task.nodeId ? `${task.nodeId}/${task.taskId}` : task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
       dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
       official: task, updatedAt: task.updatedAt, follow: lastFollow.get(`${task.projectId}/${task.nodeId}/${task.taskId}`) })),
     ...tasks.filter((task) => !linkedPlans.has(task.id)),
+    ...[...unassigned].sort((a, b) => Number(a.status === "completed" || a.status === "cancelled") -
+      Number(b.status === "completed" || b.status === "cancelled") ||
+      (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "")).map((task) => ({ id: `${task.nodeId}/${task.taskId}`, projectId: null, title: task.title,
+      state: officialState(task), progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
+      unassigned: task })),
   ] satisfies BoardRow[]).map((row) => {
-    if (!row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
+    if (!row.projectId || !row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
     const lastMessage = projects.get(row.projectId)?.threads.find((item) => item.id === row.threadId)?.lastUserMessageAt;
     if (!lastMessage || !row.updatedAt) return row;
     const saidAt = new Date(lastMessage);
     return { ...row, discussionPending: isToday(lastMessage, today) && saidAt.getTime() > Date.parse(row.updatedAt) };
   });
-  const scheduled = rows.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
-  const undated = rows.filter((item) => !item.dueDate);
+  const scheduled = rows.filter((item) => item.projectId && inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
+  const undated = rows.filter((item) => item.projectId && !item.dueDate);
   const selection = rows.filter((row) => (!selected || selected === row.projectId));
   const visible = selection.filter((row) => matchesFilter(row, filter, follow));
   const discussions = snapshot ? unlinkedDiscussions(snapshot, rows, recent, today)
@@ -555,6 +622,8 @@ export default function ProjectBoard() {
   const followAll = available.some((task) => !task.enabled);
   function select(id: string | null) {
     setSelected(id);
+    setRowLimit(24);
+    if (id && filter === "unassigned") setFilter("all");
     const url = new URL(window.location.href);
     if (id) url.searchParams.set("project", id);
     else url.searchParams.delete("project");
@@ -625,13 +694,16 @@ export default function ProjectBoard() {
       if (running) return;
       running = true;
       const [taskResult, followResult, briefResult] = await Promise.allSettled([
-        boardRequest<{ tasks: OfficialTask[]; authorization?: NexusAuthorization }>("/official", options),
+        boardRequest<{ tasks: OfficialTask[]; unassigned?: UnassignedTask[]; inventorySources?: InventorySource[];
+          authorization?: NexusAuthorization }>("/official", options),
         boardRequest<FollowSnapshot>("/follow-status", options),
         boardRequest<BriefSnapshot>("/daily-brief", options),
       ]);
       if (!controller.signal.aborted) {
         if (taskResult.status === "fulfilled") {
           setOfficial(taskResult.value.tasks);
+          setUnassigned(taskResult.value.unassigned ?? []);
+          setInventorySources(taskResult.value.inventorySources ?? []);
           setAuthorization(taskResult.value.authorization);
         }
         if (followResult.status === "fulfilled") setFollow(followResult.value);
@@ -656,11 +728,20 @@ export default function ProjectBoard() {
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>
-        {brief?.configured && <DailyBrief snapshot={brief} select={select} />}
-        <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(Object.entries(boardFilters) as [BoardFilter, string][]).map(([key, label]) => {
+        {brief?.configured && <DailyBrief snapshot={brief} select={select} openQueue={(status) => {
+          select(null);
+          setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" ? "attention" :
+            status === "approval" ? "approval" : "unassigned");
+        }} />}
+        <div className="pb-counts pb-board-filters" data-has-inventory={inventorySources.length > 0} aria-label="任务汇总">
+          {(Object.entries(boardFilters) as [BoardFilter, string][]).filter(([key]) => key !== "unassigned" || inventorySources.length > 0).map(([key, label]) => {
           const count = selection.filter((row) => matchesFilter(row, key, follow)).length +
             (key === "discussion" ? discussions.length : 0);
-          return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => setFilter(key)}>
+          return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => {
+            if (key === "unassigned") select(null);
+            setRowLimit(24);
+            setFilter(key);
+          }}>
             <span>{label}</span><strong>{count}</strong>
           </button>;
         })}</div>
@@ -691,29 +772,35 @@ export default function ProjectBoard() {
                 {followAll || !available.length ? "全部跟进" : "全部取消跟进"}
               </button>}
             </div>
+            {!project && inventorySources.length > 0 && <InventoryCoverage sources={inventorySources} />}
             {follow && <p className="pb-meta">{(authorization && authorizationLabels[authorization]) ??
               (follow.holdReason ? "自动跟进已暂停" : follow.configured ?
                 `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
             {followError && <p className="pb-error" role="alert">{followError}</p>}
             {visible.length === 0 && (filter !== "discussion" || discussions.length === 0) &&
               <p className="pb-meta">当前没有符合条件的任务。</p>}
-            <ul className="pb-task-list">{visible.map((row) => {
+            <ul className="pb-task-list">{visible.slice(0, rowLimit).map((row) => {
               const task = row.official;
-              const localTaskId = task ? task.localTaskId : row.id;
-              const rowProject = projects.get(row.projectId);
+              const incoming = row.unassigned;
+              const evidence = task ?? incoming;
+              const localTaskId = task?.localTaskId ?? (!evidence ? row.id : undefined);
+              const rowProject = row.projectId ? projects.get(row.projectId) : undefined;
               const receipt = row.follow;
               const receiptPath = receipt?.coordinationPath === undefined ? snapshot.coordination?.nativePath : receipt.coordinationPath;
               const showFollow = task && (task.status === "active" || task.enabled);
               const explanation = showFollow ? followExplanation(task, follow, authorization) : undefined;
               const explanationId = explanation ? `follow-reason-${row.projectId}-${row.id}` : undefined;
               return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
-                <div><strong>{row.title}</strong><small>{rowProject?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
+                <div><strong>{row.title}</strong><small>{rowProject?.name ?? incoming?.nodeName}
+                  {evidence && ` · ${evidence.completedSteps}/${evidence.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
                 {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
                 {matchesFilter(row, "approval", follow) && <span className="pb-state pb-review">待授权</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
                 <div className="pb-actions">
-                  {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
+                  {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id} disabled={!snapshot.projects.length}
+                    onClick={() => setAssigningTask(assigningTask === row.id ? undefined : row.id)}>归入项目</button>) :
+                    row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     localTaskId && rowProject
                       ? <button type="button" aria-expanded={linkingTask === localTaskId}
                           onClick={() => setLinkingTask(linkingTask === localTaskId ? undefined : localTaskId)}>关联原对话</button>
@@ -730,20 +817,32 @@ export default function ProjectBoard() {
                       onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进
                   </label>}
                 </div>
+                {incoming && assigningTask === row.id && <AssignOfficialTask key={row.id} task={incoming}
+                  projects={snapshot.projects} localPlans={tasks.filter(({ id }) => !linkedPlans.has(id))}
+                  onCancel={() => setAssigningTask(undefined)} onSave={(saved) => {
+                    setAssigningTask(undefined);
+                    select(saved.projectId);
+                    setFilter("all");
+                    reload();
+                  }} />}
                 {!row.threadId && localTaskId && rowProject && linkingTask === localTaskId &&
                   <OriginalConversationEditor key={localTaskId} taskId={localTaskId} threads={rowProject.threads}
                     onCancel={() => setLinkingTask(undefined)} onSave={() => { setLinkingTask(undefined); reload(); }} />}
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
-                {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
+                {evidence?.stepTitle && <small className="pb-task-evidence">{evidence.stepTitle}</small>}
+                {evidence?.observedAt && !task?.available && <small className="pb-task-evidence">上次核实 · {new Date(evidence.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&
                   <small className="pb-task-evidence" role="status">{receiptNotice.message}</small>}
-                {task && <details className="pb-task-evidence"><summary>{receipt ? receiptLabel(receipt) : "调度记录"}</summary>
-                  <small>Task ID <code>{task.taskId}</code>{task.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
+                {evidence && <details className="pb-task-evidence"><summary>{receipt ? receiptLabel(receipt) : incoming ? "正式任务记录" : "调度记录"}</summary>
+                  <small>Task ID <code>{evidence.taskId}</code>{task?.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
                   {receipt && <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>}
                   {receipt?.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
                 </details>}
               </li>;
             })}</ul>
+            {visible.length > rowLimit && <button type="button" onClick={() => setRowLimit((limit) => limit + 24)}>
+              显示更多 · 剩余 {visible.length - rowLimit}
+            </button>}
             {filter === "discussion" && <section className="pb-section" aria-label="待关联任务的对话">
               <div className="pb-row"><h3>待关联任务的对话</h3>
                 <button type="button" disabled={recentStatus === "loading"} onClick={() => setRecentRevision((value) => value + 1)}>刷新会话</button>

@@ -297,4 +297,40 @@ test("opens the exact original conversation after linking a registered official 
   await expect(row.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=saved-thread");
   expect(recorded).toEqual([{ upstreamConversationId: "original-development" }]);
 });
+
+test("puts unassigned official blockers in the same queue and assigns one by its node and task IDs", async ({ page }) => {
+  const task = { taskId: "tsk_0123012301230123", nodeId: "node_example", nodeName: "Mac M2",
+    title: "核实交付", status: "blocked", completedSteps: 2, totalSteps: 5, review: "unknown", stepTitle: "等待验收文件",
+    observedAt: "2026-12-03T19:50:00Z" };
+  const project = { id: "project-a", name: "发布", upstreamProjectId: null, threads: [] };
+  const assignment: unknown[] = [];
+  const linked = { id: "plan-a", projectId: project.id, title: task.title, state: "blocked", progress: 40,
+    dueDate: null, threadId: null, updatedAt: task.observedAt };
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/official/assign")) {
+      assignment.push(route.request().postDataJSON());
+      return route.fulfill({ json: linked });
+    }
+    if (pathname.endsWith("/official")) return route.fulfill({ json: {
+      tasks: assignment.length ? [{ ...task, localTaskId: linked.id, projectId: project.id, available: false, enabled: false }] : [],
+      unassigned: assignment.length ? [] : [task],
+      inventorySources: [{ nodeId: task.nodeId, name: "Mac M2", state: "read", limitReached: true, observedAt: task.observedAt }],
+    } });
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
+    return route.fulfill({ json: { projects: [project], tasks: assignment.length ? [linked] : [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  await page.getByRole("button", { name: "待我处理 1", exact: true }).click();
+  const row = page.getByRole("listitem").filter({ hasText: task.title });
+  await expect(row.getByText("等待验收文件")).toBeVisible();
+  await expect(row.getByRole("checkbox", { name: /自动跟进/ })).toHaveCount(0);
+  await row.getByRole("button", { name: "归入项目" }).click();
+  await row.getByLabel("项目").selectOption(project.id);
+  await row.getByRole("button", { name: "保存归属" }).click();
+  await expect(page.getByRole("region", { name: "任务列表" }).getByRole("button", { name: "关联原对话" })).toBeVisible();
+  expect(assignment).toEqual([{ nodeId: task.nodeId, taskId: task.taskId, projectId: project.id }]);
+});
 });

@@ -1,10 +1,10 @@
 import type { FastifyInstance } from "fastify";
-import { readOfficialBoardTasks } from "./project-board-nexus-evidence.js";
+import { readBoardTaskEvidence } from "./project-board-nexus-evidence.js";
 import { getSession, getWorkbenchBoard, getWorkbenchDailyBrief, saveWorkbenchDailyBrief } from "./store.js";
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
-type OfficialTasks = Awaited<ReturnType<typeof readOfficialBoardTasks>>;
-type BriefItem = { id: string; projectId: string; title: string; threadId?: string | null; status: string;
+type TaskEvidence = Awaited<ReturnType<typeof readBoardTaskEvidence>>;
+type BriefItem = { id: string; projectId: string | null; title: string; threadId?: string | null; status: string;
   dueDate?: string | null; progress?: number | null; observedAt?: string };
 type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; inProgress: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
@@ -32,7 +32,8 @@ function validDate(value?: string): Date | undefined {
   return Number.isFinite(date.getTime()) ? date : undefined;
 }
 
-export function projectDailyBrief(board: Board, official: OfficialTasks, clock: Intl.DateTimeFormat, now: Date): DailyBrief {
+export function projectDailyBrief(board: Board, official: TaskEvidence["boardTasks"], clock: Intl.DateTimeFormat, now: Date,
+  unassigned: TaskEvidence["unassigned"] = []): DailyBrief {
   const { day } = localDay(clock, now);
   const weekday = new Date(day + "T12:00:00Z").getUTCDay();
   const start = offsetDay(day, -((weekday + 6) % 7));
@@ -50,12 +51,14 @@ export function projectDailyBrief(board: Board, official: OfficialTasks, clock: 
     if (status === "review" || status === "blocked") attention.push(item);
     else if (status === "in_progress") inProgress.push(item);
   }
-  for (const task of official) {
-    const item = { id: task.taskId, title: task.title, projectId: task.projectId, status: task.status,
+  const sources = [...official, ...unassigned.map((task) => ({ ...task, projectId: null,
+    available: false, threadId: null, dueDate: null }))];
+  for (const task of sources) {
+    const item = { id: task.nodeId ? `${task.nodeId}/${task.taskId}` : task.taskId, title: task.title, projectId: task.projectId, status: task.status,
       threadId: task.threadId, dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
       observedAt: task.available ? undefined : task.observedAt };
     const updatedAt = validDate(task.updatedAt);
-    if (task.review === "pass" && task.status === "completed") {
+    if (task.review === "pass" && task.status === "completed" && task.totalSteps > 0 && task.completedSteps === task.totalSteps) {
       if (updatedAt && localDay(clock, updatedAt).day === day) completed.push(item);
       continue;
     }
@@ -96,9 +99,9 @@ export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: ()
     running = true;
     try {
       const board = getWorkbenchBoard(account);
-      const official = await readOfficialBoardTasks(account, board.projects, board.tasks);
+      const { boardTasks, unassigned } = await readBoardTaskEvidence(account, board.projects, board.tasks);
       if (closed || !getSession() || accountKey() !== account) return;
-      saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, official, clock, now)));
+      saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, boardTasks, clock, now, unassigned)));
     } finally {
       running = false;
     }

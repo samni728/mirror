@@ -651,6 +651,63 @@ function writeWorkbenchBoardTask(task: BoardTask): void {
   `).run(task.id, task.projectId, task.title, task.state, task.dueDate, task.threadId, task.updatedAt, task.progress);
 }
 
+interface NexusTaskLink {
+  nodeId: string;
+  taskId: string;
+  localTaskId: string;
+  projectId: string;
+  observedSummary: string;
+}
+
+export function listWorkbenchNexusTaskLinks(accountId: string): NexusTaskLink[] {
+  return db.prepare(`
+    SELECT l.node_id AS nodeId, l.task_id AS taskId, l.local_task_id AS localTaskId, t.project_id AS projectId,
+      l.observed_summary AS observedSummary
+    FROM workbench_nexus_task_links l JOIN workbench_board_tasks t ON t.id = l.local_task_id
+    JOIN workbench_projects p ON p.id = t.project_id
+    WHERE l.account_id = ? AND p.account_id = ?
+  `).all(accountId, accountId) as unknown as NexusTaskLink[];
+}
+
+export function assignWorkbenchNexusTask(
+  accountId: string, projectId: string, source: Pick<NexusTaskLink, "nodeId" | "taskId">,
+  snapshot: { fields: Pick<BoardTaskFields, "title" | "state" | "progress">; observedSummary: string }, existingTaskId?: string,
+): BoardTask {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!getWorkbenchProject(accountId, projectId)) {
+      throw Object.assign(new Error("项目未找到"), { statusCode: 404 });
+    }
+    const links = listWorkbenchNexusTaskLinks(accountId);
+    const already = links.find((link) => link.nodeId === source.nodeId && link.taskId === source.taskId);
+    if (already) {
+      if (already.projectId !== projectId || (existingTaskId && already.localTaskId !== existingTaskId)) {
+        throw projectConflict("这条正式任务已经归入项目。");
+      }
+      const task = getWorkbenchBoardTask(accountId, already.localTaskId)!;
+      db.exec("COMMIT");
+      return task;
+    }
+    const existing = existingTaskId && getWorkbenchBoardTask(accountId, existingTaskId);
+    if (existingTaskId && (!existing || existing.projectId !== projectId)) {
+      throw projectConflict("请选择该项目中的任务。");
+    }
+    if (existingTaskId && links.some((link) => link.localTaskId === existingTaskId)) {
+      throw projectConflict("选中的计划任务已关联另一条正式任务。");
+    }
+    const task = existing || { id: randomUUID(), projectId, ...snapshot.fields, threadId: null, dueDate: null,
+      updatedAt: new Date().toISOString() };
+    if (!existing) writeWorkbenchBoardTask(task);
+    db.prepare(`INSERT INTO workbench_nexus_task_links (account_id, node_id, task_id, local_task_id, observed_summary)
+      VALUES (?, ?, ?, ?, ?)`).run(accountId, source.nodeId, source.taskId, task.id, snapshot.observedSummary);
+    db.exec("COMMIT");
+    return task;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 export type ConversationTaskProject = WorkbenchProject | Pick<WorkbenchProject, "name" | "upstreamProjectId">;
 type NativeTaskSource = {
   upstreamConversationId: string;

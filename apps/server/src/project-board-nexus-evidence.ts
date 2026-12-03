@@ -1,11 +1,13 @@
 import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { getWorkbenchBoard } from "./store.js";
+import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
 import { nexusBoardAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
 
-const taskEvidence = z.object({
-  id: z.string().regex(/^tsk_[a-f0-9]{16}$/),
+const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
+const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
+const summaryFields = z.object({
+  id: taskId,
   title: z.string().min(1).max(200),
   status: z.enum(["active", "completed", "blocked", "cancelled", "unknown"]),
   completedSteps: z.number().int().nonnegative(),
@@ -15,10 +17,28 @@ const taskEvidence = z.object({
   updatedAt: z.string().datetime().optional(),
   requiresApproval: z.boolean().optional(),
   phase: z.string().regex(/^[a-z_]{1,30}$/).optional(),
+  stepTitle: z.string().min(1).max(200).optional(),
+});
+const validProgress = ({ completedSteps, totalSteps }: { completedSteps: number; totalSteps: number }) => completedSteps <= totalSteps;
+const taskEvidence = summaryFields.extend({
+  nodeId: nodeId.optional(),
   localTaskId: z.string().uuid().optional(),
   threadId: z.string().uuid().optional(),
-}).refine((task) => task.completedSteps <= task.totalSteps);
-const evidenceFile = z.array(z.object({ accountId: z.string().min(1), projectId: z.string().uuid(), tasks: z.array(taskEvidence).max(30) })).max(100);
+}).refine(validProgress);
+const source = z.object({
+  nodeId,
+  name: z.string().min(1).max(120),
+  state: z.enum(["read", "offline", "unavailable"]),
+  observedAt: z.string().datetime(),
+  limitReached: z.boolean(),
+  tasks: z.array(summaryFields.refine(validProgress)).max(100),
+}).refine(({ state, tasks }) => state === "read" || tasks.length === 0);
+const projectedProject = z.object({ accountId: z.string().min(1), projectId: z.string().uuid(), tasks: z.array(taskEvidence).max(30) });
+const inventory = z.object({ accountId: z.string().min(1), projectId: z.null(), sources: z.array(source).max(40) });
+const evidenceFile = z.array(z.union([projectedProject, inventory])).max(101);
+const inventoryTask = summaryFields.omit({ id: true }).extend({
+  taskId, nodeId, nodeName: z.string().min(1).max(120),
+}).refine(validProgress);
 
 async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
   const filename = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE?.trim();
@@ -35,15 +55,16 @@ async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
 }
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
+const evidenceKey = ({ nodeId, taskId }: { nodeId?: string; taskId: string }) => `${nodeId ?? ""}/${taskId}`;
 
-export async function readOfficialBoardTasks(accountId: string, projects: Board["projects"], planned: Board["tasks"]) {
+export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"]) {
   const allowed = new Map(projects.map(({ id, threads }) => [id, new Set(threads.map((thread) => thread.id))]));
   const history = await loadEvidence();
   const tasks = readLiveBoardTasks(accountId, projects);
   const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
-  const historical = history.filter((item) => item.accountId === accountId && allowed.has(item.projectId)).flatMap(({ projectId, tasks }) =>
-    tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId, taskId, available: false, enabled: false, officialProjectVerified: false,
-      followBlockedBy: "evidence_unavailable" as const })));
+  const historical = history.flatMap((item) => item.accountId === accountId && item.projectId && allowed.has(item.projectId)
+    ? item.tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId: item.projectId, taskId, available: false,
+      enabled: false, officialProjectVerified: false, followBlockedBy: "evidence_unavailable" as const })) : []);
   const retained = new Map(historical.map((task) => [`${task.projectId}/${task.taskId}`, task]));
   const projected = [
     ...tasks.map((task) => {
@@ -52,29 +73,82 @@ export async function readOfficialBoardTasks(accountId: string, projects: Board[
     }),
     ...historical.filter(({ projectId, taskId }) => !live.has(`${projectId}/${taskId}`)),
   ];
+  const sources = history.find((item) => item.accountId === accountId && item.projectId === null);
+  const inventorySources = sources && sources.projectId === null ? sources.sources : [];
+  const candidates = new Map(inventorySources.flatMap(({ name, nodeId, tasks }) =>
+    tasks.map(({ id: taskId, ...task }) => [evidenceKey({ nodeId, taskId }), { ...task, taskId, nodeId, nodeName: name }] as const)));
+  const nodeCounts = new Map<string, number>();
+  for (const task of candidates.values()) nodeCounts.set(task.taskId, (nodeCounts.get(task.taskId) ?? 0) + 1);
+  const configured = new Set(projected.map(evidenceKey));
+  const alreadyProjected = (task: { nodeId: string; taskId: string }) => configured.has(evidenceKey(task)) ||
+    ((nodeCounts.get(task.taskId) ?? 0) <= 1 && configured.has(evidenceKey({ taskId: task.taskId })));
+  const linked = new Map(listWorkbenchNexusTaskLinks(accountId).map((link) => [evidenceKey(link), link]));
+  const projectedInventory = [...linked.values()].flatMap(({ observedSummary, ...link }) => {
+    if (!allowed.has(link.projectId) || alreadyProjected(link)) return [];
+    let task = candidates.get(evidenceKey(link));
+    if (!task) {
+      const saved = inventoryTask.safeParse(JSON.parse(observedSummary));
+      if (!saved.success || evidenceKey(saved.data) !== evidenceKey(link)) return [];
+      task = saved.data;
+    }
+    return [{ ...task, ...link, threadId: undefined, available: false, enabled: false, officialProjectVerified: false,
+      followBlockedBy: "evidence_unavailable" as const }];
+  });
+  const all = [...projected, ...projectedInventory];
   const local = new Map(planned.map((task) => [task.id, task]));
   const assigned = new Map<string, number>();
-  for (const { localTaskId, projectId } of projected) {
+  for (const { localTaskId, projectId } of all) {
     if (localTaskId && local.get(localTaskId)?.projectId === projectId) {
       assigned.set(localTaskId, (assigned.get(localTaskId) ?? 0) + 1);
     }
   }
-  return projected.map((task) => {
+  const boardTasks = all.map((task) => {
     const plan = task.localTaskId && assigned.get(task.localTaskId) === 1 ? local.get(task.localTaskId) : undefined;
     const linked = plan?.projectId === task.projectId ? plan : undefined;
     const threads = allowed.get(task.projectId);
     const threadId = [task.threadId, linked?.threadId].find((id) => id && threads?.has(id)) ?? null;
     return { ...task, threadId, localTaskId: linked?.id ?? null, dueDate: linked?.dueDate ?? null };
   });
+  const unassigned = [...candidates.values()].filter((task) => !alreadyProjected(task) && !linked.has(evidenceKey(task)));
+  return { boardTasks, candidates, alreadyProjected, unassigned,
+    inventorySources: inventorySources.map(({ tasks: _tasks, ...entry }) => entry) };
+}
+
+export async function readOfficialBoardTasks(accountId: string, projects: Board["projects"], planned: Board["tasks"]) {
+  return (await readBoardTaskEvidence(accountId, projects, planned)).boardTasks;
 }
 
 export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () => string): void {
   app.get("/api/workbench/board/official", async (_request, reply) => {
     const accountId = accountKey();
     const board = getWorkbenchBoard(accountId);
-    const tasks = await readOfficialBoardTasks(accountId, board.projects, board.tasks);
+    const { boardTasks: tasks, unassigned, inventorySources } = await readBoardTaskEvidence(accountId, board.projects, board.tasks);
     if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
-    return reply.header("Cache-Control", "no-store").send({ tasks, authorization: nexusBoardAuthorization(accountId) });
+    return reply.header("Cache-Control", "no-store").send({ tasks, unassigned, inventorySources, authorization: nexusBoardAuthorization(accountId) });
+  });
+  app.post("/api/workbench/board/official/assign", { bodyLimit: 1024 }, async (request, reply) => {
+    const input = z.object({ nodeId, taskId, projectId: z.string().uuid(), localTaskId: z.string().uuid().optional() }).strict().parse(request.body);
+    const accountId = accountKey();
+    const board = getWorkbenchBoard(accountId);
+    const evidence = await readBoardTaskEvidence(accountId, board.projects, board.tasks);
+    if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
+    const candidate = evidence.candidates.get(evidenceKey(input));
+    if (!candidate || candidate.status === "cancelled") {
+      return reply.code(404).send({ error: "未找到这条正式任务" });
+    }
+    if (evidence.alreadyProjected(candidate) || (input.localTaskId && evidence.boardTasks.some(
+      (task) => task.localTaskId === input.localTaskId && evidenceKey(task) !== evidenceKey(input)))) {
+      return reply.code(409).send({ error: "这条正式任务或本地任务已有项目关联" });
+    }
+    const completed = candidate.status === "completed" && candidate.review === "pass" &&
+      candidate.totalSteps > 0 && candidate.completedSteps === candidate.totalSteps;
+    const state = completed ? "completed" : candidate.status === "blocked" ? "blocked" :
+      candidate.status === "active" ? "in_progress" : "review";
+    return assignWorkbenchNexusTask(accountId, input.projectId, input, {
+      fields: { title: candidate.title, state,
+        progress: candidate.totalSteps ? Math.floor(candidate.completedSteps * 100 / candidate.totalSteps) : 0 },
+      observedSummary: JSON.stringify(candidate),
+    }, input.localTaskId);
   });
   app.get("/api/workbench/board/projects/:id/official", async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
@@ -84,6 +158,6 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
     }
     const observed = (await loadEvidence()).find((item) => item.accountId === accountId && item.projectId === id);
     reply.header("Cache-Control", "no-store");
-    return { source: "nexusdock_snapshot", tasks: observed?.tasks ?? [] };
+    return { source: "nexusdock_snapshot", tasks: observed && observed.projectId !== null ? observed.tasks : [] };
   });
 }

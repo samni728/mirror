@@ -63,6 +63,55 @@ async function waitFor(predicate) {
 }
 
 test.describe("server / live Workbench Nexus task evidence", () => {
+  test("finds unassigned official tasks and attaches an exact node and task to a local project", async () => {
+    const inventory = path.join(temp, "inventory.json");
+    const originalEvidence = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+    const nodeId = "node_" + "a".repeat(32);
+    const otherNode = "node_" + "b".repeat(32);
+    const taskId = target.taskId;
+    const reviewed = { id: "tsk_1414141414141414", title: "Already registered", status: "completed",
+      completedSteps: 1, totalSteps: 1, review: "pass", observedAt: upstreamAt };
+    const task = { id: taskId, title: "Blocked outside the project board", status: "blocked",
+      completedSteps: 2, totalSteps: 4, review: "unknown", observedAt: upstreamAt, stepTitle: "Confirm owner" };
+    const source = (id, name, tasks) => ({ nodeId: id, name, observedAt: upstreamAt, state: "read", limitReached: true, tasks });
+    writeFileSync(inventory, JSON.stringify([
+      { accountId: account, projectId: project.id, tasks: [{ ...reviewed, nodeId }] },
+      { accountId: account, projectId: null, sources: [source(nodeId, "Mac fixture", [task, reviewed]), source(otherNode, "Linux fixture", [{ ...task, title: "Different task on another node" }])] },
+      { accountId: "other-inventory-account", projectId: null, sources: [source(otherNode, "Other account", [{ ...task, title: "Outside account" }])] },
+    ]), { mode: 0o600 });
+    const overview = "/api/workbench/board/official";
+    process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = inventory;
+    try {
+      const initial = (await app.inject({ url: overview })).json();
+      assert.deepEqual(initial.unassigned.map(({ nodeId, taskId }) => [nodeId, taskId]), [[nodeId, taskId], [otherNode, taskId]]);
+      assert.equal(initial.unassigned[0].stepTitle, "Confirm owner");
+      assert.equal(initial.tasks.length, 1);
+      assert.equal(initial.inventorySources.length, 2);
+      assert(!JSON.stringify(initial).includes("Outside account"));
+      const assign = (payload) => app.inject({ method: "POST", url: overview + "/assign", payload });
+      assert.equal((await assign({ nodeId, taskId: task.id, projectId: "d1000000-0000-4000-8000-000000000001" })).statusCode, 404);
+      const payload = { nodeId, taskId, projectId: project.id };
+      const saves = await Promise.all([assign(payload), assign(payload)]);
+      assert(saves.every(({ statusCode }) => statusCode === 200));
+      assert.deepEqual(saves[0].json(), saves[1].json());
+      const final = (await app.inject({ url: overview })).json();
+      assert.deepEqual(final.unassigned.map(x => x.nodeId), [otherNode]);
+      const linked = final.tasks.find(x => x.taskId === taskId);
+      assert.equal(linked.localTaskId, saves[0].json().id);
+      assert.equal(linked.projectId, project.id);
+      assert.equal(linked.available, false);
+      assert.equal(linked.officialProjectVerified, false);
+      assert.equal(linked.enabled, false);
+      assert.equal(linked.status, "blocked");
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+      currentAccount = "outside-account";
+      assert.equal((await assign(payload)).statusCode, 404);
+    } finally {
+      currentAccount = account;
+      if (originalEvidence === undefined) delete process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+      else process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = originalEvidence;
+    }
+  });
   test("a task without a NexusDock project can be freshly read under its configured node and task IDs", async () => {
     const { nexusProject, ...readOnlyTarget } = target;
     writeConfig({ ...config, targets: [readOnlyTarget] });
