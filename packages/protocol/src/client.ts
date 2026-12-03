@@ -91,6 +91,8 @@ export interface SendMessageOptions {
   turnstileToken?: string | null;
   onDelta?: (text: string, full: string) => void;
   onEvent?: (event: NormalizedConversationEvent) => void;
+  /** Invoked immediately before the request that can create an upstream turn. */
+  onDispatch?: () => void;
   signal?: AbortSignal;
 }
 
@@ -735,6 +737,8 @@ export class ChatGptBackendClient {
       ...(opts.historyAndTrainingDisabled ? { history_and_training_disabled: true } : {}),
     };
 
+    opts.signal?.throwIfAborted();
+    opts.onDispatch?.();
     const res = await this.request("POST", "/f/conversation", {
       body,
       signal: opts.signal,

@@ -21,6 +21,7 @@ import {
   getSession,
   appendRemoteConversation,
   getWorkbenchConversationProject,
+  findVerifiedWorkbenchThread,
   listWorkbenchConversationIds,
   setWorkbenchVerifiedProject,
   updateConversation,
@@ -74,6 +75,7 @@ export interface RunChatOptions {
   /** A project-context envelope for this turn. Store only the user's prompt. */
   upstreamPrompt?: string;
   useNexusDock?: boolean;
+  scheduledFollow?: { projectId: string; upstreamId: string; onDispatch: () => void };
   model?: string;
   gizmoId?: string | null;
   timezone?: string;
@@ -122,6 +124,7 @@ export async function runChat(
   // the try block via abortable()/controller.signal.
   const revision = getSessionRevision();
   const transient = Boolean(opts.ephemeral);
+  if (opts.scheduledFollow && (!opts.conversationId || transient)) throw projectConflict("A Follow requires an existing Thread");
   const conversation = transient ? {
     id: randomUUID(), accountId: getSession()?.accountId ?? "default", model: opts.model ?? "auto",
     conversationId: null, currentNodeId: "client-created-root", gizmoId: opts.gizmoId,
@@ -154,6 +157,14 @@ export async function runChat(
 
   const project = transient ? undefined : getWorkbenchConversationProject(conversation.accountId, conversation.id);
   const projectId = project?.upstreamProjectId;
+  const follow = opts.scheduledFollow;
+  function assertFollowScope(): void {
+    if (follow && (projectId !== follow.projectId || conversation?.conversationId !== follow.upstreamId ||
+      findVerifiedWorkbenchThread(conversation.accountId, follow.projectId, follow.upstreamId) !== conversation.id)) {
+      throw projectConflict("The Follow Thread binding changed");
+    }
+  }
+  assertFollowScope();
   const controller = linkedAbortController(opts.signal);
   const deadline = turnDeadline(controller);
   activeTurns.set(conversation.id, controller);
@@ -187,7 +198,9 @@ export async function runChat(
     const creds = await abortable(getValidCredentials(), controller.signal);
     assertSessionRevision(revision);
     const client = new ChatGptBackendClient(creds);
-    await abortable(client.fetchMe(controller.signal).catch(() => undefined), controller.signal);
+    const profile = client.fetchMe(controller.signal);
+    await abortable(follow ? profile : profile.catch(() => undefined), controller.signal);
+    if (follow && client.accountId !== conversation.accountId) throw projectConflict("The ChatGPT account changed");
     controller.signal.throwIfAborted();
 
     if (projectId && project) {
@@ -271,6 +284,11 @@ export async function runChat(
       historyAndTrainingDisabled: conversation.private,
       turnstileToken: opts.turnstileToken ?? consumeSessionTurnstileToken(),
       signal: controller.signal,
+      onDispatch: follow && (() => {
+        assertSessionRevision(revision);
+        assertFollowScope();
+        follow.onDispatch();
+      }),
       onDelta: (delta, full) => {
         controller.signal.throwIfAborted();
         deadline.touch();
@@ -351,8 +369,12 @@ export function stopConversation(id: string): boolean {
   return true;
 }
 
+export function workbenchConversationBusy(id: string): boolean {
+  return activeTurns.has(id) || synchronizing.has(id) || conversationLocks.has(id);
+}
+
 function assertWorkbenchIdle(id: string): void {
-  if (activeTurns.has(id) || synchronizing.has(id) || conversationLocks.has(id)) {
+  if (workbenchConversationBusy(id)) {
     throw projectConflict("This conversation already has an active operation");
   }
 }

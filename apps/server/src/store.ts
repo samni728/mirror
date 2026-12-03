@@ -456,6 +456,43 @@ export function setWorkbenchVerifiedProject(conversationId: string, projectId: s
     .run(projectId, conversationId);
 }
 
+export function findVerifiedWorkbenchThread(accountId: string, projectId: string, upstreamId: string): string | undefined {
+  const matches = db.prepare(`
+    SELECT c.id FROM workbench_threads t
+    JOIN workbench_projects p ON p.id = t.project_id
+    JOIN conversations c ON c.id = t.conversation_id AND c.account_id = p.account_id
+    WHERE p.account_id = ? AND p.upstream_project_id = ? AND t.verified_project_id = p.upstream_project_id
+      AND c.upstream_id = ? AND c.is_private = 0 AND c.is_branch = 0 LIMIT 2
+  `).all(accountId, projectId, upstreamId) as Array<{ id: string }>;
+  return matches.length === 1 ? matches[0].id : undefined;
+}
+
+type WorkbenchFollowOutcome = { state: "completed" } |
+  { state: "not_dispatched"; reason: "active_turn" | "preflight_rejected" } |
+  { state: "uncertain"; reason: "outcome_unknown" };
+
+export type WorkbenchFollowReceipt = (WorkbenchFollowOutcome | { state: "entered" }) & { scopeHash: string };
+
+export function getWorkbenchFollowReceipt(key: string): WorkbenchFollowReceipt | undefined {
+  const row = db.prepare("SELECT scope_hash AS scopeHash, state, reason FROM workbench_follow_receipts WHERE idempotency_key = ?")
+    .get(key) as WorkbenchFollowReceipt | undefined;
+  return row;
+}
+
+export function enterWorkbenchFollow(key: string, scopeHash: string): boolean {
+  return db.prepare(`
+    INSERT INTO workbench_follow_receipts (idempotency_key, scope_hash, state, updated_at)
+    VALUES (?, ?, 'entered', ?) ON CONFLICT (idempotency_key) DO NOTHING
+  `).run(key, scopeHash, new Date().toISOString()).changes === 1;
+}
+
+export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome): void {
+  db.prepare(`
+    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?
+    WHERE idempotency_key = ? AND state = 'entered'
+  `).run(outcome.state, "reason" in outcome ? outcome.reason : null, new Date().toISOString(), key);
+}
+
 export interface StoredConversation extends ConversationSessionState {
   id: string;
   accountId: string;

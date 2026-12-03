@@ -85,6 +85,17 @@ const migrations = [
       ALTER TABLE workbench_threads ADD COLUMN verified_project_id TEXT;
     `);
   },
+  function workbenchFollowReceipts(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_follow_receipts (
+        idempotency_key TEXT PRIMARY KEY,
+        scope_hash TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('entered', 'completed', 'uncertain', 'not_dispatched')),
+        reason TEXT CHECK (reason IN ('active_turn', 'preflight_rejected', 'outcome_unknown')),
+        updated_at TEXT NOT NULL
+      );
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

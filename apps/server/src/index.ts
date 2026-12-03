@@ -2,6 +2,7 @@ import { registerInsightRoutes } from "./insights.js";
 import { registerDecoderChallengeRoutes } from "./decoder-challenges.js";
 import { registerConversionRoutes } from "./conversion-routes.js";
 import { registerWorkbenchRoutes } from "./workbench-routes.js";
+import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute } from "./workbench-follow.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
 import { apiError, recordFailure } from "./api-errors.js";
@@ -95,6 +96,7 @@ function isPublicApiPath(url: string): boolean {
 
 export async function buildApp() {
 const workbenchOnly = process.env.MIRROR_WORKBENCH_ONLY === "1";
+const followServiceToken = loadWorkbenchFollowToken(workbenchOnly);
 const app = Fastify({
   trustProxy: process.env.MIRROR_TRUST_PROXY ? process.env.MIRROR_TRUST_PROXY.split(",").map(x => x.trim()).filter(Boolean) : false,
   logger: {
@@ -123,7 +125,7 @@ await app.register(cors, {
   delegator: async (req: FastifyRequest) => ({
     // API clients authenticate with explicit bearer keys, not ambient cookies.
     // Preflight has no key; the actual request is authenticated below.
-    origin: isAllowedRequestHost(req.headers.host) &&
+    origin: req.url.split("?", 1)[0] !== followResumePath && isAllowedRequestHost(req.headers.host) &&
       (isPublicApiPath(req.url) || isAllowedOrigin(req.headers.origin, req.headers.host))
       ? (req.headers.origin || false) : false,
     credentials: false,
@@ -147,6 +149,11 @@ app.addHook("onRequest", async (req, reply) => {
   reply.header("x-request-id", req.id);
   if (!isAllowedRequestHost(req.headers.host)) {
     return reply.code(421).send({ error: "Untrusted Host header" });
+  }
+  // The service credential is accepted only by this route's prehandler.
+  if (req.method === "POST" && req.url === followResumePath) return;
+  if (followServiceToken && tokenMatches(bearerToken(req.headers.authorization), [followServiceToken])) {
+    return reply.code(401).send({ error: { message: "Invalid Mirror API credential", type: "authentication_error" } });
   }
   // Image tags and new-tab downloads cannot attach a Mirror bearer header.
   // This exact read-only route validates its own sealed, file-scoped ticket.
@@ -537,6 +544,7 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
 }
 
 registerWorkbenchRoutes(app, accountKey, streamChat);
+registerWorkbenchFollowRoute(app, followServiceToken);
 await registerOpenAiRoutes(app);
 await registerAssetContentRoute(app);
 await registerInsightRoutes(app);
