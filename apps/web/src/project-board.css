@@ -36,8 +36,12 @@
 .pb-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 20px; }
 .pb-counts > div { padding: 12px 15px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; border-radius: 14px; background: var(--pb-surface); }
 .pb-counts strong { font-size: 25px; line-height: 1; font-variant-numeric: tabular-nums; }
+.pb-board-filters { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.pb-app .pb-board-filters button { display: flex; justify-content: space-between; align-items: center; gap: 5px; flex-wrap: wrap; padding: 12px; border-radius: 12px; }
+.pb-app .pb-board-filters button[aria-pressed=true] { background: var(--pb-hover); border-color: var(--pb-active); }
 .pb-columns { display: grid; grid-template-columns: minmax(225px, .82fr) minmax(330px, 1.55fr); gap: 18px; align-items: start; }
 .pb-overviews { display: grid; gap: 16px; }
+.pb-overviews > details > summary { cursor: pointer; font-weight: 600; }
 .pb-panel { padding: 19px; min-width: 0; background: var(--pb-bg); border: 1px solid var(--pb-border); border-radius: 17px; }
 .pb-panel h2 { margin: 0; font-size: 18px; font-weight: 650; }
 .pb-panel h3 { margin: 0; font-size: 15px; font-weight: 640; }
@@ -67,10 +71,13 @@
 .pb-threads a span { font-size: 20px; color: var(--pb-muted); line-height: 1; }
 .pb-app .pb-agenda li button { background: transparent; border: 0; text-align: left; flex: 1; }
 .pb-task-list li > div:first-child { flex: 1 1 100px; }
-.pb-task-list .pb-live-task { align-items: start; }
-.pb-live-task details { flex: 1 0 100%; }
-.pb-live-task li code { overflow-wrap: anywhere; }
 .pb-task-list li > div:first-child, .pb-detail > header > div:first-child { min-width: 0; }
+.pb-task-list .pb-overview-task { padding: 12px 0; }
+.pb-overview-task + .pb-overview-task { border-top: 1px solid var(--pb-border); }
+.pb-overview-task a { color: var(--pb-text); text-underline-offset: 3px; }
+.pb-overview-task label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.pb-overview-task .pb-task-evidence { flex: 1 0 100%; }
+.pb-detail .pb-project-settings { margin-top: 20px; }
 .pb-detail a, .pb-agenda button, .pb-region a { color: var(--pb-text); text-underline-offset: 3px; }
 .pb-detail details { margin-top: 8px; padding: 7px 9px; background: var(--pb-surface); border-radius: 9px; }
 .pb-detail summary { cursor: pointer; padding: 3px 1px; }

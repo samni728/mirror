@@ -17,9 +17,11 @@ type Project = {
 type Relation = { sourceId: string; targetId: string; kind: RelationKind; summary: string; updatedAt: string };
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[] };
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
-type OfficialTask = { id: string; title: string; status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; completedSteps: number; totalSteps: number; review: string; observedAt: string };
-type LiveOfficialTask = Omit<OfficialTask, "id"> & { taskId: string; nodeId: string; stepId?: string; available: boolean; enabled: boolean; officialProjectVerified: boolean; };
-type LiveSnapshot = { configured: boolean; tasks: LiveOfficialTask[] };
+type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
+  status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; completedSteps: number; totalSteps: number;
+  review: string; observedAt?: string; available: boolean; enabled: boolean; officialProjectVerified: boolean; };
+type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
+  progress: number | null; threadId?: string | null; official?: OfficialTask };
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: Array<{
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
@@ -77,8 +79,10 @@ function repositoryUrl(value: string | null): string | undefined {
   if (/^[\w.-]+\/[\w.-]+$/.test(slug)) return `https://github.com/${slug}`;
 }
 
-function State({ state }: { state: TaskState }) {
-  return <span className={`pb-state pb-${state}`}>{taskStates[state]}</span>;
+const boardStates = { ...taskStates, unknown: "待核实", cancelled: "已取消" };
+
+function State({ state }: { state: BoardRow["state"] }) {
+  return <span className={`pb-state pb-${state}`}>{boardStates[state]}</span>;
 }
 
 function Progress({ value }: { value: number | null }) {
@@ -176,89 +180,6 @@ function Repository({ project, reload, compact = false }: { project: Project; re
   </div>;
 }
 
-function OfficialEvidence({ projectId, threads }: { projectId: string; threads: Thread[] }) {
-  const [tasks, setTasks] = useState<OfficialTask[]>([]);
-  const [live, setLive] = useState<LiveSnapshot>();
-  const [follow, setFollow] = useState<FollowSnapshot>();
-  const [error, setError] = useState("");
-  const [pending, setPending] = useState("");
-  const base = projectPath(projectId);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const options = { signal: controller.signal };
-    void boardRequest<{ tasks: OfficialTask[] }>(base + "/official", options)
-      .then((value) => { if (!controller.signal.aborted) setTasks(value.tasks); }).catch(() => undefined);
-    let inFlight = false;
-    async function update() {
-      if (inFlight) return;
-      inFlight = true;
-      const [next, receipts] = await Promise.allSettled([
-        boardRequest<LiveSnapshot>(base + "/live", options),
-        boardRequest<FollowSnapshot>("/follow-status", options),
-      ]);
-      if (!controller.signal.aborted) {
-        if (next.status === "fulfilled") setLive(next.value);
-        if (receipts.status === "fulfilled") setFollow(receipts.value);
-      }
-      inFlight = false;
-    }
-    void update();
-    const interval = setInterval(() => void update(), 15_000);
-    return () => { clearInterval(interval); controller.abort(); };
-  }, [base]);
-
-  async function refresh() {
-    setPending("refresh"); setError("");
-    try { setLive(await boardRequest<LiveSnapshot>(base + "/live/refresh", { method: "POST" })); }
-    catch (failure) { setError(failure instanceof Error ? failure.message : "同步失败"); }
-    finally { setPending(""); }
-  }
-
-  async function toggle(task: LiveOfficialTask, enabled: boolean) {
-    setPending(task.taskId); setError("");
-    try {
-      const saved = await boardRequest<LiveOfficialTask>(base + `/live/${encodeURIComponent(task.taskId)}`, change("PATCH", { enabled }));
-      setLive((previous) => previous ? { ...previous, tasks: previous.tasks.map((row) => row.taskId === saved.taskId && row.nodeId === saved.nodeId ? saved : row) } : previous);
-    } catch (failure) { setError(failure instanceof Error ? failure.message : "设置没有保存"); }
-    finally { setPending(""); }
-  }
-
-  const status = { active: "进行中", completed: "已关闭", blocked: "阻塞", cancelled: "已取消", unknown: "未知" };
-  const receiptStates: Record<string, string> = { queued: "已排队", in_progress: "回合进行中", completed: "回合已返回", uncertain: "提交结果待核对", not_dispatched: "未发出请求", preflight_resumable: "发送前中止" };
-  if (live?.configured && live.tasks.length) {
-    const shared = threads.find((thread) => thread.upstreamConversationId === follow?.conversationId);
-    return <section className="pb-section"><div className="pb-row"><h3>NexusDock 官方任务</h3>
-      <button type="button" onClick={() => void refresh()} disabled={Boolean(pending)}>立即同步</button></div>
-      {follow?.configured && <p className="pb-meta">每 {Math.round((follow.intervalSeconds ?? 1_800) / 60)} 分钟最多发送一批。{shared && <a href={existingThreadUrl(shared.id)}>打开共享 Thread</a>}</p>}
-      <ul className="pb-task-list">{live.tasks.map((task) => {
-        const receipt = follow?.tasks.find((row) => row.projectId === projectId && row.taskId === task.taskId && row.nodeId === task.nodeId);
-        const canEnable = Boolean(follow?.configured && task.available && task.officialProjectVerified && task.status === "active");
-        return <li className="pb-live-task" key={`${task.nodeId}/${task.taskId}`}>
-          <div><strong>{task.title}</strong><small>{task.taskId}{task.stepId ? ` · ${task.stepId}` : ""}</small>
-            <small>{status[task.status] ?? "未知"} · {task.completedSteps}/{task.totalSteps} 步{task.review === "pass" && " · 已通过最终验收"}</small>
-            {task.observedAt && <small>{new Date(task.observedAt).toLocaleString()} 回读{!task.available && " · 当前同步不可用"}</small>}</div>
-          <label><input type="checkbox" checked={task.enabled} disabled={Boolean(pending) || (!task.enabled && !canEnable)} onChange={(event) => void toggle(task, event.target.checked)} />自动跟进</label>
-          {receipt && <details><summary>{receiptStates[receipt.state] ?? "待核对"} · 批次 {receipt.batchId.slice(0, 10)}</summary>
-            <p className="pb-meta">{new Date(receipt.updatedAt).toLocaleString()} · {receipt.stepId}</p>
-            {receipt.receipts.length ? <ul>{receipt.receipts.map((result) => <li key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · <code>{result.resultId}</code></li>)}</ul>
-              : <p className="pb-meta">本任务尚无可核实的独立工具回执。</p>}
-          </details>}
-        </li>;
-      })}</ul>
-      {error && <p className="pb-error" role="alert">{error}</p>}
-    </section>;
-  }
-  if (!tasks.length) return null;
-  return <section className="pb-section"><h3>NexusDock 官方任务</h3>
-    {live && !live.configured && <p className="pb-meta">实时连接待授权。以下是上次核实的任务记录。</p>}
-    <ul className="pb-threads">{tasks.map((task) => <li key={task.id}>
-      <strong>{task.title}</strong><span>{status[task.status]} · {task.completedSteps}/{task.totalSteps} 步{task.review === "pass" && " · 已通过最终验收"}</span>
-      <small className="pb-meta">{new Date(task.observedAt).toLocaleString()} 回读</small>
-    </li>)}</ul>
-  </section>;
-}
-
 function ProjectDetail({ project, snapshot, reload, select }: {
   project: Project; snapshot: Snapshot; reload: () => void; select: (id: string) => void;
 }) {
@@ -307,6 +228,7 @@ function ProjectDetail({ project, snapshot, reload, select }: {
         </div>
       </li>)}</ul>
     </section>
+    <details className="pb-project-settings"><summary>项目资料与设置</summary>
     <section className="pb-section"><h3>项目关联</h3>
       {!relations.length && <p className="pb-meta">尚未添加跨项目关联。</p>}
       <div className="pb-relation-tree">{relations.map((relation) => {
@@ -329,10 +251,22 @@ function ProjectDetail({ project, snapshot, reload, select }: {
       {relationError && <p className="pb-error" role="alert">{relationError}</p>}
     </section>
     <section className="pb-section"><h3>GitHub 同步</h3><Repository key={project.id} project={project} reload={reload} /></section>
-    <OfficialEvidence projectId={project.id} threads={snapshot.projects.flatMap((item) => item.threads)} />
     <LocalAgentProfile projectId={project.id} />
+    </details>
   </article>;
 }
+
+function officialState(task: OfficialTask): BoardRow["state"] {
+  if (task.status === "completed") return task.review === "pass" ? "completed" : "review";
+  if (task.status === "cancelled" || task.status === "blocked") return task.status;
+  if (task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") return "review";
+  return task.status === "active" ? "in_progress" : "unknown";
+}
+
+const receiptStates: Record<string, string> = {
+  queued: "已排队", in_progress: "回合进行中", completed: "已收到回执",
+  uncertain: "回执待核实", not_dispatched: "本轮未调度", preflight_resumable: "发送前暂停",
+};
 
 export default function ProjectBoard() {
   const embedded = inEmbeddedWorkbench();
@@ -341,18 +275,53 @@ export default function ProjectBoard() {
   const [revision, setRevision] = useState(0);
   const [period, setPeriod] = useState<Period>("week");
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
+  const [official, setOfficial] = useState<OfficialTask[]>([]);
+  const [follow, setFollow] = useState<FollowSnapshot>();
+  const [filter, setFilter] = useState<BoardRow["state"] | "all">("all");
+  const [savingFollow, setSavingFollow] = useState(false);
+  const [followError, setFollowError] = useState("");
   const project = snapshot?.projects.find((item) => item.id === selected);
   const today = new Date();
   const tasks = snapshot?.tasks ?? [];
   const scheduled = tasks.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = tasks.filter((item) => !item.dueDate);
-  function select(id: string) {
+  const officialProjects = new Set(official.map(({ projectId }) => projectId));
+  const rows: BoardRow[] = [
+    ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
+      progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null, official: task })),
+    ...tasks.filter((task) => !officialProjects.has(task.projectId)),
+  ];
+  const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
+  const selection = rows.filter((row) => (!selected || selected === row.projectId));
+  const visible = selection.filter((row) => filter === "all" || row.state === filter);
+  const canChange = (task: OfficialTask) => Boolean(task.enabled ||
+    (follow?.configured && task.available && task.officialProjectVerified && task.status === "active"));
+  const available = visible.flatMap(({ official }) => official && canChange(official) ? [official] : []);
+  const showFollowControls = visible.some(({ official }) => official?.status === "active" || official?.enabled);
+  const followAll = available.some((task) => !task.enabled);
+  function select(id: string | null) {
     setSelected(id);
     const url = new URL(window.location.href);
-    url.searchParams.set("project", id);
+    if (id) url.searchParams.set("project", id);
+    else url.searchParams.delete("project");
     window.history.replaceState(window.history.state, "", url);
   }
   const reload = () => setRevision((value) => value + 1);
+
+  async function saveFollow(tasks: OfficialTask[], enabled: boolean) {
+    setSavingFollow(true);
+    setFollowError("");
+    try {
+      await boardRequest("/official/follow", change("PATCH", { enabled, tasks: tasks.map(({ projectId, taskId }) => ({ projectId, taskId })) }));
+      const changed = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
+      setOfficial((current) => current.map((task) => changed.has(`${task.projectId}/${task.taskId}`) ? { ...task, enabled } : task));
+      reload();
+    } catch (failure) {
+      setFollowError(failure instanceof Error ? failure.message : "设置没有保存");
+    } finally {
+      setSavingFollow(false);
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -364,6 +333,28 @@ export default function ProjectBoard() {
     return () => controller.abort();
   }, [revision]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    let running = false;
+    async function load() {
+      if (running) return;
+      running = true;
+      const [taskResult, followResult] = await Promise.allSettled([
+        boardRequest<{ tasks: OfficialTask[] }>("/official", options),
+        boardRequest<FollowSnapshot>("/follow-status", options),
+      ]);
+      if (!controller.signal.aborted) {
+        if (taskResult.status === "fulfilled") setOfficial(taskResult.value.tasks);
+        if (followResult.status === "fulfilled") setFollow(followResult.value);
+      }
+      running = false;
+    }
+    void load();
+    const timer = setInterval(() => void load(), 20_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [revision]);
+
   return <div className={`pb-app${embedded ? " pb-embedded" : ""}`} lang="zh-CN">
     {!embedded && <header className="pb-top"><a href="/mirror/project-board" className="pb-brand"><span aria-hidden="true">◈</span> Mirror</a>
       <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
@@ -373,26 +364,67 @@ export default function ProjectBoard() {
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>
-        <div className="pb-counts" aria-label="任务汇总">{(["in_progress", "blocked", "review", "completed"] as const).map((key) => <div key={key}><State state={key} /><strong>{tasks.filter((item) => item.state === key).length}</strong></div>)}</div>
+        <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(["all", "in_progress", "blocked", "review", "completed"] as const).map((key) => {
+          const count = selection.filter((row) => key === "all" || row.state === key).length;
+          const label = key === "all" ? "全部" : boardStates[key];
+          return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => setFilter(key)}>
+            <span>{label}</span><strong>{count}</strong>
+          </button>;
+        })}</div>
         <div className="pb-columns"><div className="pb-overviews">
           <section className="pb-panel" aria-label="项目列表"><div className="pb-row"><h2>项目</h2><span className="pb-meta">{snapshot.projects.length} 个</span></div>
             {!snapshot.projects.length && <p className="pb-meta">创建项目后，可以在这里管理任务和 Thread。</p>}
             <div className="pb-projects">{snapshot.projects.map((item) => {
-              const projectTasks = tasks.filter((task) => task.projectId === item.id);
+              const projectTasks = rows.filter((task) => task.projectId === item.id);
               const complete = projectTasks.filter((task) => task.state === "completed").length;
-              const progress = projectTasks.length ? Math.round(projectTasks.reduce((sum, task) => sum + task.progress, 0) / projectTasks.length) : null;
+              const measured = projectTasks.flatMap(({ progress }) => progress === null ? [] : [progress]);
+              const progress = measured.length ? Math.round(measured.reduce((sum, value) => sum + value, 0) / measured.length) : null;
               return <button key={item.id} type="button" className="pb-project" aria-label={`查看 ${item.name}`} aria-pressed={selected === item.id} onClick={() => select(item.id)}>
                 <span><strong>{item.name}</strong><small>{projectTasks.length} 项任务 · {item.threads.length} 条对话</small></span>
                 {projectTasks.length > 0 && complete === projectTasks.length ? <State state="completed" /> : <Progress value={progress} />}
               </button>;
-            })}</div>
+            })}</div>{selected && <button type="button" onClick={() => select(null)}>所有项目</button>}
           </section>
-          <section className="pb-panel" aria-label="任务日程"><h2>任务日程</h2><div className="pb-period" aria-label="日期范围">{(Object.entries(periods) as [Period, string][]).map(([value, label]) => <button key={value} type="button" aria-pressed={period === value} onClick={() => setPeriod(value)}>{label}</button>)}</div>
+          <details className="pb-panel" aria-label="任务日程"><summary>任务日程</summary><div className="pb-period" aria-label="日期范围">{(Object.entries(periods) as [Period, string][]).map(([value, label]) => <button key={value} type="button" aria-pressed={period === value} onClick={() => setPeriod(value)}>{label}</button>)}</div>
             {!scheduled.length && <p className="pb-meta">这个时段没有安排任务。</p>}
             <ul className="pb-agenda">{scheduled.map((task) => <li key={task.id}><time dateTime={task.dueDate ?? undefined}>{task.dueDate ?? "未安排"}</time><button type="button" onClick={() => select(task.projectId)}>{task.title}</button><State state={task.state} /></li>)}</ul>
             {period !== "all" && undated.length > 0 && <button type="button" onClick={() => setPeriod("all")}>查看全部和 {undated.length} 项未安排任务</button>}
+          </details>
+        </div><div className="pb-overviews">
+          <section className="pb-panel pb-overview-tasks" aria-label="任务列表">
+            <div className="pb-row"><h2>{project ? `${project.name}的任务` : "任务"}</h2>
+              {showFollowControls && <button type="button" disabled={savingFollow || available.length === 0}
+                onClick={() => void saveFollow(available.filter((task) => task.enabled !== followAll), followAll)}>
+                {followAll || !available.length ? "全部跟进" : "全部取消跟进"}
+              </button>}
+            </div>
+            {follow && <p className="pb-meta">{follow.configured ? `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权"}</p>}
+            {followError && <p className="pb-error" role="alert">{followError}</p>}
+            {visible.length === 0 && <p className="pb-meta">当前没有符合条件的任务。</p>}
+            <ul className="pb-task-list">{visible.map((row) => {
+              const task = row.official;
+              const receipt = task && follow?.tasks.find((item) => item.projectId === row.projectId && item.taskId === task.taskId && item.nodeId === task.nodeId);
+              return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
+                <div><strong>{row.title}</strong><small>{projects.get(row.projectId)?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
+                <State state={row.state} /><Progress value={row.progress} />
+                <div className="pb-actions">
+                  {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
+                    <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
+                  {task && (task.status === "active" || task.enabled) && <label>
+                    <input type="checkbox" aria-label={`自动跟进 ${task.title}`} checked={task.enabled} disabled={savingFollow || !canChange(task)}
+                      onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进
+                  </label>}
+                </div>
+                {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
+                {receipt && <details className="pb-task-evidence"><summary>{receiptStates[receipt.state] ?? "回执待核实"}</summary>
+                  <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>
+                  {receipt.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
+                </details>}
+              </li>;
+            })}</ul>
           </section>
-        </div>{project ? <ProjectDetail key={project.id} project={project} snapshot={snapshot} reload={reload} select={select} /> : <section className="pb-panel pb-placeholder"><h2>选择项目</h2><p>查看它的任务、Thread、项目关联和仓库同步。</p></section>}</div>
+          {project && <ProjectDetail key={project.id} project={project} snapshot={snapshot} reload={reload} select={select} />}
+        </div></div>
       </>}
     </main>
   </div>;

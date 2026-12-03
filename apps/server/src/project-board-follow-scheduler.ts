@@ -13,7 +13,7 @@ const settingsSchema = z.object({
   accountId: z.string().min(1).max(250).refine((id) => id !== "default"),
   projectId: z.string().regex(nativeProjectId),
   conversationId: z.string().uuid(),
-  intervalSeconds: z.number().int().min(60).max(86_400).default(1_800),
+  intervalSeconds: z.number().int().min(60).max(86_400).default(3_600),
 }).strict();
 type Settings = z.infer<typeof settingsSchema>;
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
@@ -23,17 +23,21 @@ const schedulerPollMs = 10_000;
 type Candidate = {
   projectId: string; nodeId: string; taskId: string; nexusProject: string;
   title: string; status: string; phase: string; stepId: string | null; stepStatus: string | null;
-  checkpointVersion: string | null; enabled: boolean; observedAt: string;
+  checkpointVersion: string | null; checkpointAt?: string; enabled: boolean; observedAt: string;
   officialProjectVerified: boolean;
 };
 type Selected = Candidate & { stepId: string; checkpointVersion: string };
 
-export function selectBoardFollowTasks(tasks: Candidate[], now: number, alreadyClaimed: (task: Selected) => boolean): Selected[] {
+export function selectBoardFollowTasks(tasks: Candidate[], now: number, alreadyClaimed: (task: Selected) => boolean, stalledAfterMs = 0): Selected[] {
   return tasks.flatMap((task) => {
     const age = now - Date.parse(task.observedAt);
     if (!task.enabled || !task.officialProjectVerified || task.status !== "active" || task.phase !== "execute" ||
       task.stepStatus !== "in_progress" || !task.stepId || !task.checkpointVersion || !Number.isFinite(age) || age < -5_000 || age > freshnessMs ||
       !/^[a-z][a-z0-9_-]{0,63}$/.test(task.nexusProject) || ![task.nodeId, task.taskId, task.stepId].every((id) => identifier.test(id))) return [];
+    if (stalledAfterMs) {
+      const checkpointAge = now - Date.parse(task.checkpointAt ?? "");
+      if (!Number.isFinite(checkpointAge) || checkpointAge < stalledAfterMs) return [];
+    }
     const selected = { ...task, stepId: task.stepId, checkpointVersion: task.checkpointVersion };
     return alreadyClaimed(selected) ? [] : [selected];
   }).slice(0, 6);
@@ -144,7 +148,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
         .get(settings.accountId) as { started: number | null };
       if (latest.started === null || now - latest.started >= settings.intervalSeconds * 1_000) {
         const claim = db.prepare("SELECT 1 FROM mirror_follow_members WHERE id=?");
-        selected = selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), now, (task) => Boolean(claim.get(claimKey(settings.accountId, task))));
+        selected = selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), now, (task) => Boolean(claim.get(claimKey(settings.accountId, task))), settings.intervalSeconds * 1_000);
         if (selected.length) {
           const idempotency_key = fingerprintValue([settings.accountId, settings.projectId, settings.conversationId, selected.map((task) => claimKey(settings.accountId, task)).sort()]);
           input = { idempotency_key, project_id: settings.projectId, conversation_id: settings.conversationId, status_only: false, tasks: selected.map(officialTask) };
@@ -164,7 +168,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     const expected = selected.map((task) => claimKey(settings.accountId, task));
     const stillEnabled = () => {
       if (accountKey() !== settings.accountId) return false;
-      const current = new Set(selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), Date.now(), (task) => !expected.includes(claimKey(settings.accountId, task)))
+      const current = new Set(selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), Date.now(), (task) => !expected.includes(claimKey(settings.accountId, task)), settings.intervalSeconds * 1_000)
         .map((task) => claimKey(settings.accountId, task)));
       return expected.every((claim) => current.has(claim));
     };

@@ -692,6 +692,7 @@ export interface LiveNexusTaskEvidence {
   stepId: string | null;
   stepStatus: string | null;
   checkpointVersion: string;
+  checkpointAt?: string;
   officialProjectVerified: boolean;
   completedSteps: number;
   totalSteps: number;
@@ -743,6 +744,23 @@ export function setLiveNexusTaskFollow(accountId: string, scope: LiveNexusTaskSt
     AND (? = 0 OR (available = 1 AND json_extract(evidence_json, '$.officialProjectVerified') = 1))
   `).run(Number(enabled), ...liveNexusScopeValues(accountId, scope), Number(enabled));
   return row.changes > 0 ? getStoredLiveNexusTask(accountId, scope) : undefined;
+}
+
+export function setLiveNexusTaskFollows(accountId: string, scopes: LiveNexusTaskStorageScope[], enabled: boolean): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const scope of scopes) {
+      if (!setLiveNexusTaskFollow(accountId, scope, enabled)) {
+        db.exec("ROLLBACK");
+        return false;
+      }
+    }
+    db.exec("COMMIT");
+    return true;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function setWorkbenchVerifiedProject(conversationId: string, projectId: string | null): void {

@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   fingerprintValue, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
-  setLiveNexusTaskFollow, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
+  setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
 import { parseNexusConnection, readOfficialNexusTask, type NexusConnection } from "./workbench-nexus.js";
 
@@ -15,7 +15,7 @@ const officialId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const projectName = z.string().min(1).max(120).refine((value) => value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value));
 const timestamp = z.string().datetime().regex(/^.{19}(?:\.\d{1,9})?Z$/);
-const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName }).strict();
+const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName, threadId: z.string().uuid().optional() }).strict();
 const configSchema = z.object({
   url: z.string().min(1).max(2048), token: z.string().min(1).max(4096),
   accountId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,249}$/).refine((value) => value !== "default"),
@@ -25,7 +25,8 @@ const configSchema = z.object({
   new Set(targets.map((entry) => `${entry.nodeId}/${entry.taskId}`)).size === targets.length
 ));
 
-type TaskSyncConfig = NexusConnection & { accountId: string; targets: LiveNexusTaskStorageScope[] };
+type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string };
+type TaskSyncConfig = NexusConnection & { accountId: string; targets: TaskTarget[] };
 
 function loadConfig(accountId: string): TaskSyncConfig | undefined {
   const file = process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
@@ -53,7 +54,7 @@ function loadConfig(accountId: string): TaskSyncConfig | undefined {
 
 const taskPhase = z.enum(["plan", "planning", "execute", "review", "final_review", "closeout", "complete", "completed", "done"]);
 const stepState = z.enum(["pending", "in_progress", "completed", "blocked", "skipped", "cancelled"]);
-const officialStep = z.object({ id: officialId, phase: taskPhase.optional(), status: stepState });
+const officialStep = z.object({ id: officialId, phase: taskPhase.optional(), status: stepState, updated_at: timestamp.optional() });
 const reviewStatus = z.enum(["not_started", "pass", "failed"]);
 const officialTask = z.object({
   action: z.literal("get"),
@@ -99,7 +100,8 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
   }
   return {
     title: task.title, status: awaitingReview ? "unknown" : task.status, phase: awaitingReview ? "review" : task.phase,
-    stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: task.updated_at,
+    stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: step?.updated_at ?? task.updated_at,
+    checkpointAt: step?.updated_at ?? task.updated_at,
     officialProjectVerified: task.project === target.nexusProject,
     completedSteps, totalSteps, progress: totalSteps ? Math.floor(completedSteps * 100 / totalSteps) : null, review,
     observedAt: new Date().toISOString(), updatedAt: task.updated_at,
@@ -110,7 +112,7 @@ function sourceVersion(timestamp: string): string {
   return `${timestamp.slice(0, 19)}${timestamp.slice(19, -1).slice(1).padEnd(9, "0")}`;
 }
 
-function matchingTargets(config: TaskSyncConfig, projectId?: string): LiveNexusTaskStorageScope[] {
+function matchingTargets(config: TaskSyncConfig, projectId?: string): TaskTarget[] {
   const projects = new Set(getWorkbenchBoard(config.accountId).projects.map(({ id }) => id));
   return config.targets.filter((target) => projects.has(target.projectId) && (projectId === undefined || target.projectId === projectId));
 }
@@ -130,6 +132,19 @@ function readObservations(config: TaskSyncConfig, targets: LiveNexusTaskStorageS
 export function listLiveNexusTasks(accountId: string): LiveNexusTask[] {
   const config = loadConfig(accountId);
   return config ? readObservations(config, matchingTargets(config)).filter((task) => task.officialProjectVerified && task.available) : [];
+}
+
+export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeof getWorkbenchBoard>["projects"]) {
+  const config = loadConfig(accountId);
+  const threads = new Map(projects.map((project) => [project.id, new Set(project.threads.map((thread) => thread.id))]));
+  if (!config) return [];
+  return config.targets.flatMap((target) => {
+    const allowedThreads = threads.get(target.projectId);
+    if (!allowedThreads) return [];
+    const task = getStoredLiveNexusTask(accountId, target);
+    if (!task) return [];
+    return [{ ...task, available: isFresh(task), threadId: target.threadId && allowedThreads.has(target.threadId) ? target.threadId : null }];
+  });
 }
 
 const activeReads = new Map<string, Promise<void>>();
@@ -186,6 +201,8 @@ const route = "/api/workbench/board/projects/:id/live";
 const projectParam = z.object({ id: z.string().uuid() });
 const taskParam = projectParam.extend({ taskId });
 const followBody = z.object({ enabled: z.boolean() }).strict();
+const taskFollowSelection = z.object({ enabled: z.boolean(), tasks: z.array(targetSchema.pick({ projectId: true, taskId: true })).min(1).max(32) })
+  .strict().refine(({ tasks }) => new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`)).size === tasks.length);
 
 function projectLive(accountId: string, projectId: string) {
   if (!getWorkbenchBoard(accountId).projects.some(({ id }) => id === projectId)) return;
@@ -200,6 +217,28 @@ function snapshot(config?: TaskSyncConfig, targets: LiveNexusTaskStorageScope[] 
 
 export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => string): void {
   const throttles = new Map<string, number>();
+  app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, (request, reply) => {
+    const selection = taskFollowSelection.parse(request.body);
+    const accountId = accountKey();
+    const config = loadConfig(accountId);
+    reply.header("Cache-Control", "no-store");
+    if (!config) return reply.code(409).send({ error: "NexusDock 实时连接待授权" });
+    const configured = matchingTargets(config);
+    const targets: LiveNexusTaskStorageScope[] = [];
+    for (const { projectId, taskId } of selection.tasks) {
+      const target = configured.find((entry) => entry.projectId === projectId && entry.taskId === taskId);
+      const task = target && getStoredLiveNexusTask(accountId, target);
+      if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
+      if (selection.enabled && (!isFresh(task) || !task.officialProjectVerified || task.status !== "active")) {
+        return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
+      }
+      targets.push(target);
+    }
+    if (!setLiveNexusTaskFollows(accountId, targets, selection.enabled)) {
+      return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
+    }
+    return reply.code(204).send();
+  });
   app.get(route, (request, reply) => {
     const { id } = projectParam.parse(request.params);
     reply.header("Cache-Control", "no-store");

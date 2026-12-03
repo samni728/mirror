@@ -94,6 +94,7 @@ function sharedFollowPrompt(tasks: OfficialTaskReference[]): string {
     "This NexusDock Follow contains several separately authorized AgentDock Task checkpoints in one turn.",
     "Call the selected NexusDock App's agentdock_context tool once. For each entry, use NexusDock to verify its listed node, the official Task, its project, and its current pending Step before acting.",
     JSON.stringify(tasks),
+    "For each checkpoint, first verify the original executor or Workflow run through NexusDock. If it is still running, an active owner holds the step, or its execution status cannot be verified, record that result and do not launch or resume work. Only continue when NexusDock confirms it is stopped or has no running executor and the step is still authorized.",
     "Dispatch each approved step through NexusDock in its own authorized AgentDock project workspace. Let that workspace load its project files, instructions, and memory. Keep raw file contents, instructions, and memory out of this shared coordination chat.",
     "Continue only the listed pending step. If it is unavailable, has changed, is blocked, or needs approval or Final Review, leave it at its current checkpoint and report the reason for that task.",
     "Record progress on each official Task through NexusDock. Return the task ID, status, checkpoint, and evidence reference. If scoped execution is unavailable, report it for that task. Leave official acceptance to Final Review.",

@@ -27,6 +27,22 @@ test.describe("Mirror board follow scheduling", () => {
     assert.deepEqual(eligible.map(({ taskId }) => taskId), Array.from({ length: 6 }, (_, i) => `task-${i + 1}`));
   });
 
+  test("hourly follow skips checkpoints with progress in the past hour", () => {
+    const now = Date.parse("2026-12-03T12:00:00Z");
+    const task = (id, checkpointAt) => ({
+      projectId: "local-project", nodeId: "node_123", taskId: id, nexusProject: "nexusdock",
+      status: "active", phase: "execute", stepId: "work-1", stepStatus: "in_progress",
+      checkpointVersion: id, enabled: true, observedAt: new Date(now - 1_000).toISOString(),
+      officialProjectVerified: true, checkpointAt,
+    });
+    const eligible = selectBoardFollowTasks([
+      task("fresh-progress", "2026-12-03T11:59:00.000Z"),
+      task("unchanged", "2026-12-03T11:00:00.000Z"),
+      task("unknown-time", undefined),
+    ], now, () => false, 3_600_000);
+    assert.deepEqual(eligible.map(({ taskId }) => taskId), ["unchanged"]);
+  });
+
   test("keeps two task-specific tool replies separate in the shared turn", () => {
     const turn_id = "turn-1";
     const link = "link_" + "a".repeat(32);
@@ -70,7 +86,7 @@ test.describe("Mirror board follow scheduling", () => {
       const scope = { ...target, endpointFingerprint: store.fingerprintValue(url) };
       assert.equal(store.storeLiveNexusTask(account, scope, {
         title: target.taskId, status: "active", phase: "execute", stepId: "observe", stepStatus: "in_progress",
-        checkpointVersion: observedAt, officialProjectVerified: true, completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started",
+        checkpointVersion: observedAt, checkpointAt: new Date(now - 61_000).toISOString(), officialProjectVerified: true, completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started",
         observedAt, updatedAt: observedAt,
       }, "version-1"), true);
       assert.equal(store.setLiveNexusTaskFollow(account, scope, true).enabled, true);
