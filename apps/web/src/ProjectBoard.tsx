@@ -18,6 +18,7 @@ type Relation = { sourceId: string; targetId: string; kind: RelationKind; summar
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
   coordination?: { threadId: string; title: string; nativePath: string } };
 type NativeConversation = { id: string; title: string; updatedAt: string; upstreamProjectId: string | null; nativePath: string };
+type ConversationMatch = { id: string; title: string; projectId?: string; href: string; native: boolean };
 type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; href: string } &
   ({ native: false; projectId: string } | { native: true; projectId?: string; upstreamProjectId: string | null });
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
@@ -127,6 +128,51 @@ function originalConversationId(value: string): string | undefined {
   } catch {
     return;
   }
+}
+
+function lookupTerms(query: string): string[] {
+  const value = query.trim();
+  if (!value) return [];
+  let id = originalConversationId(value);
+  if (!id && value.includes("/mirror/workbench?")) {
+    try {
+      const url = new URL(value, window.location.origin);
+      if (url.origin === window.location.origin && url.pathname === "/mirror/workbench") {
+        id = url.searchParams.get("thread") ?? undefined;
+      }
+    } catch {
+      // Keep the original text when it is not a URL.
+    }
+  }
+  return (id || value).normalize("NFKC").toLowerCase().split(/\s+/);
+}
+
+function textMatches(terms: string[], ...fields: (string | null | undefined)[]): boolean {
+  if (!terms.length) return true;
+  const searchable = fields.join("\n").normalize("NFKC").toLowerCase();
+  return terms.every((term) => searchable.includes(term));
+}
+
+function matchingConversations(snapshot: Snapshot, recent: NativeConversation[], terms: string[]): ConversationMatch[] {
+  const recentById = new Map(recent.map((item) => [item.id, item]));
+  const localIds = new Set<string>();
+  const nativeProjects = new Map(snapshot.projects.flatMap(({ id, upstreamProjectId, name }) =>
+    upstreamProjectId ? [[upstreamProjectId, { id, name }] as const] : []));
+  const local = snapshot.projects.flatMap((project) => project.threads.flatMap((thread) => {
+    const upstream = thread.upstreamConversationId;
+    if (upstream) localIds.add(upstream);
+    const alternateTitle = upstream ? recentById.get(upstream)?.title : undefined;
+    return textMatches(terms, thread.title, alternateTitle, thread.id, upstream, project.name, project.upstreamProjectId)
+      ? [{ id: thread.id, title: thread.title, projectId: project.id, href: existingThreadUrl(thread.id), native: false }]
+      : [];
+  }));
+  const native = recent.flatMap((item) => {
+    const project = item.upstreamProjectId ? nativeProjects.get(item.upstreamProjectId) : undefined;
+    return !localIds.has(item.id) && textMatches(terms, item.title, item.id, item.upstreamProjectId, project?.name)
+      ? [{ id: item.id, title: item.title, projectId: project?.id, href: item.nativePath, native: true }]
+      : [];
+  });
+  return [...local, ...native];
 }
 
 function projectPath(id: string): string { return `/projects/${encodeURIComponent(id)}`; }
@@ -583,6 +629,7 @@ export default function ProjectBoard() {
   const [assigningTask, setAssigningTask] = useState<string>();
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [rowLimit, setRowLimit] = useState(24);
+  const [lookup, setLookup] = useState("");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
   const [checkingReceipt, setCheckingReceipt] = useState<string>();
@@ -612,10 +659,24 @@ export default function ProjectBoard() {
   });
   const scheduled = rows.filter((item) => item.projectId && inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = rows.filter((item) => item.projectId && !item.dueDate);
-  const selection = rows.filter((row) => (!selected || selected === row.projectId));
+  const terms = lookupTerms(lookup);
+  const hits = terms.length && snapshot ? matchingConversations(snapshot, recent, terms) : [];
+  const matchingRows = terms.length ? rows.filter((row) => {
+    const project = row.projectId ? projects.get(row.projectId) : undefined;
+    const thread = row.threadId ? project?.threads.find(({ id }) => id === row.threadId) : undefined;
+    return textMatches(terms, row.title, row.id, row.official?.taskId, row.official?.stepTitle, row.official?.localTaskId,
+      row.unassigned?.stepTitle, row.unassigned?.nodeName, project?.name, project?.upstreamProjectId,
+      thread?.title, thread?.id, thread?.upstreamConversationId);
+  }) : rows;
+  const matchingProjectIds = new Set([...matchingRows.map(({ projectId }) => projectId), ...hits.map(({ projectId }) => projectId)]);
+  const projectOptions = snapshot?.projects.filter((item) =>
+    matchingProjectIds.has(item.id) || textMatches(terms, item.name, item.id, item.upstreamProjectId)) ?? [];
+  const scopedHits = hits.filter((item) => !selected || item.projectId === selected);
+  const selection = matchingRows.filter((row) => !selected || selected === row.projectId);
   const visible = selection.filter((row) => matchesFilter(row, filter, follow));
   const discussions = snapshot ? unlinkedDiscussions(snapshot, rows, recent, today)
-    .filter((discussion) => !selected || discussion.projectId === selected) : [];
+    .filter((discussion) => (!selected || discussion.projectId === selected) &&
+      textMatches(terms, discussion.title, discussion.id, discussion.projectId ? projects.get(discussion.projectId)?.name : undefined)) : [];
   const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow);
   const available = visible.flatMap(({ official }) => official && canChange(official) ? [official] : []);
   const showFollowControls = visible.some(({ official }) => official?.status === "active" || official?.enabled);
@@ -728,6 +789,11 @@ export default function ProjectBoard() {
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>
+        <div className="pb-lookup" role="search" aria-label="项目看板查找">
+          <input type="search" aria-label="查找任务或对话" placeholder="查找项目、Task ID 或对话" maxLength={2048}
+            value={lookup} onChange={(event) => { setLookup(event.target.value); setRowLimit(24); }} />
+          {lookup && <button type="button" onClick={() => { setLookup(""); setRowLimit(24); }}>清除查找</button>}
+        </div>
         {brief?.configured && <DailyBrief snapshot={brief} select={select} openQueue={(status) => {
           select(null);
           setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" ? "attention" :
@@ -746,9 +812,10 @@ export default function ProjectBoard() {
           </button>;
         })}</div>
         <div className="pb-columns"><div className="pb-overviews">
-          <section className="pb-panel" aria-label="项目列表"><div className="pb-row"><h2>项目</h2><span className="pb-meta">{snapshot.projects.length} 个</span></div>
+          <section className="pb-panel" aria-label="项目列表"><div className="pb-row"><h2>项目</h2><span className="pb-meta">{projectOptions.length} 个</span></div>
             {!snapshot.projects.length && <p className="pb-meta">创建项目后，可以在这里管理任务和 Thread。</p>}
-            <div className="pb-projects">{snapshot.projects.map((item) => {
+            {snapshot.projects.length > 0 && projectOptions.length === 0 && <p className="pb-meta">没有匹配的项目。</p>}
+            <div className="pb-projects">{projectOptions.map((item) => {
               const projectTasks = rows.filter((task) => task.projectId === item.id);
               const complete = projectTasks.filter((task) => task.state === "completed").length;
               const measured = projectTasks.flatMap(({ progress }) => progress === null ? [] : [progress]);
@@ -765,6 +832,18 @@ export default function ProjectBoard() {
             {period !== "all" && undated.length > 0 && <button type="button" onClick={() => setPeriod("all")}>查看全部和 {undated.length} 项未安排任务</button>}
           </details>
         </div><div className="pb-overviews">
+          {terms.length > 0 && <section className="pb-panel" aria-label="匹配的对话">
+            <div className="pb-row"><h2>匹配的对话</h2><span className="pb-meta">{scopedHits.length} 条</span></div>
+            <p className="pb-meta">在已保存的 Thread 和最近 50 条原对话中查找。</p>
+            {recentStatus === "unavailable" && <p className="pb-meta" role="status">近期原对话暂时无法读取。</p>}
+            {recentStatus === "loading" && <p className="pb-meta" role="status">正在读取近期原对话…</p>}
+            {scopedHits.length === 0 && recentStatus !== "loading" && <p className="pb-meta">没有匹配的对话。</p>}
+            <ul className="pb-task-list">{scopedHits.slice(0, rowLimit).map((item) => <li key={`${item.native}/${item.id}`}>
+              <div><a href={item.href} target={item.native && embedded ? "_top" : undefined}>{item.title}</a>
+                <small>{(item.projectId && projects.get(item.projectId)?.name) || "原对话"}</small></div>
+            </li>)}</ul>
+            {scopedHits.length > rowLimit && <button type="button" onClick={() => setRowLimit((limit) => limit + 24)}>显示更多对话</button>}
+          </section>}
           <section className="pb-panel pb-overview-tasks" aria-label="任务列表">
             <div className="pb-row"><h2>{project ? `${project.name}的任务` : "任务"}</h2>
               {showFollowControls && <button type="button" disabled={savingFollow || available.length === 0}
@@ -843,7 +922,7 @@ export default function ProjectBoard() {
             {visible.length > rowLimit && <button type="button" onClick={() => setRowLimit((limit) => limit + 24)}>
               显示更多 · 剩余 {visible.length - rowLimit}
             </button>}
-            {filter === "discussion" && <section className="pb-section" aria-label="待关联任务的对话">
+            {filter === "discussion" && !terms.length && <section className="pb-section" aria-label="待关联任务的对话">
               <div className="pb-row"><h3>待关联任务的对话</h3>
                 <button type="button" disabled={recentStatus === "loading"} onClick={() => setRecentRevision((value) => value + 1)}>刷新会话</button>
               </div>

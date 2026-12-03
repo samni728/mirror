@@ -24,6 +24,9 @@
 .pb-row { justify-content: space-between; }
 .pb-masthead { margin-bottom: 22px; }
 .pb-masthead h1 { margin: 0; font-size: clamp(25px, 2.6vw, 32px); font-weight: 660; letter-spacing: -.025em; line-height: 1.2; }
+.pb-lookup { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; }
+.pb-lookup input { flex: 1; min-width: 0; padding: 8px 13px; font: inherit; color: var(--pb-text);
+  background: var(--pb-surface); border: 1px solid var(--pb-border); border-radius: 12px; }
 .pb-masthead p, .pb-meta, .pb-placeholder p { color: var(--pb-muted); margin: 6px 0; }
 .pb-meta { overflow-wrap: anywhere; }
 .pb-app button, .pb-button { border: 1px solid var(--pb-border); border-radius: 999px; background: var(--pb-bg); color: var(--pb-text); padding: 6px 13px; cursor: pointer; min-height: 34px; font: inherit; font-weight: 550; text-decoration: none; }

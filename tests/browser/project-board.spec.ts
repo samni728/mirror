@@ -333,4 +333,49 @@ test("puts unassigned official blockers in the same queue and assigns one by its
   await expect(page.getByRole("region", { name: "任务列表" }).getByRole("button", { name: "关联原对话" })).toBeVisible();
   expect(assignment).toEqual([{ nodeId: task.nodeId, taskId: task.taskId, projectId: project.id }]);
 });
+
+test("finds a Task ID beyond the first page and jumps to a matching original conversation", async ({ page }) => {
+  const updatedAt = "2026-12-03T19:00:00Z";
+  const original = { id: "resume-this-thread", title: "PBX 接手记录", upstreamConversationId: "original-pbx-conversation" };
+  const projects = [
+    { id: "pbx-project", name: "电话系统", upstreamProjectId: null, threads: [original] },
+    { id: "other-project", name: "另一个项目", upstreamProjectId: null, threads: [] },
+  ];
+  const rows = Array.from({ length: 30 }, (_, index) => ({
+    taskId: "tsk_" + index.toString(16).padStart(16, "0"), title: "节点巡检 " + index,
+    projectId: projects[1].id, nodeId: "node_fixture", status: "blocked", completedSteps: 1, totalSteps: 2, review: "unknown",
+    available: false, enabled: false,
+  }));
+  const target = { ...rows[0], taskId: "tsk_aa00112233445566", projectId: projects[0].id, title: "确认交接", threadId: original.id };
+  await page.route("**/api/workbench/board**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [...rows, target] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief")) {
+      return route.fulfill({ json: { configured: false, tasks: [] } });
+    }
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [
+      { id: original.upstreamConversationId, title: original.title, updatedAt, upstreamProjectId: null, nativePath: "/c/" + original.upstreamConversationId },
+      { id: "standalone-discussion", title: "供应商交接", updatedAt, upstreamProjectId: null, nativePath: "/c/standalone-discussion" },
+    ] } });
+    return route.fulfill({ json: { projects, tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  await page.getByRole("button", { name: "待我处理 31", exact: true }).click();
+  const tasks = page.getByRole("region", { name: "任务列表" });
+  await expect(tasks.getByText(target.title, { exact: true })).toHaveCount(0);
+  const search = page.getByRole("searchbox", { name: "查找任务或对话" });
+  await search.fill("TSK_AA00112233445566");
+  await expect(page.getByRole("button", { name: "待我处理 1", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(tasks.getByRole("link", { name: "继续对话" })).toHaveAttribute("href", "/mirror/workbench?thread=resume-this-thread");
+  await expect(page.getByRole("region", { name: "项目列表" }).getByRole("button", { name: "查看 电话系统" })).toBeVisible();
+
+  await search.fill("https://chatgpt.com/c/original-pbx-conversation");
+  const discussions = page.getByRole("region", { name: "匹配的对话" });
+  await expect(discussions.getByRole("link", { name: original.title })).toHaveCount(1);
+  await expect(discussions.getByRole("link", { name: original.title })).toHaveAttribute("href", "/mirror/workbench?thread=resume-this-thread");
+  await search.fill("供应商 交接");
+  await expect(discussions.getByRole("link", { name: "供应商交接" })).toHaveAttribute("href", "/c/standalone-discussion");
+  await page.getByRole("button", { name: "清除查找" }).click();
+  await expect(page.getByRole("button", { name: "待我处理 31", exact: true })).toHaveAttribute("aria-pressed", "true");
+});
 });
