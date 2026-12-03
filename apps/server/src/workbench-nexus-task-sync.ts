@@ -1,11 +1,13 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
   fingerprintValue, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
-import { parseNexusConnection, readOfficialNexusTask, type NexusConnection } from "./workbench-nexus.js";
+import { parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask } from "./workbench-nexus.js";
+import { nexusOAuthReadiness, readNexusOAuthConnection } from "./workbench-nexus-oauth.js";
 
 const configLimit = 64 * 1024;
 const pollEveryMs = 60_000;
@@ -17,16 +19,18 @@ const projectName = z.string().min(1).max(120).refine((value) => value.trim() ==
 const timestamp = z.string().datetime().regex(/^.{19}(?:\.\d{1,9})?Z$/);
 const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName, threadId: z.string().uuid().optional() }).strict();
 const configSchema = z.object({
-  url: z.string().min(1).max(2048), token: z.string().min(1).max(4096),
+  url: z.string().min(1).max(2048), token: z.string().min(1).max(4096).optional(),
+  oauthSessionFile: z.string().max(4096).refine(path.isAbsolute).optional(),
   accountId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,249}$/).refine((value) => value !== "default"),
   targets: z.array(targetSchema).max(32),
-}).strict().refine(({ targets }) => (
+}).strict().refine(({ targets, token, oauthSessionFile }) => (
+  Boolean(token) !== Boolean(oauthSessionFile) &&
   new Set(targets.map((entry) => `${entry.projectId}/${entry.taskId}`)).size === targets.length &&
   new Set(targets.map((entry) => `${entry.nodeId}/${entry.taskId}`)).size === targets.length
 ));
 
 type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string };
-type TaskSyncConfig = NexusConnection & { accountId: string; targets: TaskTarget[] };
+type TaskSyncConfig = { url: URL; accountId: string; credential: { kind: "static" | "oauth"; value: string }; targets: TaskTarget[] };
 
 function loadConfig(accountId: string): TaskSyncConfig | undefined {
   const file = process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
@@ -41,10 +45,14 @@ function loadConfig(accountId: string): TaskSyncConfig | undefined {
     if (count > configLimit) return;
     const parsed = configSchema.safeParse(JSON.parse(bytes.toString("utf8", 0, count)));
     if (!parsed.success || parsed.data.accountId !== accountId) return;
-    const nexus = parseNexusConnection(parsed.data.url, parsed.data.token);
-    if (!nexus) return;
-    const endpointFingerprint = fingerprintValue(nexus.url.href);
-    return { ...nexus, accountId, targets: parsed.data.targets.map((target) => ({ ...target, endpointFingerprint })) };
+    const { token, oauthSessionFile } = parsed.data;
+    const credential: TaskSyncConfig["credential"] | undefined = token ? { kind: "static", value: token }
+      : oauthSessionFile ? { kind: "oauth", value: oauthSessionFile } : undefined;
+    if (!credential) return;
+    const url = credential.kind === "static" ? parseNexusConnection(parsed.data.url, credential.value)?.url : parseNexusEndpoint(parsed.data.url);
+    if (!url || (credential.kind === "oauth" && url.pathname !== "/mcp")) return;
+    const endpointFingerprint = fingerprintValue(credential.kind === "static" ? url.href : [url.href, credential.value]);
+    return { url, credential, accountId, targets: parsed.data.targets.map((target) => ({ ...target, endpointFingerprint })) };
   } catch {
     return;
   } finally {
@@ -124,10 +132,22 @@ function isFresh(task: LiveNexusTask): boolean {
   return task.available && age >= 0 && age <= evidenceAgeMs;
 }
 
+function connectionReady(config: TaskSyncConfig): boolean {
+  return config.credential.kind === "static" || nexusOAuthReadiness(config.credential.value, config.url, config.accountId) === "ready";
+}
+
+export function nexusBoardAuthorization(accountId: string) {
+  if (accountId === "default") return "account_unverified";
+  const config = loadConfig(accountId);
+  if (!config) return "not_configured";
+  return config.credential.kind === "static" ? "configured" : nexusOAuthReadiness(config.credential.value, config.url, config.accountId);
+}
+
 function readObservations(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[]): LiveNexusTask[] {
+  const ready = connectionReady(config);
   return targets.flatMap((target) => {
     const task = getStoredLiveNexusTask(config.accountId, target);
-    return task ? [{ ...task, available: isFresh(task) }] : [];
+    return task ? [{ ...task, available: ready && isFresh(task) }] : [];
   });
 }
 
@@ -140,12 +160,11 @@ export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeo
   const config = loadConfig(accountId);
   const threads = new Map(projects.map((project) => [project.id, new Set(project.threads.map((thread) => thread.id))]));
   if (!config) return [];
-  return config.targets.flatMap((target) => {
-    const allowedThreads = threads.get(target.projectId);
-    if (!allowedThreads) return [];
-    const task = getStoredLiveNexusTask(accountId, target);
-    if (!task) return [];
-    return [{ ...task, available: isFresh(task), threadId: target.threadId && allowedThreads.has(target.threadId) ? target.threadId : null }];
+  const targets = config.targets.filter((target) => threads.has(target.projectId));
+  const links = new Map(targets.map(({ projectId, taskId, threadId }) => [`${projectId}/${taskId}`, threadId]));
+  return readObservations(config, targets).map((task) => {
+    const threadId = links.get(`${task.projectId}/${task.taskId}`);
+    return { ...task, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null };
   });
 }
 
@@ -153,7 +172,8 @@ const activeReads = new Map<string, Promise<void>>();
 function targetIsCurrent(config: TaskSyncConfig, target: LiveNexusTaskStorageScope, accountKey: () => string): boolean {
   if (accountKey() !== config.accountId || !getWorkbenchProject(config.accountId, target.projectId)) return false;
   const current = loadConfig(config.accountId);
-  return Boolean(current && current.url.href === config.url.href && current.token === config.token && current.targets.some((entry) =>
+  return Boolean(current && current.url.href === config.url.href &&
+    current.credential.kind === config.credential.kind && current.credential.value === config.credential.value && current.targets.some((entry) =>
     entry.projectId === target.projectId && entry.nodeId === target.nodeId && entry.taskId === target.taskId && entry.nexusProject === target.nexusProject));
 }
 
@@ -164,7 +184,13 @@ function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope
   const pending = (async () => {
     if (signal?.aborted || !targetIsCurrent(config, target, accountKey)) return;
     let evidence: LiveNexusTaskEvidence | undefined;
-    try { evidence = projectEvidence(await readOfficialNexusTask(config, target.nodeId, target.taskId, signal), target); }
+    try {
+      const connection = config.credential.kind === "oauth"
+        ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId)
+        : { url: config.url, token: config.credential.value };
+      if (!targetIsCurrent(config, target, accountKey)) return;
+      evidence = projectEvidence(await readOfficialNexusTask(connection, target.nodeId, target.taskId, signal), target);
+    }
     catch { /* Keep the last validated projection when NexusDock is unavailable. */ }
     if (signal?.aborted || !targetIsCurrent(config, target, accountKey)) return;
     if (!evidence || !storeLiveNexusTask(config.accountId, target, evidence, sourceVersion(evidence.updatedAt))) {
@@ -231,7 +257,7 @@ export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => s
       const target = configured.find((entry) => entry.projectId === projectId && entry.taskId === taskId);
       const task = target && getStoredLiveNexusTask(accountId, target);
       if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
-      if (selection.enabled && (!isFresh(task) || !task.officialProjectVerified || task.status !== "active" ||
+      if (selection.enabled && (!connectionReady(config) || !isFresh(task) || !task.officialProjectVerified || task.status !== "active" ||
           task.phase !== "execute" || task.stepStatus !== "in_progress" || !task.stepId || task.requiresApproval)) {
         return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
       }
@@ -255,10 +281,12 @@ export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => s
     const { enabled } = followBody.parse(request.body);
     const accountId = accountKey();
     reply.header("Cache-Control", "no-store");
-    const target = projectLive(accountId, id)?.targets.find((entry) => entry.taskId === taskId);
+    const scoped = projectLive(accountId, id);
+    const target = scoped?.targets.find((entry) => entry.taskId === taskId);
     const previous = target && getStoredLiveNexusTask(accountId, target);
     if (!target || !previous) return reply.code(404).send({ error: "Official task not found" });
-    if (enabled && (!previous.officialProjectVerified || !isFresh(previous) || previous.status === "completed" || previous.status === "cancelled")) {
+    if (enabled && (!scoped?.config || !connectionReady(scoped.config) || !previous.officialProjectVerified ||
+        !isFresh(previous) || previous.status === "completed" || previous.status === "cancelled")) {
       return reply.code(409).send({ error: "A current, project-verified task is needed to enable Follow" });
     }
     const saved = setLiveNexusTaskFollow(accountId, target, enabled);

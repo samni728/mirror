@@ -20,12 +20,17 @@ export interface NexusConnection {
   token: string;
 }
 
-export function parseNexusConnection(endpoint: string, token: string): NexusConnection | null {
-  if (!/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token) || token.length > 4096) return null;
+export function parseNexusEndpoint(endpoint: string): URL | null {
   if (endpoint.length > 2048 || /[?#\\\s]/.test(endpoint)) return null;
   const url = URL.parse(endpoint);
   if (!url || url.protocol !== "https:" || url.username || url.password) return null;
-  return { url, token };
+  return url;
+}
+
+export function parseNexusConnection(endpoint: string, token: string): NexusConnection | null {
+  if (!/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token) || token.length > 4096) return null;
+  const url = parseNexusEndpoint(endpoint);
+  return url ? { url, token } : null;
 }
 
 function connectionConfig(): { url: URL; token: string } | null {

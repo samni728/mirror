@@ -151,4 +151,45 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       restore();
     }
   });
+
+  test("OAuth rotation feeds the task read and an unverifiable refresh pauses the existing observation", async () => {
+    const oauthSessionFile = path.join(temp, "grant.json");
+    const { token, ...base } = config;
+    const initial = { url: config.url, accountId: account, clientId: "mirror-fixture", accessToken: "old-access",
+      refreshToken: "first-refresh", expiresAt: Date.now() - 1_000 };
+    writeFileSync(oauthSessionFile, JSON.stringify(initial), { mode: 0o600 });
+    writeConfig({ ...base, oauthSessionFile });
+    const mcpRequests = [];
+    const restore = installMcp(() => official(), mcpRequests);
+    const mockedMcp = globalThis.fetch;
+    let exchanges = 0;
+    globalThis.fetch = async (url, request) => {
+      if (String(url) !== "https://fixture.nexus.example/oauth/token") return mockedMcp(url, request);
+      exchanges++;
+      if (exchanges > 1) throw new Error("upstream disconnected");
+      return Response.json({ access_token: token, refresh_token: "second-refresh", expires_in: 3600, token_type: "Bearer", scope: "mcp" });
+    };
+    let stop;
+    try {
+      stop = live.startNexusTaskSync(() => account);
+      const ready = await waitFor(({ tasks }) => tasks[0]?.available === true);
+      assert.equal(ready.tasks[0].officialProjectVerified, true);
+      assert.equal(exchanges, 1);
+      assert.equal(mcpRequests.at(-1).params.name, "task_manage");
+      assert.equal((await update(true)).statusCode, 200);
+      stop();
+
+      writeFileSync(oauthSessionFile, JSON.stringify({ ...initial, refreshToken: "second-refresh" }));
+      stop = live.startNexusTaskSync(() => account);
+      await waitFor(() => exchanges === 2);
+      const held = await waitFor(({ tasks }) => tasks[0]?.available === false);
+      assert.equal(held.tasks[0].enabled, true);
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+      assert.equal((await app.inject({ url: "/api/workbench/board/official" })).json().authorization, "authorization_required");
+    } finally {
+      stop?.();
+      restore();
+      writeConfig();
+    }
+  });
 });

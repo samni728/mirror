@@ -23,6 +23,7 @@ type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title:
   completedSteps: number; totalSteps: number;
   review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
   available: boolean; enabled: boolean; officialProjectVerified: boolean; };
+type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
 type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
   progress: number | null; threadId?: string | null; official?: OfficialTask; updatedAt?: string; discussionPending?: boolean };
 type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed";
@@ -279,6 +280,12 @@ const boardFilters: Record<BoardFilter, string> = {
   all: "全部", attention: "待我处理", discussion: "今天聊过待跟进", approval: "待授权",
   ready: "可交给 Agent", delegated: "已交给 Agent", in_progress: "进行中", completed: "已完成",
 };
+const authorizationLabels: Partial<Record<NexusAuthorization, string>> = {
+  account_unverified: "实时连接待授权 · 当前工作区尚未绑定",
+  not_configured: "实时连接待授权 · NexusDock 连接尚未设置",
+  authorization_required: "自动跟进已暂停 · NexusDock 需要重新授权",
+  pending: "自动跟进等待 NexusDock 凭据更新",
+};
 
 function canDelegate(task: OfficialTask, configured: boolean | undefined): boolean {
   return Boolean(configured && task.available && task.officialProjectVerified && !task.requiresApproval && task.status === "active" &&
@@ -326,6 +333,7 @@ export default function ProjectBoard() {
   const [period, setPeriod] = useState<Period>("week");
   const [selected, setSelected] = useState(() => new URLSearchParams(window.location.search).get("project"));
   const [official, setOfficial] = useState<OfficialTask[]>([]);
+  const [authorization, setAuthorization] = useState<NexusAuthorization>();
   const [follow, setFollow] = useState<FollowSnapshot>();
   const [brief, setBrief] = useState<BriefSnapshot>();
   const [filter, setFilter] = useState<BoardFilter>("all");
@@ -397,12 +405,15 @@ export default function ProjectBoard() {
       if (running) return;
       running = true;
       const [taskResult, followResult, briefResult] = await Promise.allSettled([
-        boardRequest<{ tasks: OfficialTask[] }>("/official", options),
+        boardRequest<{ tasks: OfficialTask[]; authorization?: NexusAuthorization }>("/official", options),
         boardRequest<FollowSnapshot>("/follow-status", options),
         boardRequest<BriefSnapshot>("/daily-brief", options),
       ]);
       if (!controller.signal.aborted) {
-        if (taskResult.status === "fulfilled") setOfficial(taskResult.value.tasks);
+        if (taskResult.status === "fulfilled") {
+          setOfficial(taskResult.value.tasks);
+          setAuthorization(taskResult.value.authorization);
+        }
         if (followResult.status === "fulfilled") setFollow(followResult.value);
         if (briefResult.status === "fulfilled") setBrief(briefResult.value);
       }
@@ -459,7 +470,8 @@ export default function ProjectBoard() {
                 {followAll || !available.length ? "全部跟进" : "全部取消跟进"}
               </button>}
             </div>
-            {follow && <p className="pb-meta">{follow.configured ? `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权"}</p>}
+            {follow && <p className="pb-meta">{(authorization && authorizationLabels[authorization]) ??
+              (follow.configured ? `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
             {followError && <p className="pb-error" role="alert">{followError}</p>}
             {visible.length === 0 && <p className="pb-meta">当前没有符合条件的任务。</p>}
             <ul className="pb-task-list">{visible.map((row) => {

@@ -2,7 +2,7 @@ import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { getWorkbenchBoard } from "./store.js";
-import { readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+import { nexusBoardAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
 
 const taskEvidence = z.object({
   id: z.string().regex(/^tsk_[a-f0-9]{16}$/),
@@ -47,7 +47,7 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
     const accountId = accountKey();
     const tasks = await readOfficialBoardTasks(accountId, getWorkbenchBoard(accountId).projects);
     if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
-    return reply.header("Cache-Control", "no-store").send({ tasks });
+    return reply.header("Cache-Control", "no-store").send({ tasks, authorization: nexusBoardAuthorization(accountId) });
   });
   app.get("/api/workbench/board/projects/:id/official", async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);

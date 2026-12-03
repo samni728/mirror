@@ -4,6 +4,7 @@ import { registerConversionRoutes } from "./conversion-routes.js";
 import { registerWorkbenchRoutes } from "./workbench-routes.js";
 import { registerBoardGitHub } from "./project-board-github.js";
 import { registerBoardNexusEvidence } from "./project-board-nexus-evidence.js";
+import { nexusEnrollmentCallbackPath, registerNexusEnrollmentCallback } from "./workbench-nexus-enrollment.js";
 import { registerWorkbenchDailyBrief } from "./workbench-daily-brief.js";
 import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
 import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
@@ -158,6 +159,9 @@ app.addHook("onRequest", async (req, reply) => {
   }
   // The service credential is accepted only by this route's prehandler.
   if (req.method === "POST" && req.url === followResumePath) return;
+  // The cross-origin NexusDock redirect authenticates with its one-time state
+  // and an unchanged Mirror session. Other browser routes still need a cookie.
+  if (req.method === "GET" && req.url.split("?", 1)[0] === nexusEnrollmentCallbackPath) return;
   if (followServiceToken && tokenMatches(bearerToken(req.headers.authorization), [followServiceToken])) {
     return reply.code(401).send({ error: { message: "Invalid Mirror API credential", type: "authentication_error" } });
   }
@@ -553,6 +557,7 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
 registerWorkbenchRoutes(app, accountKey, streamChat);
 registerBoardGitHub(app, accountKey);
 registerBoardNexusEvidence(app, accountKey);
+registerNexusEnrollmentCallback(app);
 registerWorkbenchDailyBrief(app, accountKey);
 registerLocalAgentProfileRoutes(app, accountKey);
 registerLiveNexusBoard(app, accountKey);
