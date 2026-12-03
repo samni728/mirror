@@ -1,18 +1,72 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import Fastify from "fastify";
 
 const dir = mkdtempSync(join(tmpdir(), "mirror-nexus-enrollment-"));
 process.env.MIRROR_DATA_DIR = dir;
 process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE = join(dir, "oauth-request.json");
-const { saveVerifiedSession } = await import("../dist/store.js");
+const { fingerprintValue, saveVerifiedSession } = await import("../dist/store.js");
 const { nexusEnrollmentCallbackPath, nexusEnrollmentSessionBinding, registerNexusEnrollmentCallback } = await import("../dist/workbench-nexus-enrollment.js");
 test.after(() => rmSync(dir, { force: true, recursive: true }));
 
 test.describe("server / NexusDock OAuth enrollment callback", () => {
+  test("reissues an expired private device page without touching the existing application grant", async () => {
+    saveVerifiedSession("operator-device-renewal-session");
+    const root = mkdtempSync(join(dir, "device-renewal-"));
+    const requestFile = join(root, "oauth-request.json");
+    const oauthFile = join(root, "oauth-session.json");
+    const deviceFile = join(root, "oauth-device-access.json");
+    const origin = "https://mirror.example:8802";
+    const oldKey = "e".repeat(43);
+    const owner = "workspace:example:owner";
+    const save = (file, value) => writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+    save(requestFile, { issuer: "https://nexus.example", clientId: "mirror-fixture", state: "s".repeat(48),
+      verifier: "v".repeat(48), redirectUri: origin + nexusEnrollmentCallbackPath, accountId: owner,
+      sessionBinding: nexusEnrollmentSessionBinding(), expiresAt: Date.now() - 60_000 });
+    save(oauthFile, { url: "https://nexus.example/mcp", accountId: owner, clientId: "mirror-fixture",
+      accessToken: "fixture-access", refreshToken: "fixture-refresh", expiresAt: Date.now() + 3_600_000 });
+    save(deviceFile, { key: oldKey, expiresAt: Date.now() - 1 });
+    const applicationGrant = readFileSync(oauthFile);
+    const issue = () => execFileSync(process.execPath, [
+      fileURLToPath(new URL("../../../scripts/nexus-board-enroll.mjs", import.meta.url)), "--device-access",
+    ], { env: { ...process.env, MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: requestFile }, encoding: "utf8", stdio: "pipe" });
+    const result = JSON.parse(issue());
+    const url = new URL(result.deviceUrl);
+    assert.equal(url.origin, origin);
+    assert.equal(url.pathname, "/mirror/nexus-device-access");
+    assert.notEqual(url.hash, "#" + oldKey);
+    assert.ok(Date.parse(result.expiresAt) > Date.now());
+    assert.deepEqual(readFileSync(oauthFile), applicationGrant);
+    assert.equal(statSync(deviceFile).mode & 0o777, 0o600);
+    const current = readFileSync(deviceFile);
+    assert.throws(issue, (error) => error.status === 1 && /still active/.test(error.stderr));
+    assert.deepEqual(readFileSync(deviceFile), current);
+
+    const app = Fastify();
+    const previous = process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE;
+    process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE = requestFile;
+    registerNexusEnrollmentCallback(app);
+    process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE = previous;
+    try {
+      const send = (key) => app.inject({ method: "POST", url: url.pathname,
+        headers: { host: url.host, origin }, payload: { key, authorizationUrl: "https://wrong.example/rejected" } });
+      assert.equal((await send(oldKey)).statusCode, 403);
+      assert.equal((await send(url.hash.slice(1))).statusCode, 400);
+    } finally {
+      await app.close();
+    }
+    save(deviceFile, { key: oldKey, expiresAt: Date.now() - 1 });
+    save(deviceFile + ".used-" + fingerprintValue(oldKey), {});
+    const submitted = readFileSync(deviceFile);
+    assert.throws(issue, (error) => error.status === 1 && /submitted device authorization/.test(error.stderr));
+    assert.deepEqual(readFileSync(deviceFile), submitted);
+  });
+
   test("only exchanges the matching browser callback for the current session, once", async (t) => {
     saveVerifiedSession("synthetic-current-session");
     const state = "s".repeat(48);
@@ -50,7 +104,6 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
   });
 
   test("exchanges a device link only from the staged browser and the originally enrolled workspace", async (t) => {
-    const { fingerprintValue } = await import("../dist/store.js");
     saveVerifiedSession("independent-device-test-session");
     const state = "b".repeat(48);
     const nonce = "k".repeat(43);

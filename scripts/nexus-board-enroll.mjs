@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 function trustedOrigin(value) {
@@ -102,21 +102,51 @@ async function readApprovedInstance() {
   const directory = path.dirname(enrollmentFile);
   if (new URL(nexusEnrollmentCallbackPath, mirror).href !== original.redirectUri ||
       nexusEnrollmentSessionBinding() !== original.sessionBinding ||
-      nexusOAuthReadiness(path.join(directory, "oauth-session.json"), new URL("/mcp", issuer), original.accountId) === "authorization_required") {
+      nexusOAuthReadiness(path.join(directory, "oauth-session.json"), new URL("/mcp", issuer), original.accountId, original.clientId) === "authorization_required") {
     throw new Error("Complete application authorization for the current Mirror session first");
   }
-  return { directory, mirror, original, nexusDeviceAccessPath };
+  return { directory, mirror, original, nexusDeviceAccessPath, nexusEnrollmentSessionBinding };
 }
 
 async function prepareDeviceAccess() {
-  const { directory, mirror, nexusDeviceAccessPath } = await readApprovedInstance();
-  const key = randomBytes(32).toString("base64url");
-  const expiresAt = Date.now() + 30 * 60_000;
-  writeFileSync(path.join(directory, "oauth-device-access.json"), JSON.stringify({ key, expiresAt }) + "\n",
-    { flag: "wx", mode: 0o600, flush: true });
-  const deviceUrl = new URL(nexusDeviceAccessPath, mirror);
-  deviceUrl.hash = key;
-  console.log(JSON.stringify({ deviceUrl: deviceUrl.href, expiresAt: new Date(expiresAt).toISOString() }));
+  const { directory, mirror, original, nexusDeviceAccessPath, nexusEnrollmentSessionBinding } = await readApprovedInstance();
+  const { fingerprintValue } = await import("../apps/server/dist/store.js");
+  const filename = path.join(directory, "oauth-device-access.json");
+  const lock = filename + ".issuing";
+  const descriptor = openSync(lock, "wx", 0o600);
+  const temporary = filename + "." + randomBytes(12).toString("hex") + ".tmp";
+  try {
+    const existing = lstatSync(filename, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isFile() || (existing.mode & 0o7777) !== 0o600 || existing.size > 8192) {
+        throw new Error("Review the existing device access page before reissuing");
+      }
+      const previous = JSON.parse(readFileSync(filename, "utf8"));
+      if (typeof previous?.key !== "string" || !/^[A-Za-z0-9_-]{43,128}$/.test(previous.key) ||
+          !Number.isSafeInteger(previous.expiresAt) || previous.expiresAt <= 0) {
+        throw new Error("Review the existing device access page before reissuing");
+      }
+      if (existsSync(filename + ".used-" + fingerprintValue(previous.key))) {
+        throw new Error("Review the submitted device authorization before reissuing");
+      }
+      if (previous.expiresAt > Date.now()) throw new Error("The current device access page is still active");
+    }
+    if (nexusEnrollmentSessionBinding() !== original.sessionBinding) {
+      throw new Error("The Mirror session changed during enrollment");
+    }
+    const key = randomBytes(32).toString("base64url");
+    const expiresAt = Date.now() + 30 * 60_000;
+    writeFileSync(temporary, JSON.stringify({ key, expiresAt }) + "\n", { flag: "wx", mode: 0o600, flush: true });
+    if (existing) renameSync(temporary, filename);
+    else linkSync(temporary, filename);
+    const deviceUrl = new URL(nexusDeviceAccessPath, mirror);
+    deviceUrl.hash = key;
+    console.log(JSON.stringify({ deviceUrl: deviceUrl.href, expiresAt: new Date(expiresAt).toISOString() }));
+  } finally {
+    closeSync(descriptor);
+    rmSync(temporary, { force: true });
+    rmSync(lock, { force: true });
+  }
 }
 
 async function bindExistingWorkspace() {
@@ -185,7 +215,7 @@ async function bindExistingWorkspace() {
 const action = process.argv[2] === "--device-access" ? prepareDeviceAccess :
   process.argv[2] === "--bind-workspace" ? bindExistingWorkspace : prepare;
 action().catch((failure) => {
-  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|Use the private enrollment files|Complete application authorization|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|Could not verify|The NexusDock issuer|NexusDock returned|Bind the workspace in an offline|Verify every legacy conversation|Verify ownership of the legacy file|Resolve duplicate conversations|Mirror already has an account binding)/.test(failure.message)
+  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|Use the private enrollment files|Complete application authorization|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|The current device access page|Review the (existing device access page|submitted device authorization)|Could not verify|The NexusDock issuer|NexusDock returned|Bind the workspace in an offline|Verify every legacy conversation|Verify ownership of the legacy file|Resolve duplicate conversations|Mirror already has an account binding)/.test(failure.message)
     ? failure.message : "Unable to prepare enrollment";
   console.error(detail);
   process.exitCode = 1;
