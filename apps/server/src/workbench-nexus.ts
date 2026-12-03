@@ -13,7 +13,11 @@ const contextResult = z.object({
   }),
 });
 
-class NexusDockStatusError extends Error {}
+export type NexusTaskAuthorization = "device_access" | "connection";
+
+export class NexusDockStatusError extends Error {
+  constructor(message: string, readonly authorization?: NexusTaskAuthorization) { super(message); }
+}
 
 export interface NexusConnection {
   url: URL;
@@ -105,10 +109,10 @@ function requestError(data: unknown, message: unknown): NexusDockStatusError {
   const prefix = typeof message === "string" ? message.slice(0, 40).split(":", 1)[0] : undefined;
   const code = object(data).code ?? prefix;
   if (code === "MCP_STEP_UP_REQUIRED" || code === "MFA_ENROLLMENT_REQUIRED") {
-    return new NexusDockStatusError("NexusDock 连接需要在 NexusDock 中完成二次授权");
+    return new NexusDockStatusError("NexusDock 连接需要在 NexusDock 中完成二次授权", "connection");
   }
   if (code === "MCP_SCOPE_DENIED") {
-    return new NexusDockStatusError("NexusDock 当前连接缺少读取权限");
+    return new NexusDockStatusError("NexusDock 当前连接缺少读取权限", "device_access");
   }
   return new NexusDockStatusError("NexusDock 未返回设备状态");
 }
@@ -137,7 +141,7 @@ async function callNexusTool(config: NexusConnection, call: NexusTool, callerSig
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       if (response.status === 401 || response.status === 403) {
-        throw new NexusDockStatusError("NexusDock 拒绝当前连接的授权");
+        throw new NexusDockStatusError("NexusDock 拒绝当前连接的授权", "connection");
       }
       throw new NexusDockStatusError("NexusDock 请求失败");
     }

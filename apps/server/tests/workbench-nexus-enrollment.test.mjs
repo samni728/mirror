@@ -255,7 +255,7 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
       sessionBinding: nexusEnrollmentSessionBinding(), expiresAt: Date.now() - 1000 });
     write(join(root, "oauth-device-access.json"), { key: nonce, expiresAt: Date.now() + 60_000 });
     const calls = [];
-    let permitted = false;
+    let readStatus = "unavailable";
     t.mock.method(globalThis, "fetch", async (target, options) => {
       assert.equal(String(target), scopeUrl);
       assert.equal(options.headers.get("authorization"), "Bearer staged-access");
@@ -267,7 +267,9 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
       if (rpc.params.name === "authorize_connection") {
         return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent: { ok: true } } });
       }
-      if (!permitted) return Response.json({ jsonrpc: "2.0", id: rpc.id,
+      if (readStatus === "unavailable") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { isError: true, structuredContent: { code: "TEMPORARILY_UNAVAILABLE" } } });
+      if (readStatus === "denied") return Response.json({ jsonrpc: "2.0", id: rpc.id,
         result: { isError: true, structuredContent: { code: "MCP_SCOPE_DENIED" } } });
       return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent: { action: "get", task: {
         id: taskId, status: "active", phase: "execute", title: "Read without dispatch",
@@ -310,22 +312,33 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
       stop();
       stop = sync.startNexusTaskSync(() => accountId);
       await awaitCondition(() => calls.length === 2);
+      assert.ok((await official()).every((task) => !task.connectionAuthorization));
       assert.equal(sync.nexusBoardAuthorization(accountId), "verifying_device_access");
-      assert.deepEqual(sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects), []);
       stop();
-      permitted = true;
+      readStatus = "denied";
+      stop = sync.startNexusTaskSync(() => accountId);
+      await awaitCondition(() => sync.nexusBoardAuthorization(accountId) === "task_access_denied");
+      assert.equal(calls.length, 3);
+      assert.deepEqual(sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects), []);
+      const denied = await official();
+      assert.deepEqual(denied.filter((task) => task.connectionAuthorization).map((task) =>
+        [task.projectId, task.nodeId, task.taskId, task.connectionAuthorization]), [[project.id, nodeId, taskId, "device_access"]]);
+      assert.equal(denied.find((task) => task.projectId === project.id).available, false);
+      stop();
+      readStatus = "permitted";
       const foreign = sync.startNexusTaskSync(() => "workspace:different:owner");
-      assert.equal(calls.length, 2);
+      assert.equal(calls.length, 3);
       foreign();
       stop = sync.startNexusTaskSync(() => accountId);
       await awaitCondition(() => sync.nexusBoardAuthorization(accountId) === "ready");
       const [observed] = sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects);
-      assert.deepEqual(calls.slice(1), Array.from({ length: 2 }, () => ({
+      assert.deepEqual(calls.slice(1), Array.from({ length: 3 }, () => ({
         name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId },
       })));
       assert.equal(observed.taskId, taskId);
       assert.equal(observed.available, true);
       assert.equal(observed.officialProjectVerified, false);
+      assert.ok((await official()).every((task) => !task.connectionAuthorization));
       assert.deepEqual(sync.listLiveNexusTasks(accountId), []);
       write(staged, { ...config, targets: [{ ...config.targets[0], taskId: "tsk_1111111111111111" }] });
       assert.equal(sync.nexusBoardAuthorization(accountId), "device_authorization_required");

@@ -8,7 +8,7 @@ import {
   fingerprintValue, getSession, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
-import { parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask } from "./workbench-nexus.js";
+import { NexusDockStatusError, parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask, type NexusTaskAuthorization } from "./workbench-nexus.js";
 import { nexusOAuthReadiness, readNexusOAuthConnection } from "./workbench-nexus-oauth.js";
 
 const configLimit = 64 * 1024;
@@ -215,27 +215,38 @@ function connectionReady(config: TaskSyncConfig): boolean {
     nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) === "ready";
 }
 
+const readAuthorizations = new Map<string, NexusTaskAuthorization>();
+
+function taskReadKey(config: TaskSyncConfig, target: LiveNexusTaskStorageScope): string {
+  return `${config.accountId}/${config.configurationFingerprint}/${target.endpointFingerprint}/${target.projectId}/${target.nodeId}/${target.taskId}`;
+}
+
 export function pendingBoardTaskAuthorization(accountId: string) {
   const config = loadConfig(accountId);
   if (!config) return (stagedTaskConfig(accountId)?.config.targets ?? []).map(({ projectId, nodeId, taskId }) =>
     ({ projectId, nodeId, taskId, reason: "device_access" as const }));
-  if (config.credential.kind !== "oauth" ||
-      nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) !== "authorization_required") return [];
-  return config.targets.map(({ projectId, nodeId, taskId }) => ({ projectId, nodeId, taskId, reason: "connection" as const }));
+  const expired = config.credential.kind === "oauth" &&
+    nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) === "authorization_required";
+  return config.targets.flatMap((target) => {
+    const reason = expired ? "connection" : readAuthorizations.get(taskReadKey(config, target));
+    const { projectId, nodeId, taskId } = target;
+    return reason ? [{ projectId, nodeId, taskId, reason }] : [];
+  });
 }
 
 export function nexusBoardAuthorization(accountId: string) {
   if (accountId === "default") return "account_unverified";
   const config = loadConfig(accountId);
   if (!config) return stagedTaskConfig(accountId) ? "device_authorization_required" : "not_configured";
-  if (config.credential.kind === "static") return "configured";
-  const state = nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId);
-  if (config.deviceClientId && state === "ready") {
+  const state = config.credential.kind === "static" ? "configured" :
+    nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId);
+  if (state === "ready" || state === "configured") {
     const targets = matchingTargets(config);
-    if (targets.length !== config.targets.length || targets.some((target) => {
+    if (targets.some((target) => readAuthorizations.has(taskReadKey(config, target)))) return "task_access_denied";
+    if (config.deviceClientId && (targets.length !== config.targets.length || targets.some((target) => {
       const task = getStoredLiveNexusTask(accountId, target);
       return !task || !isFresh(task);
-    })) return "verifying_device_access";
+    }))) return "verifying_device_access";
   }
   return state;
 }
@@ -271,19 +282,21 @@ const activeReads = new Map<string, Promise<void>>();
 function targetIsCurrent(config: TaskSyncConfig, target: LiveNexusTaskStorageScope, accountKey: () => string): boolean {
   if (accountKey() !== config.accountId || !getWorkbenchProject(config.accountId, target.projectId)) return false;
   const current = loadConfig(config.accountId);
-  return Boolean(current && current.url.href === config.url.href &&
+  return Boolean(current && current.configurationFingerprint === config.configurationFingerprint &&
+    current.url.href === config.url.href &&
     current.credential.kind === config.credential.kind && current.credential.value === config.credential.value && current.targets.some((entry) =>
       entry.projectId === target.projectId && entry.nodeId === target.nodeId && entry.taskId === target.taskId &&
       entry.nexusProject === target.nexusProject && entry.endpointFingerprint === target.endpointFingerprint));
 }
 
 function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope, accountKey: () => string, signal?: AbortSignal) {
-  const key = `${config.accountId}/${target.endpointFingerprint}/${target.projectId}/${target.taskId}`;
+  const key = taskReadKey(config, target);
   const active = activeReads.get(key);
   if (active) return active;
   const pending = (async () => {
     if (signal?.aborted || !targetIsCurrent(config, target, accountKey)) return;
     let evidence: LiveNexusTaskEvidence | undefined;
+    let authorization: NexusTaskAuthorization | undefined;
     try {
       const connection = config.credential.kind === "oauth"
         ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId, config.deviceClientId)
@@ -291,10 +304,15 @@ function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope
       if (!targetIsCurrent(config, target, accountKey)) return;
       evidence = projectEvidence(await readOfficialNexusTask(connection, target.nodeId, target.taskId, signal), target);
     }
-    catch { /* Keep the last validated projection when NexusDock is unavailable. */ }
+    catch (error) {
+      if (error instanceof NexusDockStatusError) authorization = error.authorization;
+    }
     if (signal?.aborted || !targetIsCurrent(config, target, accountKey)) return;
     if (!evidence || !storeLiveNexusTask(config.accountId, target, evidence, sourceVersion(evidence.updatedAt))) {
       markLiveNexusTaskUnavailable(config.accountId, target);
+      if (authorization) readAuthorizations.set(key, authorization);
+    } else {
+      readAuthorizations.delete(key);
     }
   })().finally(() => activeReads.delete(key));
   activeReads.set(key, pending);
@@ -302,6 +320,10 @@ function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope
 }
 
 async function refresh(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[], accountKey: () => string, signal?: AbortSignal) {
+  if (readAuthorizations.size) {
+    const keys = new Set(config.targets.map((target) => taskReadKey(config, target)));
+    for (const key of readAuthorizations.keys()) if (!keys.has(key)) readAuthorizations.delete(key);
+  }
   for (let index = 0; index < targets.length && !signal?.aborted; index += 4) {
     await Promise.allSettled(targets.slice(index, index + 4).map((target) => refreshTarget(config, target, accountKey, signal)));
   }

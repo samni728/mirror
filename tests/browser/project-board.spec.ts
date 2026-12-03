@@ -59,7 +59,7 @@ test("filters the overview and opts available official tasks in together", async
     }
     if (url.pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, intervalSeconds: 3600, tasks: [] } });
     if (url.pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
-    if (url.pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [
+    if (url.pathname.endsWith("/official")) return route.fulfill({ json: { authorization: "task_access_denied", tasks: [
       { projectId: "project-a", taskId: "first", localTaskId: "plan-check", title: "检查前端", status: "active", phase: "execute", stepId: "check", stepStatus: "in_progress", completedSteps: 1, totalSteps: 2, review: "not_started",
         available: true, officialProjectVerified: true, enabled: saved.length > 0, threadId: "original-thread", updatedAt: checkpoint },
       { projectId: "project-a", taskId: "review", title: "等待验收", status: "active", phase: "final_review", completedSteps: 1, totalSteps: 2,
@@ -98,6 +98,7 @@ test("filters the overview and opts available official tasks in together", async
   await expect(page.getByText("完成发布")).toBeHidden();
   await page.getByRole("button", { name: "待授权 2" }).click();
   await expect(page.getByText("等待授权")).toBeVisible();
+  await expect(page.getByText("部分任务的 NexusDock 读取权限待核对", { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "任务列表" }).getByText("同步 Mac M2 任务", { exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "任务列表" }).getByText("设备待授权", { exact: true })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "自动跟进 同步 Mac M2 任务" })).toBeDisabled();

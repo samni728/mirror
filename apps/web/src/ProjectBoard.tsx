@@ -33,7 +33,7 @@ type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; thre
   available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
 type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
 type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
-type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" |
+type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" | "task_access_denied" |
   "pending" | "authorization_required" | "configured" | "ready";
 type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
 type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review";
@@ -516,6 +516,7 @@ const authorizationLabels: Partial<Record<NexusAuthorization, string>> = {
   not_configured: "实时连接待授权 · NexusDock 连接尚未设置",
   device_authorization_required: "实时连接待授权 · 等待指定设备的任务读取权限",
   verifying_device_access: "设备授权已提交 · 正在核实指定设备的正式任务",
+  task_access_denied: "部分任务的 NexusDock 读取权限待核对",
   authorization_required: "自动跟进已暂停 · NexusDock 需要重新授权",
   pending: "自动跟进等待 NexusDock 凭据更新",
 };
@@ -546,7 +547,14 @@ function canDelegate(task: OfficialTask, schedule?: FollowSnapshot): boolean {
 
 function followExplanation(task: OfficialTask, schedule?: FollowSnapshot, authorization?: NexusAuthorization): string | undefined {
   const hold = taskFollowHold(task);
-  if (hold === "evidence_unavailable" && authorization && authorizationLabels[authorization]) return authorizationLabels[authorization];
+  if (hold === "evidence_unavailable" && authorization) {
+    if (authorization !== "task_access_denied") {
+      if (authorizationLabels[authorization]) return authorizationLabels[authorization];
+    } else {
+      if (task.connectionAuthorization === "device_access") return "NexusDock 已拒绝读取此设备 · 请核对授权设备";
+      if (task.connectionAuthorization === "connection") return "NexusDock 已拒绝当前连接 · 请核对连接授权";
+    }
+  }
   if (hold) return taskFollowReasons[hold];
   if (schedule?.holdReason) return scheduleReasons[schedule.holdReason];
   if (schedule && !schedule.configured) return scheduleReasons.scheduler_unconfigured;
