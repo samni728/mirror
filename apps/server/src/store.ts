@@ -337,6 +337,56 @@ export function openAssetTicket(ticket: string, now = Date.now()): AssetTicket |
   } catch { return null; }
 }
 
+/** Attach proven legacy records while retaining the existing session and its enrollment binding. */
+export function bindVerifiedLegacyWorkspace(
+  owner: AuthenticatedWorkspaceOwner,
+  expectedBinding: string,
+  verifiedUpstreamIds: Iterable<string>,
+): string {
+  const accountId = `workspace:${owner.workspaceId}:${owner.ownerId}`;
+  const verified = new Set(verifiedUpstreamIds);
+  db.exec("BEGIN IMMEDIATE");
+  let attached = false;
+  try {
+    const session = getSession();
+    if (!session || fingerprintValue([session.deviceId, session.assetLinkGeneration ?? session.savedAt]) !== expectedBinding) {
+      throw projectConflict("The Mirror session changed during workspace verification");
+    }
+    const alreadyBound = session.accountId === accountId && session.workspaceOwner?.workspaceId === owner.workspaceId &&
+      session.workspaceOwner.ownerId === owner.ownerId;
+    if (!alreadyBound) {
+      if (session.accountId && session.accountId !== "default") throw projectConflict("Mirror already has an account binding");
+      const legacy = db.prepare("SELECT upstream_id AS id FROM conversations WHERE account_id='default'").all() as
+        Array<{ id: string | null }>;
+      if (legacy.some(({ id }) => !id || !verified.has(id))) {
+        throw projectConflict("Verify every legacy conversation before attaching this workspace");
+      }
+      if (db.prepare("SELECT 1 FROM files WHERE account_id='default' LIMIT 1").get()) {
+        throw projectConflict("Verify ownership of the legacy file records before attaching this workspace");
+      }
+      const duplicate = db.prepare(`
+        SELECT 1 FROM conversations prior JOIN conversations scoped ON scoped.upstream_id=prior.upstream_id
+        WHERE prior.account_id='default' AND scoped.account_id=? LIMIT 1`).get(accountId);
+      if (duplicate) throw projectConflict("Resolve duplicate conversations before attaching this workspace");
+      db.prepare(`
+        UPDATE openai_transcripts SET account_id=? WHERE account_id='default'
+        AND conversation_id IN (SELECT id FROM conversations WHERE account_id='default')`).run(accountId);
+      db.prepare("UPDATE conversations SET account_id=? WHERE account_id='default'").run(accountId);
+      db.prepare("UPDATE workbench_projects SET account_id=? WHERE account_id='default'").run(accountId);
+      const cursor = readSetting(syncCursorKey("default"));
+      if (cursor && !readSetting(syncCursorKey(accountId))) writeSetting(syncCursorKey(accountId), cursor);
+      writeSetting("session", encrypt(JSON.stringify({ ...session, accountId, workspaceOwner: owner })));
+      attached = true;
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  if (attached) changedSession();
+  return accountId;
+}
+
 /** Attach pre-account-key local data from earlier builds to the verified account. */
 export function claimDefaultAccountData(accountId: string): void {
   db.exec("BEGIN IMMEDIATE");

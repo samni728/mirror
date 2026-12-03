@@ -82,7 +82,7 @@ async function prepare() {
     workspaceAlreadyBound: current === verified }));
 }
 
-async function prepareDeviceAccess() {
+async function readApprovedInstance() {
   const enrollmentFile = process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE;
   if (!enrollmentFile || !process.env.MIRROR_DATA_DIR || !path.isAbsolute(enrollmentFile) ||
       !path.isAbsolute(process.env.MIRROR_DATA_DIR) || (statSync(path.dirname(enrollmentFile)).mode & 0o022)) {
@@ -105,6 +105,11 @@ async function prepareDeviceAccess() {
       nexusOAuthReadiness(path.join(directory, "oauth-session.json"), new URL("/mcp", issuer), original.accountId) === "authorization_required") {
     throw new Error("Complete application authorization for the current Mirror session first");
   }
+  return { directory, mirror, original, nexusDeviceAccessPath };
+}
+
+async function prepareDeviceAccess() {
+  const { directory, mirror, nexusDeviceAccessPath } = await readApprovedInstance();
   const key = randomBytes(32).toString("base64url");
   const expiresAt = Date.now() + 30 * 60_000;
   writeFileSync(path.join(directory, "oauth-device-access.json"), JSON.stringify({ key, expiresAt }) + "\n",
@@ -114,9 +119,73 @@ async function prepareDeviceAccess() {
   console.log(JSON.stringify({ deviceUrl: deviceUrl.href, expiresAt: new Date(expiresAt).toISOString() }));
 }
 
-const action = process.argv[2] === "--device-access" ? prepareDeviceAccess : prepare;
+async function bindExistingWorkspace() {
+  if (process.argv[3] !== "--offline") throw new Error("Bind the workspace in an offline Mirror data directory");
+  const { original } = await readApprovedInstance();
+  const [{ verifyRequiredEgress }, store, { ChatGptBackendClient }, { assertProjectMembership, requireNativeProject }] =
+    await Promise.all([
+      import("../apps/server/dist/egress.js"),
+      import("../apps/server/dist/store.js"),
+      import("../packages/protocol/dist/index.js"),
+      import("../apps/server/dist/workbench-project.js"),
+    ]);
+  const session = store.getSession();
+  if (!session?.cachedAccessToken || !session.cachedAccessTokenExpiresAt || session.cachedAccessTokenExpiresAt - Date.now() < 60_000) {
+    throw new Error("The current Mirror access session needs refreshing");
+  }
+  await verifyRequiredEgress();
+  const backend = new ChatGptBackendClient({ accessToken: session.cachedAccessToken, sessionToken: session.sessionToken,
+    deviceId: session.deviceId });
+  const signal = () => AbortSignal.timeout(20_000);
+  await backend.fetchMe(signal());
+  const owner = backend.authenticatedWorkspaceOwner;
+  if (!owner || original.accountId !== `workspace:${owner.workspaceId}:${owner.ownerId}` ||
+      !backend.confirmAccountOwner(owner.ownerId, owner.workspaceId)) {
+    throw new Error("Could not verify the approved ChatGPT workspace owner");
+  }
+  const existing = store.listConversations("default");
+  const remaining = new Set(existing.map(({ conversationId }) => conversationId));
+  if (remaining.has(null)) throw new Error("Verify every legacy conversation before attaching this workspace");
+  const verified = new Set();
+  const confirm = (id) => { remaining.delete(id); verified.add(id); };
+  const projects = store.getWorkbenchBoard("default").projects;
+  for (const project of projects) {
+    const projectId = project.upstreamProjectId;
+    if (!projectId) continue;
+    await requireNativeProject(backend, projectId, project.requireProjectOnlyMemory, signal());
+    for (const { upstreamConversationId } of project.threads) {
+      if (!upstreamConversationId) continue;
+      assertProjectMembership(await backend.fetchConversation(upstreamConversationId, signal()), projectId, upstreamConversationId);
+      confirm(upstreamConversationId);
+    }
+  }
+  for (const archived of [false, true]) {
+    let offset = 0;
+    while (remaining.size) {
+      const page = await backend.fetchConversations({ offset, limit: 100, archived }, signal());
+      if (page.items.length === 0) break;
+      for (const { id } of page.items) if (remaining.has(id)) confirm(id);
+      offset += page.items.length;
+      if (offset >= page.total) break;
+    }
+  }
+  for (const id of remaining) {
+    try {
+      const snapshot = await backend.fetchConversation(id, signal());
+      if ((snapshot.id === id || snapshot.conversation_id === id) && snapshot.mapping) confirm(id);
+    } catch {
+      throw new Error("Verify every legacy conversation before attaching this workspace");
+    }
+  }
+  const account = store.bindVerifiedLegacyWorkspace(owner, original.sessionBinding, verified);
+  if (account !== original.accountId) throw new Error("Could not verify the approved ChatGPT workspace owner");
+  console.log(JSON.stringify({ workspaceBound: true, verifiedLegacyConversations: existing.length, legacyProjects: projects.length }));
+}
+
+const action = process.argv[2] === "--device-access" ? prepareDeviceAccess :
+  process.argv[2] === "--bind-workspace" ? bindExistingWorkspace : prepare;
 action().catch((failure) => {
-  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|Use the private enrollment files|Complete application authorization|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|Could not verify|The NexusDock issuer|NexusDock returned)/.test(failure.message)
+  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|Use the private enrollment files|Complete application authorization|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|Could not verify|The NexusDock issuer|NexusDock returned|Bind the workspace in an offline|Verify every legacy conversation|Verify ownership of the legacy file|Resolve duplicate conversations|Mirror already has an account binding)/.test(failure.message)
     ? failure.message : "Unable to prepare enrollment";
   console.error(detail);
   process.exitCode = 1;

@@ -113,4 +113,43 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
       await app.close();
     }
   });
+
+  test("binds proven legacy history to the approved workspace and retains all local identities", async () => {
+    const store = await import("../dist/store.js");
+    saveVerifiedSession("legacy-8802-session", undefined, "original-device");
+    store.updateMintedToken("cached-access", Date.now() + 3600_000, null);
+    const before = store.getSession();
+    const binding = nexusEnrollmentSessionBinding();
+    const owner = { ownerId: "user-mirror-owner", workspaceId: "07aff353-8025-4fa5-a1af-c02346b97931" };
+    const accountId = `workspace:${owner.workspaceId}:${owner.ownerId}`;
+    const upstreamProjectId = "g-p-11111111111111111111111111111111";
+    const project = store.createWorkbenchProject("default", {
+      name: "Task", model: "auto", folder: "", instructions: "", memory: "", upstreamProjectId,
+    });
+    const thread = store.createWorkbenchThread("default", project.id, "Established shared Thread");
+    const localId = store.getWorkbenchThread("default", thread.id).conversationId;
+    const upstreamId = "d29d3a5a-cf92-424d-bed6-31e77cc8a113";
+    store.updateConversation({ ...store.getConversation(localId), conversationId: upstreamId, gizmoId: upstreamProjectId });
+    store.setWorkbenchVerifiedProject(localId, upstreamProjectId);
+    store.saveOpenAiTranscript(localId, "default", "established-transcript");
+    store.addMessage({
+      conversationId: localId, upstreamNodeId: "saved-task-message", role: "user",
+      content: "Saved task instructions", status: "completed", events: [],
+    });
+
+    assert.throws(() => store.bindVerifiedLegacyWorkspace(owner, binding, []), /legacy conversation/);
+    assert.deepEqual(store.getSession(), before);
+    assert.equal(store.findVerifiedWorkbenchThread("default", upstreamProjectId, upstreamId), localId);
+    assert.throws(() => store.bindVerifiedLegacyWorkspace(owner, "other-session", [upstreamId]), /session changed/i);
+
+    assert.equal(store.bindVerifiedLegacyWorkspace(owner, binding, [upstreamId]), accountId);
+    assert.deepEqual(store.getSession(), { ...before, accountId, workspaceOwner: owner });
+    assert.equal(nexusEnrollmentSessionBinding(), binding);
+    assert.equal(store.getWorkbenchBoard(accountId).projects.find((item) => item.id === project.id).threads[0].id, thread.id);
+    assert.equal(store.findVerifiedWorkbenchThread(accountId, upstreamProjectId, upstreamId), localId);
+    assert.equal(store.findConversationByTranscript(accountId, "established-transcript").id, localId);
+    assert.equal(store.findConversationByTranscript("default", "established-transcript"), null);
+    assert.deepEqual(store.listMessages(localId).map(({ content }) => content), ["Saved task instructions"]);
+    assert.equal(store.bindVerifiedLegacyWorkspace(owner, binding, [upstreamId]), accountId);
+  });
 });

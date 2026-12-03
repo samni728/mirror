@@ -9,20 +9,44 @@ import { getSession, updateMintedToken, getSessionRevision, assertSessionRevisio
 import { randomUUID } from "node:crypto";
 
 const REFRESH_BUFFER_MS = 60_000; // re-mint a bit before actual expiry, not right at the edge
+const WORKSPACE_PROOF_MS = 60_000;
 let refreshRevision = -1;
 let refreshInFlight: Promise<SessionCredentials> | null = null;
+let workspaceProof: {
+  accessToken: string;
+  owner: AuthenticatedWorkspaceOwner;
+  revision: number;
+  expiresAt: number;
+  verified: Promise<void>;
+} | undefined;
 
 async function verifyWorkspaceCredentials(
   credentials: SessionCredentials,
   owner: AuthenticatedWorkspaceOwner,
   revision: number,
 ): Promise<SessionCredentials> {
-  const client = new ChatGptBackendClient(credentials);
-  await client.fetchMe(AbortSignal.timeout(20_000));
-  assertSessionRevision(revision);
-  if (!client.confirmAccountOwner(owner.ownerId, owner.workspaceId)) {
-    throw Object.assign(new Error("The ChatGPT workspace account changed. Sign in again to use this workspace."), { statusCode: 409 });
+  const now = Date.now();
+  let proof = workspaceProof;
+  if (!proof || proof.revision !== revision || proof.expiresAt <= now || proof.accessToken !== credentials.accessToken ||
+      proof.owner.ownerId !== owner.ownerId || proof.owner.workspaceId !== owner.workspaceId) {
+    const verified = (async () => {
+      const client = new ChatGptBackendClient(credentials);
+      await client.fetchMe(AbortSignal.timeout(20_000));
+      assertSessionRevision(revision);
+      if (!client.confirmAccountOwner(owner.ownerId, owner.workspaceId)) {
+        throw Object.assign(new Error("The ChatGPT workspace account changed. Sign in again to use this workspace."), { statusCode: 409 });
+      }
+    })();
+    proof = { accessToken: credentials.accessToken, owner, revision, expiresAt: now + WORKSPACE_PROOF_MS, verified };
+    workspaceProof = proof;
   }
+  try {
+    await proof.verified;
+  } catch (error) {
+    if (workspaceProof === proof) workspaceProof = undefined;
+    throw error;
+  }
+  assertSessionRevision(revision);
   return { ...credentials, workspaceId: owner.workspaceId };
 }
 
