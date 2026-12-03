@@ -42,7 +42,7 @@ type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussio
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
-  updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null;
+  updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null; retryable?: boolean;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
@@ -497,7 +497,8 @@ const receiptStates: Record<string, string> = {
   uncertain: "回执待核实", not_dispatched: "本轮未调度", preflight_resumable: "发送前暂停",
 };
 
-function receiptLabel(receipt: FollowTask): string {
+function receiptLabel(receipt: FollowTask, scheduled = false): string {
+  if (receipt.state === "not_dispatched" && receipt.retryable && scheduled) return "本轮未发送 · 待下次巡检";
   if (receipt.state !== "completed") return receiptStates[receipt.state] ?? "回执待核实";
   if (!receipt.receipts.length) return "回合结束 · 任务回执待核对";
   return receipt.receipts.every((item) => item.action === "get") ? "已收到任务查询回执" : "已收到 NexusDock 工具回执";
@@ -915,7 +916,8 @@ export default function ProjectBoard() {
                 {evidence?.observedAt && !task?.available && <small className="pb-task-evidence">上次核实 · {new Date(evidence.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&
                   <small className="pb-task-evidence" role="status">{receiptNotice.message}</small>}
-                {evidence && <details className="pb-task-evidence"><summary>{receipt ? receiptLabel(receipt) : incoming ? "正式任务记录" : "调度记录"}</summary>
+                {evidence && <details className="pb-task-evidence"><summary>{receipt ?
+                  receiptLabel(receipt, task?.enabled && canDelegate(task, follow)) : incoming ? "正式任务记录" : "调度记录"}</summary>
                   <small>Task ID <code>{evidence.taskId}</code>{task?.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
                   {receipt && <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>}
                   {receipt?.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}

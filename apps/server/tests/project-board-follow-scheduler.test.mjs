@@ -164,4 +164,90 @@ test.describe("Mirror board follow scheduling", () => {
       assert.equal(withoutThread.json().tasks.length, 2);
     } finally { await app.close(); t.mock.timers.reset(); }
   });
+
+  for (const confirmed of [true, false]) {
+    test(`reconsiders a busy shared Thread only when the unsent batch is durable (${confirmed ? "confirmed" : "unconfirmed"})`, async (t) => {
+      const now = Date.parse("2026-12-03T14:00:00Z");
+      t.mock.timers.enable({ apis: ["setInterval", "Date"], now });
+      const account = "owner-retry-" + confirmed;
+      store.saveVerifiedSession("fixture-session", account);
+      const upstreamProject = "g-p-" + "e".repeat(32);
+      const upstreamConversation = "11111111-4444-4333-8444-555555555555";
+      const project = store.createWorkbenchProject(account, { name: "Task", model: "auto", folder: "",
+        instructions: "", memory: "", upstreamProjectId: upstreamProject });
+      const thread = store.createWorkbenchThread(account, project.id, "Existing shared Task Thread");
+      const { conversationId } = store.getWorkbenchThread(account, thread.id);
+      store.updateConversation({ ...store.getConversation(conversationId), conversationId: upstreamConversation, initialized: true });
+      store.setWorkbenchVerifiedProject(conversationId, upstreamProject);
+      const url = "https://nexus.example/mcp";
+      const targets = ["tsk_4370000000000001", "tsk_4370000000000002"].map((taskId, index) => ({
+        projectId: project.id, nodeId: `node_retry${index}`, taskId, nexusProject: "nexusdock",
+      }));
+      for (const target of targets) {
+        const scope = { ...target, endpointFingerprint: store.fingerprintValue(url) };
+        const observedAt = new Date(now).toISOString();
+        assert(store.storeLiveNexusTask(account, scope, {
+          title: target.taskId, status: "active", phase: "execute", stepId: "continue", stepStatus: "in_progress",
+          checkpointVersion: "same-checkpoint", checkpointAt: new Date(now - 61_000).toISOString(),
+          officialProjectVerified: true, completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started",
+          observedAt, updatedAt: observedAt,
+        }, "version-1"));
+        assert.equal(store.setLiveNexusTaskFollow(account, scope, true).enabled, true);
+      }
+      process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = path.join(data, "retry-nexus.json");
+      process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE = path.join(data, "retry-follow.json");
+      await writeFile(process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE,
+        JSON.stringify({ url, token: "fixture-token", accountId: account, targets }), { mode: 0o600 });
+      await writeFile(process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE,
+        JSON.stringify({ accountId: account, projectId: upstreamProject, conversationId: upstreamConversation, intervalSeconds: 60 }), { mode: 0o600 });
+      const attempted = [];
+      function start() {
+        const app = Fastify();
+        registerBoardFollowScheduler(app, (body, options) => {
+          const result = { receipt_id: body.idempotency_key, project_id: body.project_id, conversation_id: body.conversation_id };
+          if (body.status_only) return { ...result, state: "uncertain", reason: "outcome_unknown" };
+          assert.equal(options.stillEnabled(), true);
+          attempted.push(body);
+          if (attempted.length > 1) return { ...result, state: "uncertain", reason: "outcome_unknown" };
+          if (confirmed) {
+            const { idempotency_key, status_only, ...scope } = body;
+            assert(store.enterWorkbenchFollow(idempotency_key, store.fingerprintValue([account, scope])));
+            store.finishWorkbenchFollow(idempotency_key, { state: "not_dispatched", reason: "active_turn" });
+          }
+          return { ...result, state: "not_dispatched", reason: "active_turn" };
+        }, () => account);
+        return app;
+      }
+      let app = start();
+      try {
+        await app.ready();
+        t.mock.timers.tick(10_000);
+        assert.equal(attempted.length, 1);
+        const first = attempted[0];
+        const displayed = (await app.inject({ url: "/api/workbench/board/follow-status" })).json().tasks;
+        assert.equal(displayed.length, 2);
+        assert(displayed.every((task) => Boolean(task.retryable) === confirmed && task.batchId === first.idempotency_key));
+        await app.close();
+        app = start();
+        await app.ready();
+        t.mock.timers.tick(50_000);
+        assert.equal(attempted.length, 1);
+        t.mock.timers.tick(10_000);
+        assert.equal(attempted.length, confirmed ? 2 : 1);
+        if (confirmed) {
+          const retry = attempted[1];
+          assert.notEqual(retry.idempotency_key, first.idempotency_key);
+          assert.deepEqual({ ...retry, idempotency_key: first.idempotency_key }, first);
+          const status = (await app.inject({ url: "/api/workbench/board/follow-status" })).json();
+          assert.equal(status.holdReason, "receipt_review");
+          assert(status.tasks.every((task) => task.batchId === retry.idempotency_key));
+          t.mock.timers.tick(60_000);
+          assert.equal(attempted.length, 2);
+        }
+      } finally {
+        await app.close();
+        t.mock.timers.reset();
+      }
+    });
+  }
 });

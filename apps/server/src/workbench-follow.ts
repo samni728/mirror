@@ -109,6 +109,17 @@ export function hasFollowProofForEachTask(body: ScheduledFollowInput, proofs: Na
   return body.tasks.every((task) => verified.has(officialTaskKey(task)));
 }
 
+export function hasVerifiedUnsentFollow(body: ScheduledFollowInput): boolean {
+  const account = getSession()?.accountId;
+  if (!account) return false;
+  const scopeHash = fingerprintValue([account, canonicalFollowScope(body)]);
+  const state = getWorkbenchFollowReceipt(body.idempotency_key);
+  if (state?.scopeHash !== scopeHash || state.state !== "not_dispatched" ||
+    (state.reason !== "active_turn" && state.reason !== "preflight_rejected")) return false;
+  const evidence = readWorkbenchFollowRecovery(body.idempotency_key, scopeHash);
+  return evidence?.userMessageId === null && evidence.proofs.length === 0;
+}
+
 export async function recheckScheduledFollow(body: ScheduledFollowInput): Promise<boolean> {
   const account = getSession()?.accountId;
   if (!account) return false;
