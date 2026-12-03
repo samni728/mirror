@@ -49,7 +49,8 @@ type FollowTask = {
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
-  progress?: number | null; observedAt?: string };
+  progress?: number | null; observedAt?: string; followReason?: "receipt_review" | keyof typeof agentOutcomeLabels;
+  coordinationPath?: string | null };
 type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefReport | null };
@@ -595,8 +596,8 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnap
   return row.state === filter;
 }
 
-function DailyBrief({ snapshot, select, openQueue }: {
-  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string, projectId: string | null) => void;
+function DailyBrief({ snapshot, select, openQueue, embedded }: {
+  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string, projectId: string | null) => void; embedded: boolean;
 }) {
   const brief = snapshot.brief;
   const groups = brief ? [
@@ -613,13 +614,18 @@ function DailyBrief({ snapshot, select, openQueue }: {
       {!items.length && <p className="pb-meta">暂无</p>}
       <ul className="pb-task-list">{items.map((item) => {
         const approval = approvalLabel(item.status);
+        const followLabel = item.followReason === "receipt_review" ? "需要核对调度回执" :
+          item.followReason ? `Agent 回报 · ${agentOutcomeLabels[item.followReason]}` : undefined;
         return <li key={item.id}>
           {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
             <button type="button" className="pb-brief-link"
-              onClick={() => item.projectId && !approval ? select(item.projectId) : openQueue(item.status, item.projectId)}>{item.title}</button>}
+              onClick={() => item.followReason ? openQueue("follow", item.projectId) :
+                item.projectId && !approval ? select(item.projectId) : openQueue(item.status, item.projectId)}>{item.title}</button>}
           {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
           {approval && <span className="pb-state pb-review">{approval}</span>}
-          {(title === "进行中" || (title === "需要处理" && approval)) && <>
+          {followLabel && <span className="pb-state pb-review">{followLabel}</span>}
+          {item.coordinationPath && <a href={item.coordinationPath} target={embedded ? "_top" : undefined}>查看调度对话</a>}
+          {(title === "进行中" || (title === "需要处理" && (approval || followLabel))) && <>
             {item.progress != null && <small className="pb-meta">{item.progress}%</small>}
             {item.observedAt && <small className="pb-meta">上次核实 · {new Date(item.observedAt).toLocaleString()}</small>}
           </>}
@@ -829,9 +835,9 @@ export default function ProjectBoard() {
             value={lookup} onChange={(event) => { setLookup(event.target.value); setRowLimit(24); }} />
           {lookup && <button type="button" onClick={() => { setLookup(""); setRowLimit(24); }}>清除查找</button>}
         </div>
-        {brief?.configured && <DailyBrief snapshot={brief} select={select} openQueue={(status, projectId) => {
+        {brief?.configured && <DailyBrief snapshot={brief} select={select} embedded={embedded} openQueue={(status, projectId) => {
           select(projectId);
-          setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" ? "attention" :
+          setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" || status === "follow" ? "attention" :
             approvalLabel(status) ? "approval" : "unassigned");
         }} />}
         <div className="pb-counts pb-board-filters" data-has-inventory={inventorySources.length > 0} aria-label="任务汇总">

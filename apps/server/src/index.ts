@@ -557,12 +557,12 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
 }
 
 const runFollow = registerWorkbenchFollowRoute(app, followServiceToken);
-const { holdReason: boardScheduleHold, binding: boardFollowBinding } = registerBoardFollowScheduler(app, runFollow, accountKey);
+const { holdReason: boardScheduleHold, binding: boardFollowBinding, readFollowAttention } = registerBoardFollowScheduler(app, runFollow, accountKey);
 registerWorkbenchRoutes(app, accountKey, streamChat, boardFollowBinding);
 registerBoardGitHub(app, accountKey);
 registerBoardNexusEvidence(app, accountKey);
 registerNexusEnrollmentCallback(app);
-registerWorkbenchDailyBrief(app, accountKey);
+registerWorkbenchDailyBrief(app, accountKey, readFollowAttention);
 registerLocalAgentProfileRoutes(app, accountKey);
 registerLiveNexusBoard(app, accountKey, boardScheduleHold);
 let stopNexusSync: (() => void) | undefined;

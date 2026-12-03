@@ -61,6 +61,36 @@ test.describe("server / daily workbench brief", () => {
     }
   });
 
+  test("adds current Follow handoffs alongside official progress and protects formal task decisions", () => {
+    const at = "2026-12-03T18:00:00Z";
+    const zone = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+    });
+    const task = { projectId: "project-a", nodeId: "node-a", title: "Active Task", status: "active", phase: "execute",
+      totalSteps: 4, completedSteps: 2, review: "not_started", observedAt: at, updatedAt: at, available: true, threadId: "original-thread" };
+    const official = [
+      { ...task, taskId: "unknown", title: "Check existing executor" },
+      { ...task, taskId: "receipt", title: "Check incomplete receipt" },
+      { ...task, taskId: "permission", title: "Official approval", requiresApproval: true },
+      { ...task, taskId: "closed", title: "Verified completion", status: "completed", completedSteps: 4, review: "pass" },
+      { ...task, taskId: "unmatched", title: "Unmatched project" },
+    ];
+    const path = "/g/g-p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/c/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const follow = (taskId, reason, projectId = task.projectId) => ({ projectId, nodeId: task.nodeId, taskId, reason, coordinationPath: path });
+    const report = projectDailyBrief({ tasks: [] }, official, zone, new Date(at), [], [
+      follow("unknown", "executor_unknown"), follow("receipt", "receipt_review"),
+      follow("permission", "executor_unknown"), follow("closed", "receipt_review"), follow("unmatched", "executor_unknown", "other-project"),
+    ]);
+    assert.deepEqual(report.attention.map(({title, status, progress, threadId, followReason, coordinationPath}) =>
+      [title, status, progress, threadId, followReason, coordinationPath]), [
+      ["Check existing executor", "active", 50, "original-thread", "executor_unknown", path],
+      ["Check incomplete receipt", "active", 50, "original-thread", "receipt_review", path],
+      ["Official approval", "approval", 50, "original-thread", undefined, undefined],
+    ]);
+    assert.deepEqual(report.completed.map(({title}) => title), ["Verified completion"]);
+    assert.deepEqual(report.inProgress.map(({title}) => title), ["Unmatched project"]);
+  });
+
   test("records one snapshot at 10 local time and only serves it to the same account", async (t) => {
     const before = Date.parse("2026-12-03T17:59:00Z");
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now: before });

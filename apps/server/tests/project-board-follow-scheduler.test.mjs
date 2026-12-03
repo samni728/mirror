@@ -177,7 +177,7 @@ test.describe("Mirror board follow scheduling", () => {
     const app = Fastify();
     const sends = [];
     let durableResult;
-    registerBoardFollowScheduler(app, (body, options) => {
+    const { readFollowAttention } = registerBoardFollowScheduler(app, (body, options) => {
       const response = { state: "in_progress", receipt_id: body.idempotency_key, project_id: body.project_id, conversation_id: body.conversation_id };
       if (body.status_only) return durableResult ?? { ...response, state: "uncertain", reason: "outcome_unknown" };
       assert.equal(options.stillEnabled(), true);
@@ -209,11 +209,15 @@ test.describe("Mirror board follow scheduling", () => {
         payload: { batchId: body.idempotency_key } });
       assert.deepEqual((await recheck()).json(), { state: "uncertain", verified: false });
       assert.equal((await app.inject({ url: "/api/workbench/board/follow-status" })).json().holdReason, "receipt_review");
+      assert.deepEqual(readFollowAttention(account).map(({taskId, reason}) => [taskId, reason]).sort(),
+        targets.map(({taskId}) => [taskId, "receipt_review"]).sort());
+      assert.deepEqual(readFollowAttention("unrelated-account"), []);
       const { idempotency_key, status_only, ...scope } = body;
       const scopeHash = store.fingerprintValue([account, scope]);
       assert(store.enterWorkbenchFollow(idempotency_key, scopeHash));
       store.finishWorkbenchFollow(idempotency_key, { state: "completed", nexusToolVerified: true }, undefined, targets.map(({ taskId, nodeId }, index) => ({
         tool: "task_manage", taskId, nodeId, action: "get", callId: `call-${index}`, resultId: `result-${index}`,
+        report: { nexusProject: "nexusdock", outcome: index === 0 ? "executor_unknown" : "running" },
       })));
       durableResult = { ...response, state: "completed", nexus_tool_verified: true };
       assert.deepEqual((await recheck()).json(), { state: "completed", verified: true });
@@ -224,6 +228,7 @@ test.describe("Mirror board follow scheduling", () => {
       assert.equal(receipts.length, 2);
       assert.ok(receipts.every((task) => task.batchId === body.idempotency_key && task.state === "completed"));
       assert.deepEqual(receipts.map((task) => task.receipts[0].resultId).sort(), ["result-0", "result-1"]);
+      assert.deepEqual(readFollowAttention(account).map(({taskId, reason}) => [taskId, reason]), [[targets[0].taskId, "executor_unknown"]]);
       store.setWorkbenchVerifiedProject(conversationId, null);
       const withoutThread = await app.inject({ url: "/api/workbench/board/follow-status" });
       assert.equal(withoutThread.json().holdReason, "coordination_unverified");

@@ -19,6 +19,11 @@ const settingsSchema = z.object({
 }).strict();
 type Settings = z.infer<typeof settingsSchema>;
 export type BoardFollowBinding = Pick<Settings, "accountId" | "projectId" | "conversationId">;
+type ReportedOutcome = NonNullable<NativeReceipt["report"]>["outcome"];
+export type BoardFollowAttention = {
+  projectId: string; nodeId: string; taskId: string; coordinationPath: string | null;
+  reason: "receipt_review" | Exclude<ReportedOutcome, "running" | "no_change">;
+};
 const schedulerPollMs = 10_000;
 
 type Candidate = {
@@ -106,6 +111,7 @@ function openLedger(dataDir: string): DatabaseSync {
 
 export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string): {
   holdReason: (accountId: string) => BoardScheduleHold | undefined;
+  readFollowAttention: (accountId: string) => BoardFollowAttention[];
   binding?: BoardFollowBinding;
 } {
   const settings = loadSettings();
@@ -279,10 +285,8 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     }
   });
 
-  app.get("/api/workbench/board/follow-status", (_req, reply) => {
-    const account = accountKey();
-    reply.header("Cache-Control", "no-store");
-    if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
+  function readFollowTasks(account: string) {
+    if (closed || !db || !settings || settings.accountId !== account || getSession()?.accountId !== account) return [];
     const rows = db.prepare(`SELECT m.local_project_id AS projectId, m.node_id AS nodeId, m.task_id AS taskId,
       b.native_project_id AS nativeProjectId, b.conversation_id AS upstreamConversationId,
       m.step_id AS stepId, m.version AS checkpointVersion, m.receipts_json AS receiptsJson, b.id AS batchId, b.state, b.reason, b.updated_at AS updatedAt, b.request_json AS requestJson
@@ -297,7 +301,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     const retryableBatches = new Map<string, boolean>();
     const currentCheckpoints = new Map(listLiveNexusTasks(account).map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
     const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
-    const tasks = rows.flatMap(({ receiptsJson, nativeProjectId, upstreamConversationId, requestJson, checkpointVersion, ...row }) => {
+    return rows.flatMap(({ receiptsJson, nativeProjectId, upstreamConversationId, requestJson, checkpointVersion, ...row }) => {
       const key = `${row.projectId}/${row.nodeId}/${row.taskId}`;
       if (seen.has(key)) return [];
       seen.add(key);
@@ -316,12 +320,31 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
         receipts: proofs.map(({ report: _reported, ...proof }) => proof), ...(reportedOutcome && { reportedOutcome }),
         ...(retryableBatches.get(row.batchId) && { retryable: true }) }];
     });
+  }
+
+  function readFollowAttention(account: string): BoardFollowAttention[] {
+    return readFollowTasks(account).flatMap<BoardFollowAttention>(({ projectId, nodeId, taskId, coordinationPath, state, receipts, reportedOutcome }) => {
+      const scope = { projectId, nodeId, taskId, coordinationPath: coordinationPath ?? null };
+      if (state === "uncertain" || (state === "completed" && !receipts.length)) {
+        return [{ ...scope, reason: "receipt_review" }];
+      }
+      if (reportedOutcome && reportedOutcome !== "running" && reportedOutcome !== "no_change") {
+        return [{ ...scope, reason: reportedOutcome }];
+      }
+      return [];
+    });
+  }
+
+  app.get("/api/workbench/board/follow-status", (_req, reply) => {
+    const account = accountKey();
+    reply.header("Cache-Control", "no-store");
+    if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
     const hold = holdReason(account);
-    return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks,
+    return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks: readFollowTasks(account),
       ...(hold && { holdReason: hold }) };
   });
 
-  if (!db || !settings) return { holdReason };
+  if (!db || !settings) return { holdReason, readFollowAttention };
   app.addHook("onReady", async () => {
     timer = setInterval(() => { try { tick(); } catch { app.log.error("Mirror scheduled task follow failed"); } }, schedulerPollMs);
     timer.unref();
@@ -331,5 +354,5 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     clearInterval(timer);
     db.close();
   });
-  return { holdReason, binding: settings };
+  return { holdReason, readFollowAttention, binding: settings };
 }

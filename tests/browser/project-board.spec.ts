@@ -176,15 +176,27 @@ test("shows a current Agent handoff report without changing the official task pr
     coordinationPath: "https://chatgpt.com/g/g-p-example/c/shared-task-chat" };
   await page.route("**/api/workbench/board**", async (route) => {
     const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: true, timeZone: "America/Los_Angeles", brief: {
+      day: "2026-12-03", generatedAt: at, completed: [], inProgress: [], weekDue: [], overdue: [], attention: [{
+        id: "node-a/paused", projectId: task.projectId, title: "简报 · 核实执行器", status: "active", progress: 50,
+        followReason: "executor_unknown", coordinationPath: receipt.coordinationPath,
+      }],
+    } } });
     if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, tasks: [
       { ...receipt, reportedOutcome: "executor_unknown" }, { ...receipt, taskId: "working", reportedOutcome: "running" },
     ] } });
+    if (pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
     if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [task, { ...task, taskId: "working", title: "仍在运行" }] } });
     return route.fulfill({ json: { projects: [{ id: "project-a", name: "网站", threads: [] }], tasks: [], relations: [] } });
   });
   await page.goto("/mirror/project-board");
   await expect(page.getByText("Agent 回报 · 执行器仍在运行", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "待我处理 1" }).click();
+  await page.getByText("10:00 工作简报", { exact: true }).click();
+  const briefRow = page.getByRole("listitem").filter({ hasText: "简报 · 核实执行器" });
+  await expect(briefRow.getByText("Agent 回报 · 需要核实执行器", { exact: true })).toBeVisible();
+  await expect(briefRow.getByRole("link", { name: "查看调度对话" })).toHaveAttribute("href", receipt.coordinationPath);
+  await briefRow.getByRole("button", { name: "简报 · 核实执行器" }).click();
+  await expect(page.getByRole("button", { name: "待我处理 1" })).toHaveAttribute("aria-pressed", "true");
   const row = page.getByRole("region", { name: "任务列表" }).getByRole("listitem").filter({ hasText: "核实执行器" });
   await expect(row.getByText("Agent 回报 · 需要核实执行器", { exact: true })).toBeVisible();
   await expect(row.getByText("进行中", { exact: true })).toBeVisible();

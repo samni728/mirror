@@ -9,6 +9,7 @@ const directory = mkdtempSync(path.join(tmpdir(), "mirror-board-follow-chain-"))
 process.env.MIRROR_DATA_DIR = directory;
 process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = path.join(directory, "nexus.json");
 process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE = path.join(directory, "follow.json");
+process.env.MIRROR_BOARD_DAILY_TIMEZONE = "America/Los_Angeles";
 process.env.MIRROR_API_KEY = "board-chain-control-key";
 delete process.env.MIRROR_WORKBENCH_ONLY;
 const { buildApp } = await import("../dist/index.js");
@@ -42,7 +43,7 @@ async function waitFor(read, predicate) {
 
 test.describe("server / Mirror board automatic follow integration", () => {
   test("two selected tasks share a turn, repeat only verified observations, and complete through official review", async (t) => {
-    const now = Date.parse("2026-12-03T18:30:00Z");
+    const now = Date.parse("2026-12-03T17:59:40Z");
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
     store.saveVerifiedSession("fixture-session", account, "fixture-device");
     store.updateMintedToken("fixture-provider-access", now + 3_600_000, null);
@@ -192,9 +193,17 @@ test.describe("server / Mirror board automatic follow integration", () => {
 
       // The original checkpoint and its source version are unchanged on the next tick.
       await app.close();
+      t.mock.timers.setTime(now + 20_000);
       app = await buildApp();
       assert.ok((await readFollow()).tasks.every(({ reason }) => reason === "verified_read_only"));
       assert.deepEqual(outcomes(await readFollow()), outcomes(readback));
+      const morning = await waitFor(() => readBoard(app, "/daily-brief"), ({ brief }) => Boolean(brief));
+      assert.equal(morning.brief.generatedAt, "2026-12-03T18:00:00.000Z");
+      assert.deepEqual(morning.brief.attention.map(({ id, followReason, coordinationPath }) => [id, followReason, coordinationPath]), [
+        [`${second.nodeId}/${second.taskId}`, "executor_unknown", `/g/${upstreamProjectId}/c/${upstreamId}`],
+      ]);
+      assert.ok(morning.brief.inProgress.some(({ id }) => id === `${first.nodeId}/${first.taskId}`));
+      assert.equal(sent.length, 1);
       t.mock.timers.tick(60_000);
       const next = await waitFor(readFollow, ({ tasks }) => tasks.length === 2 &&
         tasks.every(({ state, batchId }) => state === "completed" && batchId !== readback.tasks[0].batchId));

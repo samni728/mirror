@@ -1,11 +1,13 @@
 import type { FastifyInstance } from "fastify";
+import type { BoardFollowAttention } from "./project-board-follow-scheduler.js";
 import { readBoardTaskEvidence } from "./project-board-nexus-evidence.js";
 import { getSession, getWorkbenchBoard, getWorkbenchDailyBrief, saveWorkbenchDailyBrief } from "./store.js";
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
 type TaskEvidence = Awaited<ReturnType<typeof readBoardTaskEvidence>>;
 type BriefItem = { id: string; projectId: string | null; title: string; threadId?: string | null; status: string;
-  dueDate?: string | null; progress?: number | null; observedAt?: string };
+  dueDate?: string | null; progress?: number | null; observedAt?: string;
+  followReason?: BoardFollowAttention["reason"]; coordinationPath?: string | null };
 type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; inProgress: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 
@@ -33,7 +35,7 @@ function validDate(value?: string): Date | undefined {
 }
 
 export function projectDailyBrief(board: Board, official: TaskEvidence["boardTasks"], clock: Intl.DateTimeFormat, now: Date,
-  unassigned: TaskEvidence["unassigned"] = []): DailyBrief {
+  unassigned: TaskEvidence["unassigned"] = [], follow: BoardFollowAttention[] = []): DailyBrief {
   const { day } = localDay(clock, now);
   const weekday = new Date(day + "T12:00:00Z").getUTCDay();
   const start = offsetDay(day, -((weekday + 6) % 7));
@@ -42,6 +44,7 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
   const inProgress: BriefItem[] = [];
   const attention: BriefItem[] = [];
   const due: BriefItem[] = [];
+  const handoffs = new Map(follow.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const linked = new Set(official.map(({ localTaskId }) => localTaskId));
   for (const { id, title, projectId, state: status, threadId, updatedAt, dueDate, progress } of board.tasks) {
     if (linked.has(id)) continue;
@@ -72,7 +75,11 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
       attention.push({ ...item, status: "review" });
     }
     else if (task.status === "blocked") attention.push(item);
-    else if (task.status === "active") inProgress.push(item);
+    else {
+      const handoff = handoffs.get(`${task.projectId}/${task.nodeId}/${task.taskId}`);
+      if (handoff) attention.push({ ...item, followReason: handoff.reason, coordinationPath: handoff.coordinationPath });
+      else if (task.status === "active") inProgress.push(item);
+    }
   }
   due.sort((a, b) => a.dueDate!.localeCompare(b.dueDate!));
   return { day, generatedAt: now.toISOString(), completed, inProgress, attention,
@@ -80,7 +87,8 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
     overdue: due.filter(({ dueDate }) => dueDate! < day) };
 }
 
-export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: () => string): void {
+export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: () => string,
+  readFollowAttention: (accountId: string) => BoardFollowAttention[] = () => []): void {
   const timeZone = process.env.MIRROR_BOARD_DAILY_TIMEZONE?.trim();
   let clock: Intl.DateTimeFormat | undefined;
   if (timeZone) {
@@ -103,8 +111,8 @@ export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: ()
     try {
       const board = getWorkbenchBoard(account);
       const { boardTasks, unassigned } = await readBoardTaskEvidence(account, board.projects, board.tasks);
-      if (closed || !getSession() || accountKey() !== account) return;
-      saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, boardTasks, clock, now, unassigned)));
+      if (closed || getSession()?.accountId !== account || accountKey() !== account) return;
+      saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, boardTasks, clock, now, unassigned, readFollowAttention(account))));
     } finally {
       running = false;
     }
