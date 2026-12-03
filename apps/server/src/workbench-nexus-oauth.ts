@@ -165,8 +165,9 @@ async function rotate(filename: string, url: URL, accountId: string, state: OAut
   }
 }
 
-export async function readNexusOAuthConnection(filename: string, url: URL, accountId: string): Promise<NexusConnection> {
+export async function readNexusOAuthConnection(filename: string, url: URL, accountId: string, expectedClientId?: string): Promise<NexusConnection> {
   const state = readSession(filename, url, accountId);
+  if (expectedClientId !== undefined && state.clientId !== expectedClientId) throw unauthorized();
   if (state.expiresAt > Date.now() + refreshAheadMs) return { url, token: state.accessToken };
   const key = JSON.stringify([filename, url.href, accountId]);
   let active = pending.get(key);

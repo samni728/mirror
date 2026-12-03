@@ -113,10 +113,11 @@ function requestError(data: unknown, message: unknown): NexusDockStatusError {
   return new NexusDockStatusError("NexusDock 未返回设备状态");
 }
 
-type NexusReadTool = { name: "agentdock_context"; arguments: Record<string, never> } |
+type NexusTool = { name: "agentdock_context"; arguments: Record<string, never> } |
+  { name: "authorize_connection"; arguments: { authorization_url: string } } |
   { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } };
 
-async function callNexusReadTool(config: NexusConnection, call: NexusReadTool, callerSignal?: AbortSignal) {
+async function callNexusTool(config: NexusConnection, call: NexusTool, callerSignal?: AbortSignal) {
   const headers = new Headers({
     accept: "application/json, text/event-stream",
     authorization: `Bearer ${config.token}`,
@@ -181,12 +182,17 @@ async function callNexusReadTool(config: NexusConnection, call: NexusReadTool, c
 export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes: Array<{ name: string; online: boolean }> }> {
   const config = connectionConfig();
   if (!config) throw new NexusDockStatusError("NexusDock 工作台连接未配置");
-  const parsed = contextResult.safeParse(await callNexusReadTool(config, { name: "agentdock_context", arguments: {} }));
+  const parsed = contextResult.safeParse(await callNexusTool(config, { name: "agentdock_context", arguments: {} }));
   if (!parsed.success) throw malformedResponse();
   return { checkedAt: new Date().toISOString(), nodes: parsed.data.structuredContent.nodes };
 }
 
 export async function readOfficialNexusTask(config: NexusConnection, nodeId: string, taskId: string, signal?: AbortSignal): Promise<unknown> {
-  const result = await callNexusReadTool(config, { name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId } }, signal);
+  const result = await callNexusTool(config, { name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId } }, signal);
   return result.structuredContent;
+}
+
+export async function redeemNexusDeviceAccess(config: NexusConnection, authorizationUrl: string): Promise<void> {
+  const result = await callNexusTool(config, { name: "authorize_connection", arguments: { authorization_url: authorizationUrl } });
+  if (object(result.structuredContent).ok !== true) throw malformedResponse();
 }

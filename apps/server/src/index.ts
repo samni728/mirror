@@ -4,7 +4,7 @@ import { registerConversionRoutes } from "./conversion-routes.js";
 import { registerWorkbenchRoutes } from "./workbench-routes.js";
 import { registerBoardGitHub } from "./project-board-github.js";
 import { registerBoardNexusEvidence } from "./project-board-nexus-evidence.js";
-import { nexusEnrollmentCallbackPath, registerNexusEnrollmentCallback } from "./workbench-nexus-enrollment.js";
+import { nexusDeviceAccessPath, nexusEnrollmentCallbackPath, registerNexusEnrollmentCallback } from "./workbench-nexus-enrollment.js";
 import { registerWorkbenchDailyBrief } from "./workbench-daily-brief.js";
 import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
 import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
@@ -162,6 +162,8 @@ app.addHook("onRequest", async (req, reply) => {
   // The cross-origin NexusDock redirect authenticates with its one-time state
   // and an unchanged Mirror session. Other browser routes still need a cookie.
   if (req.method === "GET" && req.url.split("?", 1)[0] === nexusEnrollmentCallbackPath) return;
+  // This exact operator route checks the staged key and the enrollment origin.
+  if (["GET", "POST"].includes(req.method) && req.url === nexusDeviceAccessPath) return;
   if (followServiceToken && tokenMatches(bearerToken(req.headers.authorization), [followServiceToken])) {
     return reply.code(401).send({ error: { message: "Invalid Mirror API credential", type: "authentication_error" } });
   }

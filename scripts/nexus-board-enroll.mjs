@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 function trustedOrigin(value) {
@@ -82,8 +82,41 @@ async function prepare() {
     workspaceAlreadyBound: current === verified }));
 }
 
-prepare().catch((failure) => {
-  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|Could not verify|The NexusDock issuer|NexusDock returned)/.test(failure.message)
+async function prepareDeviceAccess() {
+  const enrollmentFile = process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE;
+  if (!enrollmentFile || !process.env.MIRROR_DATA_DIR || !path.isAbsolute(enrollmentFile) ||
+      !path.isAbsolute(process.env.MIRROR_DATA_DIR) || (statSync(path.dirname(enrollmentFile)).mode & 0o022)) {
+    throw new Error("Use the private enrollment files of the active Mirror instance");
+  }
+  const stat = lstatSync(enrollmentFile);
+  if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || stat.size > 8192) {
+    throw new Error("Use the private enrollment files of the active Mirror instance");
+  }
+  const original = JSON.parse(readFileSync(enrollmentFile, "utf8"));
+  const [{ nexusEnrollmentSessionBinding, nexusEnrollmentCallbackPath, nexusDeviceAccessPath }, { nexusOAuthReadiness }] = await Promise.all([
+    import("../apps/server/dist/workbench-nexus-enrollment.js"),
+    import("../apps/server/dist/workbench-nexus-oauth.js"),
+  ]);
+  const mirror = trustedOrigin(new URL(original.redirectUri).origin);
+  const issuer = trustedOrigin(original.issuer);
+  const directory = path.dirname(enrollmentFile);
+  if (new URL(nexusEnrollmentCallbackPath, mirror).href !== original.redirectUri ||
+      nexusEnrollmentSessionBinding() !== original.sessionBinding ||
+      nexusOAuthReadiness(path.join(directory, "oauth-session.json"), new URL("/mcp", issuer), original.accountId) === "authorization_required") {
+    throw new Error("Complete application authorization for the current Mirror session first");
+  }
+  const key = randomBytes(32).toString("base64url");
+  const expiresAt = Date.now() + 30 * 60_000;
+  writeFileSync(path.join(directory, "oauth-device-access.json"), JSON.stringify({ key, expiresAt }) + "\n",
+    { flag: "wx", mode: 0o600, flush: true });
+  const deviceUrl = new URL(nexusDeviceAccessPath, mirror);
+  deviceUrl.hash = key;
+  console.log(JSON.stringify({ deviceUrl: deviceUrl.href, expiresAt: new Date(expiresAt).toISOString() }));
+}
+
+const action = process.argv[2] === "--device-access" ? prepareDeviceAccess : prepare;
+action().catch((failure) => {
+  const detail = failure instanceof Error && /^(Use an exact HTTPS origin|Use the private enrollment files|Complete application authorization|An existing enrollment|Mirror has no active|The current Mirror access session|The Mirror session changed|Could not verify|The NexusDock issuer|NexusDock returned)/.test(failure.message)
     ? failure.message : "Unable to prepare enrollment";
   console.error(detail);
   process.exitCode = 1;

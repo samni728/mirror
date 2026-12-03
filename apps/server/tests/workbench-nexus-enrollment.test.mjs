@@ -48,4 +48,69 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
       await app.close();
     }
   });
+
+  test("exchanges a device link only from the staged browser and the originally enrolled workspace", async (t) => {
+    const { fingerprintValue } = await import("../dist/store.js");
+    saveVerifiedSession("independent-device-test-session");
+    const state = "b".repeat(48);
+    const nonce = "k".repeat(43);
+    const deviceDir = mkdtempSync(join(dir, "device-"));
+    const stage = join(deviceDir, "oauth-request.json");
+    const tokenFile = join(deviceDir, "oauth-session.json");
+    const origin = "https://mirror.example:8802";
+    const accountId = "workspace:example:owner";
+    const priorStage = process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE;
+    process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE = stage;
+    t.after(() => { process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE = priorStage; });
+    writeFileSync(stage, JSON.stringify({ issuer: "https://nexus.example", clientId: "mirror-fixture",
+      state, verifier: "v".repeat(48), redirectUri: origin + nexusEnrollmentCallbackPath,
+      accountId, sessionBinding: nexusEnrollmentSessionBinding(), expiresAt: Date.now() - 1 }), { mode: 0o600 });
+    writeFileSync(stage + ".used-" + fingerprintValue(state), "", { mode: 0o600 });
+    const nonceFile = join(deviceDir, "oauth-device-access.json");
+    writeFileSync(nonceFile, JSON.stringify({ key: nonce, expiresAt: Date.now() + 60_000 }), { mode: 0o600 });
+    writeFileSync(tokenFile, JSON.stringify({ url: "https://nexus.example/mcp", accountId,
+      clientId: "mirror-fixture", accessToken: "fixture-access", refreshToken: "fixture-refresh",
+      expiresAt: Date.now() + 3600_000 }), { mode: 0o600 });
+
+    const scopedLink = "https://nexus.example/authorize#nxl_" + "c".repeat(43);
+    const actions = [];
+    t.mock.method(globalThis, "fetch", async (target, options) => {
+      assert.equal(String(target), "https://nexus.example/mcp");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.headers.get("authorization"), "Bearer fixture-access");
+      const payload = JSON.parse(options.body);
+      actions.push(payload.method);
+      if (payload.method === "initialize") return Response.json({ jsonrpc: "2.0", id: payload.id,
+        result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } });
+      if (payload.method === "notifications/initialized") return new Response(null, { status: 202 });
+      assert.deepEqual(payload.params, { name: "authorize_connection", arguments: { authorization_url: scopedLink } });
+      return Response.json({ jsonrpc: "2.0", id: payload.id,
+        result: { structuredContent: { ok: true, connection: { scoped: true } } } });
+    });
+    const app = Fastify();
+    registerNexusEnrollmentCallback(app);
+    const pathname = "/mirror/nexus-device-access";
+    const sameOrigin = { host: "mirror.example:8802", origin };
+    const send = (payload, headers = sameOrigin) => app.inject({
+      method: "POST", url: pathname, headers, payload,
+    });
+    try {
+      const page = await app.inject({ url: pathname, headers: { host: "mirror.example:8802" } });
+      assert.equal(page.statusCode, 200);
+      assert.match(page.headers["content-security-policy"], /frame-ancestors 'none'/);
+      assert.doesNotMatch(page.body, /fixture-access|fixture-refresh/);
+      assert.equal((await send({ key: nonce, authorizationUrl: scopedLink }, { ...sameOrigin, origin: "https://wrong.example" })).statusCode, 403);
+      assert.equal((await send({ key: "x".repeat(43), authorizationUrl: scopedLink })).statusCode, 403);
+      assert.equal((await send({ key: nonce, authorizationUrl: "https://wrong.example/authorize#nxl_" + "c".repeat(43) })).statusCode, 400);
+      assert.deepEqual(actions, []);
+      const result = await send({ key: nonce, authorizationUrl: scopedLink });
+      assert.equal(result.statusCode, 200, result.body);
+      assert.deepEqual(result.json(), { ok: true });
+      assert.doesNotMatch(result.body, /fixture-access|fixture-refresh|nexus\.example/);
+      assert.equal((await send({ key: nonce, authorizationUrl: scopedLink })).statusCode, 403);
+      assert.deepEqual(actions, ["initialize", "notifications/initialized", "tools/call"]);
+    } finally {
+      await app.close();
+    }
+  });
 });
