@@ -17,6 +17,13 @@ type Relation = { sourceId: string; targetId: string; kind: RelationKind; summar
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[] };
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
 type OfficialTask = { id: string; title: string; status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; completedSteps: number; totalSteps: number; review: string; observedAt: string };
+type LiveOfficialTask = Omit<OfficialTask, "id"> & { taskId: string; nodeId: string; stepId?: string; available: boolean; enabled: boolean; officialProjectVerified: boolean; };
+type LiveSnapshot = { configured: boolean; tasks: LiveOfficialTask[] };
+type ScheduledReceipt = { resultId: string; callId: string; action?: string };
+type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: Array<{
+  projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
+  updatedAt: string; receipts: ScheduledReceipt[];
+}> };
 
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
 const relationNames: Record<RelationKind, string> = { depends_on: "依赖", affects: "影响", related: "相关" };
@@ -164,17 +171,82 @@ function Repository({ project, reload, compact = false }: { project: Project; re
   </div>;
 }
 
-function OfficialEvidence({ projectId }: { projectId: string }) {
+function OfficialEvidence({ projectId, threads }: { projectId: string; threads: Thread[] }) {
   const [tasks, setTasks] = useState<OfficialTask[]>([]);
+  const [live, setLive] = useState<LiveSnapshot>();
+  const [follow, setFollow] = useState<FollowSnapshot>();
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState("");
+  const base = projectPath(projectId);
+
   useEffect(() => {
     const controller = new AbortController();
-    void boardRequest<{ tasks: OfficialTask[] }>(projectPath(projectId) + "/official", { signal: controller.signal })
+    const options = { signal: controller.signal };
+    void boardRequest<{ tasks: OfficialTask[] }>(base + "/official", options)
       .then((value) => { if (!controller.signal.aborted) setTasks(value.tasks); }).catch(() => undefined);
-    return () => controller.abort();
-  }, [projectId]);
+    let inFlight = false;
+    async function update() {
+      if (inFlight) return;
+      inFlight = true;
+      const [next, receipts] = await Promise.allSettled([
+        boardRequest<LiveSnapshot>(base + "/live", options),
+        boardRequest<FollowSnapshot>("/follow-status", options),
+      ]);
+      if (!controller.signal.aborted) {
+        if (next.status === "fulfilled") setLive(next.value);
+        if (receipts.status === "fulfilled") setFollow(receipts.value);
+      }
+      inFlight = false;
+    }
+    void update();
+    const interval = setInterval(() => void update(), 15_000);
+    return () => { clearInterval(interval); controller.abort(); };
+  }, [base]);
+
+  async function refresh() {
+    setPending("refresh"); setError("");
+    try { setLive(await boardRequest<LiveSnapshot>(base + "/live/refresh", { method: "POST" })); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : "同步失败"); }
+    finally { setPending(""); }
+  }
+
+  async function toggle(task: LiveOfficialTask, enabled: boolean) {
+    setPending(task.taskId); setError("");
+    try {
+      const saved = await boardRequest<LiveOfficialTask>(base + `/live/${encodeURIComponent(task.taskId)}`, change("PATCH", { enabled }));
+      setLive((previous) => previous ? { ...previous, tasks: previous.tasks.map((row) => row.taskId === saved.taskId && row.nodeId === saved.nodeId ? saved : row) } : previous);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "设置没有保存"); }
+    finally { setPending(""); }
+  }
+
   const status = { active: "进行中", completed: "已关闭", blocked: "阻塞", cancelled: "已取消", unknown: "未知" };
+  const receiptStates: Record<string, string> = { queued: "已排队", in_progress: "回合进行中", completed: "回合已返回", uncertain: "提交结果待核对", not_dispatched: "未发出请求", preflight_resumable: "发送前中止" };
+  if (live?.configured && live.tasks.length) {
+    const shared = threads.find((thread) => thread.upstreamConversationId === follow?.conversationId);
+    return <section className="pb-section"><div className="pb-row"><h3>NexusDock 官方任务</h3>
+      <button type="button" onClick={() => void refresh()} disabled={Boolean(pending)}>立即同步</button></div>
+      {follow?.configured && <p className="pb-meta">每 {Math.round((follow.intervalSeconds ?? 1_800) / 60)} 分钟最多发送一批。{shared && <a href={`/mirror/workbench?thread=${encodeURIComponent(shared.id)}`}>打开共享 Thread</a>}</p>}
+      <ul className="pb-task-list">{live.tasks.map((task) => {
+        const receipt = follow?.tasks.find((row) => row.projectId === projectId && row.taskId === task.taskId && row.nodeId === task.nodeId);
+        const canEnable = Boolean(follow?.configured && task.available && task.officialProjectVerified && task.status === "active");
+        return <li className="pb-live-task" key={`${task.nodeId}/${task.taskId}`}>
+          <div><strong>{task.title}</strong><small>{task.taskId}{task.stepId ? ` · ${task.stepId}` : ""}</small>
+            <small>{status[task.status] ?? "未知"} · {task.completedSteps}/{task.totalSteps} 步{task.review === "pass" && " · 已通过最终验收"}</small>
+            {task.observedAt && <small>{new Date(task.observedAt).toLocaleString()} 回读{!task.available && " · 当前同步不可用"}</small>}</div>
+          <label><input type="checkbox" checked={task.enabled} disabled={Boolean(pending) || (!task.enabled && !canEnable)} onChange={(event) => void toggle(task, event.target.checked)} />自动跟进</label>
+          {receipt && <details><summary>{receiptStates[receipt.state] ?? "待核对"} · 批次 {receipt.batchId.slice(0, 10)}</summary>
+            <p className="pb-meta">{new Date(receipt.updatedAt).toLocaleString()} · {receipt.stepId}</p>
+            {receipt.receipts.length ? <ul>{receipt.receipts.map((result) => <li key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · <code>{result.resultId}</code></li>)}</ul>
+              : <p className="pb-meta">本任务尚无可核实的独立工具回执。</p>}
+          </details>}
+        </li>;
+      })}</ul>
+      {error && <p className="pb-error" role="alert">{error}</p>}
+    </section>;
+  }
   if (!tasks.length) return null;
   return <section className="pb-section"><h3>NexusDock 官方任务</h3>
+    {live && !live.configured && <p className="pb-meta">实时连接待授权。以下是上次核实的任务记录。</p>}
     <ul className="pb-threads">{tasks.map((task) => <li key={task.id}>
       <strong>{task.title}</strong><span>{status[task.status]} · {task.completedSteps}/{task.totalSteps} 步{task.review === "pass" && " · 已通过最终验收"}</span>
       <small className="pb-meta">{new Date(task.observedAt).toLocaleString()} 回读</small>
@@ -252,7 +324,7 @@ function ProjectDetail({ project, snapshot, reload, select }: {
       {relationError && <p className="pb-error" role="alert">{relationError}</p>}
     </section>
     <section className="pb-section"><h3>GitHub 同步</h3><Repository key={project.id} project={project} reload={reload} /></section>
-    <OfficialEvidence projectId={project.id} />
+    <OfficialEvidence projectId={project.id} threads={snapshot.projects.flatMap((item) => item.threads)} />
   </article>;
 }
 

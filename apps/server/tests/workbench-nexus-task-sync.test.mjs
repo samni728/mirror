@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import Fastify from "fastify";
+
+const temp = mkdtempSync(path.join(tmpdir(), "mirror-live-task-sync-"));
+const file = path.join(temp, "nexus.json");
+process.env.MIRROR_DATA_DIR = path.join(temp, "db");
+delete process.env.MIRROR_WORKBENCH_ONLY;
+process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = file;
+const { createWorkbenchProject } = await import("../dist/store.js");
+const live = await import("../dist/workbench-nexus-task-sync.js");
+const account = "live-official-account";
+const project = createWorkbenchProject(account, { name: "Board", model: "auto", folder: "", instructions: "", memory: "" });
+const target = { projectId: project.id, nodeId: "node_fixture", taskId: "tsk_abcd0123abcd0123", nexusProject: "nexusdock" };
+const route = `/api/workbench/board/projects/${project.id}/live`;
+const config = { url: "https://fixture.nexus.example/mcp", token: "fixture_mcp_secret", accountId: account, targets: [target] };
+const upstreamAt = "2026-12-03T10:30:02.482638Z";
+const official = (patch = {}) => ({
+  id: target.taskId, project: target.nexusProject, title: "Verified migration", status: "active", phase: "execute", updated_at: upstreamAt,
+  steps: [{ id: "plan", phase: "execute", status: "completed" }, { id: "follow", phase: "execute", status: "in_progress" }],
+  events: [{ type: "checkpoint", summary: "raw official notes must stay private" }], ...patch,
+});
+
+function writeConfig(value = config) { writeFileSync(file, JSON.stringify(value), { mode: 0o600 }); }
+
+function installMcp(task, events = []) {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    assert.equal(String(url), config.url);
+    assert.equal(request.redirect, "error");
+    assert.equal(request.headers.get("authorization"), `Bearer ${config.token}`);
+    const rpc = JSON.parse(request.body);
+    events.push(rpc);
+    if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const result = rpc.method === "initialize" ? { protocolVersion: "2025-11-25", capabilities: { tools: {} } }
+      : { structuredContent: { action: "get", task: task() } };
+    if (rpc.method !== "initialize") assert.deepEqual(rpc.params, { name: "task_manage", arguments: { action: "get", node_id: target.nodeId, task_id: target.taskId } });
+    return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+  };
+  return () => { globalThis.fetch = saved; };
+}
+
+let currentAccount = account;
+const app = Fastify();
+live.registerLiveNexusBoard(app, () => currentAccount);
+test.after(async () => { await app.close(); rmSync(temp, { recursive: true, force: true }); });
+const get = async () => (await app.inject({ url: route })).json();
+const update = (enabled) => app.inject({ method: "PATCH", url: `${route}/${target.taskId}`, payload: { enabled } });
+
+async function waitFor(predicate) {
+  for (let i = 0; i < 100; i++) {
+    const snapshot = await get();
+    if (predicate(snapshot)) return snapshot;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("Timed out waiting for official task evidence");
+}
+
+test.describe("server / live Workbench Nexus task evidence", () => {
+  test("a private scoped configuration reads and stores only the official task projection", async () => {
+    writeConfig();
+    chmodSync(file, 0o644);
+    const off = await app.inject({ url: route });
+    assert.equal(off.statusCode, 200, off.body);
+    assert.deepEqual(off.json(), { source: "nexusdock_live", configured: false, tasks: [] });
+    chmodSync(file, 0o600);
+    writeConfig({ ...config, url: "http://fixture.nexus.example/mcp" });
+    assert.equal((await get()).configured, false);
+    writeConfig();
+    assert.deepEqual(await get(), { source: "nexusdock_live", configured: true, tasks: [] });
+
+    const requests = [];
+    const restore = installMcp(official, requests);
+    try {
+      const refreshed = await app.inject({ method: "POST", url: `${route}/refresh` });
+      assert.equal(refreshed.statusCode, 200, refreshed.body);
+      const task = refreshed.json().tasks[0];
+      assert.equal(task.enabled, false);
+      assert.equal(task.officialProjectVerified, true);
+      assert.equal(task.stepId, "follow");
+      assert.equal(task.stepStatus, "in_progress");
+      assert.equal(task.checkpointVersion, upstreamAt);
+      assert.equal(task.progress, 50);
+      assert.equal(task.review, "unknown");
+      const throttled = await app.inject({ method: "POST", url: `${route}/refresh` });
+      assert.equal(throttled.statusCode, 429);
+      assert.ok(Number(throttled.headers["retry-after"]) > 0);
+      assert.deepEqual(requests.map(({ method }) => method), ["initialize", "notifications/initialized", "tools/call"]);
+      assert.doesNotMatch(JSON.stringify(refreshed.json()), /notes must stay private|fixture_mcp_secret/);
+      assert.equal((await update(true)).json().enabled, true);
+      assert.equal(live.listLiveNexusTasks(account)[0].enabled, true);
+      writeConfig({ ...config, url: "https://different.nexus.example/mcp" });
+      assert.deepEqual((await get()).tasks, []);
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+      writeConfig();
+      currentAccount = "another-account";
+      assert.equal((await app.inject({ url: route })).statusCode, 404);
+      assert.equal((await update(false)).statusCode, 404);
+    } finally {
+      currentAccount = account;
+      restore();
+    }
+  });
+
+  test("a failed checkpoint refresh retains evidence and holds scheduling until an authoritative task returns", async () => {
+    let next = official({ id: "tsk_0000000000000000", title: "Wrong task" });
+    const restore = installMcp(() => next);
+    const poll = () => live.startNexusTaskSync(() => account);
+    try {
+      const stop = poll();
+      const stale = await waitFor(({ tasks }) => tasks[0]?.available === false);
+      stop();
+      assert.equal(stale.tasks[0].title, "Verified migration");
+      assert.equal(stale.tasks[0].enabled, true);
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+
+      next = official({ project: undefined, status: "completed", final_review: undefined, updated_at: "2026-12-03T10:30:04Z" });
+      const stopLegacy = poll();
+      const legacy = await waitFor(({ tasks }) => tasks[0]?.officialProjectVerified === false);
+      stopLegacy();
+      assert.notEqual(legacy.tasks[0].status, "completed");
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+      assert.equal((await update(false)).json().enabled, false);
+      assert.equal((await update(true)).statusCode, 409);
+
+      next = official({ status: "completed", phase: "closeout", updated_at: "2026-12-03T10:30:05Z", final_review: { status: "pass" },
+        steps: [{ id: "plan", status: "completed" }, { id: "follow", status: "completed" }] });
+      const stopComplete = poll();
+      const completed = await waitFor(({ tasks }) => tasks[0]?.status === "completed");
+      stopComplete();
+      assert.equal(completed.tasks[0].review, "pass");
+      assert.equal(completed.tasks[0].progress, 100);
+      assert.equal(completed.tasks[0].stepId, null);
+    } finally {
+      restore();
+    }
+  });
+});

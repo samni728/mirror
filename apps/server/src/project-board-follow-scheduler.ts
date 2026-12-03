@@ -1,0 +1,206 @@
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { findVerifiedWorkbenchThread, fingerprintValue, getSession } from "./store.js";
+import { listLiveNexusTasks } from "./workbench-nexus-task-sync.js";
+import type { NativeReceipt } from "./workbench-native.js";
+import type { FollowResult, OfficialTaskReference, ScheduledFollowInput, WorkbenchFollowRunner } from "./workbench-follow.js";
+import { nativeProjectId } from "./workbench-project.js";
+
+const settingsSchema = z.object({
+  accountId: z.string().min(1).max(250).refine((id) => id !== "default"),
+  projectId: z.string().regex(nativeProjectId),
+  conversationId: z.string().uuid(),
+  intervalSeconds: z.number().int().min(60).max(86_400).default(1_800),
+}).strict();
+type Settings = z.infer<typeof settingsSchema>;
+const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+const freshnessMs = 120_000;
+const schedulerPollMs = 10_000;
+
+type Candidate = {
+  projectId: string; nodeId: string; taskId: string; nexusProject: string;
+  title: string; status: string; phase: string; stepId: string | null; stepStatus: string | null;
+  checkpointVersion: string | null; enabled: boolean; observedAt: string;
+  officialProjectVerified: boolean;
+};
+type Selected = Candidate & { stepId: string; checkpointVersion: string };
+
+export function selectBoardFollowTasks(tasks: Candidate[], now: number, alreadyClaimed: (task: Selected) => boolean): Selected[] {
+  return tasks.flatMap((task) => {
+    const age = now - Date.parse(task.observedAt);
+    if (!task.enabled || !task.officialProjectVerified || task.status !== "active" || task.phase !== "execute" ||
+      task.stepStatus !== "in_progress" || !task.stepId || !task.checkpointVersion || !Number.isFinite(age) || age < -5_000 || age > freshnessMs ||
+      !/^[a-z][a-z0-9_-]{0,63}$/.test(task.nexusProject) || ![task.nodeId, task.taskId, task.stepId].every((id) => identifier.test(id))) return [];
+    const selected = { ...task, stepId: task.stepId, checkpointVersion: task.checkpointVersion };
+    return alreadyClaimed(selected) ? [] : [selected];
+  }).slice(0, 6);
+}
+
+function loadSettings(): Settings | undefined {
+  const file = process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE?.trim();
+  if (!file) return;
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const status = fstatSync(fd);
+    if (!status.isFile() || (status.mode & 0o7777) !== 0o600 || status.size > 4096) return;
+    const parsed = settingsSchema.safeParse(JSON.parse(readFileSync(fd, "utf8")));
+    return parsed.success ? parsed.data : undefined;
+  } catch { return; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+function officialTask(task: Selected): OfficialTaskReference {
+  return { nexus_project: task.nexusProject, node_id: task.nodeId, task_id: task.taskId, step_id: task.stepId };
+}
+
+function claimKey(accountId: string, task: Selected): string {
+  return fingerprintValue([accountId, task.nodeId, task.taskId, task.stepId, task.checkpointVersion]);
+}
+
+interface BatchRow {
+  id: string; request_json: string; state: string; updated_at: number;
+}
+
+function openLedger(dataDir: string): DatabaseSync {
+  const database = new DatabaseSync(path.join(dataDir, "board-follow.db"));
+  database.exec(`
+    PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS mirror_follow_batches (
+      id TEXT PRIMARY KEY, account_id TEXT NOT NULL, native_project_id TEXT NOT NULL,
+      conversation_id TEXT NOT NULL, request_json TEXT NOT NULL, state TEXT NOT NULL,
+      reason TEXT, native_verified INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS mirror_follow_batches_scope ON mirror_follow_batches(account_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS mirror_follow_members (
+      id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, local_project_id TEXT NOT NULL, node_id TEXT NOT NULL,
+      task_id TEXT NOT NULL, step_id TEXT NOT NULL, version TEXT NOT NULL, receipts_json TEXT NOT NULL DEFAULT '[]',
+      FOREIGN KEY(batch_id) REFERENCES mirror_follow_batches(id)
+    );
+    CREATE INDEX IF NOT EXISTS mirror_follow_members_batch ON mirror_follow_members(batch_id);
+  `);
+  return database;
+}
+
+export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string): void {
+  const settings = loadSettings();
+  const dataDir = process.env.MIRROR_DATA_DIR?.trim();
+  const db = settings && dataDir && path.isAbsolute(dataDir) ? openLedger(dataDir) : undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+
+  function save(batch: string, result: FollowResult, proofs: NativeReceipt[] = []): void {
+    if (!db || closed) return;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare(`UPDATE mirror_follow_batches SET state=?, reason=?, native_verified=?, updated_at=? WHERE id=?`)
+        .run(result.state, result.reason ?? null, typeof result.nexus_tool_verified === "boolean" ? Number(result.nexus_tool_verified) : null, Date.now(), batch);
+      for (const receipt of proofs) {
+        if (receipt.tool !== "task_manage" || !receipt.taskId || !receipt.nodeId) continue;
+        const member = db.prepare(`SELECT id, receipts_json FROM mirror_follow_members
+          WHERE batch_id=? AND node_id=? AND task_id=?`).get(batch, receipt.nodeId, receipt.taskId) as { id: string; receipts_json: string } | undefined;
+        if (!member) continue;
+        const previous = JSON.parse(member.receipts_json) as NativeReceipt[];
+        if (!previous.some((item) => item.resultId === receipt.resultId) && previous.length < 20) {
+          db.prepare("UPDATE mirror_follow_members SET receipts_json=? WHERE id=?").run(JSON.stringify([...previous, receipt]), member.id);
+        }
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function tick() {
+    if (closed || !db || !settings || accountKey() !== settings.accountId || getSession()?.accountId !== settings.accountId) return;
+    const ongoing = db.prepare(`SELECT id, request_json, state, updated_at FROM mirror_follow_batches
+      WHERE account_id=? AND state IN ('queued','in_progress','preflight_resumable','uncertain') ORDER BY created_at LIMIT 1`)
+      .get(settings.accountId) as BatchRow | undefined;
+    const now = Date.now();
+    if (ongoing) {
+      if (ongoing.state === "uncertain") return;
+      const input = JSON.parse(ongoing.request_json) as ScheduledFollowInput;
+      // A queued batch with no provider receipt may have been interrupted immediately before submission.
+      // Never resend a potentially accepted turn solely because a process restarted.
+      const result = runFollow({ ...input, status_only: true });
+      if (result.reason === "no_receipt" || result.state === "preflight_resumable") {
+        save(ongoing.id, { ...result, state: "not_dispatched", reason: "preflight_rejected" });
+      } else {
+        save(ongoing.id, result);
+      }
+      return;
+    }
+    if (!findVerifiedWorkbenchThread(settings.accountId, settings.projectId, settings.conversationId)) return;
+
+    db.exec("BEGIN IMMEDIATE");
+    let input: ScheduledFollowInput | undefined;
+    let selected: Selected[] = [];
+    try {
+      const latest = db.prepare(`SELECT MAX(created_at) AS started FROM mirror_follow_batches WHERE account_id=?`)
+        .get(settings.accountId) as { started: number | null };
+      if (latest.started === null || now - latest.started >= settings.intervalSeconds * 1_000) {
+        const claim = db.prepare("SELECT 1 FROM mirror_follow_members WHERE id=?");
+        selected = selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), now, (task) => Boolean(claim.get(claimKey(settings.accountId, task))));
+        if (selected.length) {
+          const idempotency_key = fingerprintValue([settings.accountId, settings.projectId, settings.conversationId, selected.map((task) => claimKey(settings.accountId, task)).sort()]);
+          input = { idempotency_key, project_id: settings.projectId, conversation_id: settings.conversationId, status_only: false, tasks: selected.map(officialTask) };
+          db.prepare(`INSERT INTO mirror_follow_batches (id,account_id,native_project_id,conversation_id,request_json,state,created_at,updated_at)
+            VALUES (?,?,?,?,?,'queued',?,?)`).run(idempotency_key, settings.accountId, settings.projectId, settings.conversationId, JSON.stringify(input), now, now);
+          const member = db.prepare(`INSERT INTO mirror_follow_members (id,batch_id,local_project_id,node_id,task_id,step_id,version) VALUES (?,?,?,?,?,?,?)`);
+          for (const task of selected) member.run(claimKey(settings.accountId, task), idempotency_key, task.projectId, task.nodeId, task.taskId, task.stepId, task.checkpointVersion);
+        }
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    if (!input) return;
+    const batch = input.idempotency_key;
+    const expected = selected.map((task) => claimKey(settings.accountId, task));
+    const stillEnabled = () => {
+      if (accountKey() !== settings.accountId) return false;
+      const current = new Set(selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), Date.now(), (task) => !expected.includes(claimKey(settings.accountId, task)))
+        .map((task) => claimKey(settings.accountId, task)));
+      return expected.every((claim) => current.has(claim));
+    };
+    const result = runFollow(input, { stillEnabled, onFinish: (result, receipts) => save(batch, result, receipts) });
+    save(batch, result);
+  }
+
+  app.get("/api/workbench/board/follow-status", (_req, reply) => {
+    const account = accountKey();
+    reply.header("Cache-Control", "no-store");
+    if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
+    const rows = db.prepare(`SELECT m.local_project_id AS projectId, m.node_id AS nodeId, m.task_id AS taskId,
+      m.step_id AS stepId, m.receipts_json AS receiptsJson, b.id AS batchId, b.state, b.reason, b.updated_at AS updatedAt
+      FROM mirror_follow_members m JOIN mirror_follow_batches b ON b.id=m.batch_id
+      WHERE b.account_id=? ORDER BY b.created_at DESC LIMIT 160`).all(account) as Array<{
+        projectId: string; nodeId: string; taskId: string; stepId: string; receiptsJson: string;
+        batchId: string; state: string; reason: string | null; updatedAt: number;
+      }>;
+    const seen = new Set<string>();
+    const tasks = rows.flatMap(({ receiptsJson, ...row }) => {
+      const key = `${row.projectId}/${row.nodeId}/${row.taskId}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ ...row, updatedAt: new Date(row.updatedAt).toISOString(), receipts: JSON.parse(receiptsJson) as NativeReceipt[] }];
+    });
+    return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks };
+  });
+
+  if (!db || !settings) return;
+  app.addHook("onReady", async () => {
+    timer = setInterval(() => { try { tick(); } catch { app.log.error("Mirror scheduled task follow failed"); } }, schedulerPollMs);
+    timer.unref();
+  });
+  app.addHook("onClose", async () => {
+    closed = true;
+    clearInterval(timer);
+    db.close();
+  });
+}

@@ -28,10 +28,13 @@ function isNativeReceiptTool(name: unknown): name is NativeReceiptTool {
   return name === "agentdock_context" || name === "task_manage";
 }
 
-interface NativeReceipt {
+export interface NativeReceipt {
   tool: NativeReceiptTool;
   callId: string;
   resultId: string;
+  taskId?: string;
+  nodeId?: string;
+  action?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -39,12 +42,24 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
-function toolPath(value: unknown): unknown {
+function toolPayload(value: unknown): Record<string, unknown> | undefined {
   try {
-    return record(typeof value === "string" ? JSON.parse(value) : value)?.path;
+    return record(typeof value === "string" ? JSON.parse(value) : value);
   } catch {
     return undefined;
   }
+}
+
+function officialReference(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(value) ? value : undefined;
+}
+
+function taskReference(value: unknown): Pick<NativeReceipt, "nodeId" | "taskId" | "action"> {
+  const args = record(value);
+  const nodeId = officialReference(args?.node_id);
+  const taskId = officialReference(args?.task_id);
+  const action = officialReference(args?.action);
+  return nodeId && taskId ? { nodeId, taskId, ...(action ? { action } : {}) } : {};
 }
 
 export interface WorkbenchNexusMessageNode {
@@ -57,7 +72,7 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
   if (record(nodes[0]?.message.author)?.role !== "user") return [];
 
   const receipts: NormalizedConversationEvent[] = [];
-  const calls = new Map<string, string[]>();
+  const calls = new Map<string, Array<Omit<NativeReceipt, "tool" | "resultId">>>();
   for (const { message, parent } of nodes) {
     if (typeof message.id !== "string" || !message.id || message.status !== "finished_successfully") continue;
     const author = record(message.author);
@@ -67,12 +82,14 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
 
     if (author?.role === "assistant" && message.recipient === toolBridge) {
       const code = record(message.content);
-      const path = toolPath(metadata?.connector_tool_payload) ??
-        (code?.content_type === "code" ? toolPath(code.text) : undefined);
+      const structured = toolPayload(metadata?.connector_tool_payload);
+      const textual = code?.content_type === "code" ? toolPayload(code.text) : undefined;
+      const path = structured?.path ?? textual?.path;
       if (typeof path !== "string" || !nexusReceiptResource.test(path)) continue;
       const key = turn + path.toLowerCase();
       const pending = calls.get(key) ?? [];
-      pending.push(message.id);
+      const ref = /\/task_manage$/i.test(path) ? taskReference(structured?.args ?? textual?.args) : {};
+      pending.push({ callId: message.id, ...ref });
       calls.set(key, pending);
     } else if (author?.role === "tool" && author.name === toolBridge) {
       const resource = record(metadata?.invoked_resource);
@@ -83,15 +100,16 @@ export function workbenchNexusReceipts(nodes: WorkbenchNexusMessageNode[]): Norm
       const tool = match[3];
       if (!isNativeReceiptTool(tool)) continue;
       const matching = [calls.get(turn + path), calls.get(turn + "/nexusdock/" + match[2])]
-        .flatMap((ids) => ids?.map((id) => ({ id, ids })) ?? []);
-      const call = matching.find(({ id }) => id === parent) ??
-        matching.find(({ id }) => id === metadata?.parent_id) ??
+        .flatMap((pending) => pending?.map((call) => ({ call, pending })) ?? []);
+      const matchCall = matching.find(({ call }) => call.callId === parent) ??
+        matching.find(({ call }) => call.callId === metadata?.parent_id) ??
         (matching.length === 1 ? matching[0] : undefined);
-      if (!call) continue;
-      call.ids.splice(call.ids.indexOf(call.id), 1);
+      if (!matchCall) continue;
+      const { call, pending } = matchCall;
+      pending.splice(pending.indexOf(call), 1);
       receipts.push({
         kind: "tool", name: tool, messageId: message.id, status: receiptStatus,
-        raw: { callId: call.id, resultId: message.id }, displayHidden: true,
+        raw: { ...call, resultId: message.id }, displayHidden: true,
       });
     }
   }
@@ -130,6 +148,9 @@ export function readWorkbenchNexusReceipts(events: NormalizedConversationEvent[]
     if (event.kind !== "tool" || !isNativeReceiptTool(event.name) || event.status !== receiptStatus) return [];
     const { callId, resultId } = event.raw;
     if (typeof callId !== "string" || typeof resultId !== "string") return [];
-    return [{ tool: event.name, callId, resultId }];
+    const ref = event.name === "task_manage" ? taskReference({
+      node_id: event.raw.nodeId, task_id: event.raw.taskId, action: event.raw.action,
+    }) : {};
+    return [{ tool: event.name, callId, resultId, ...ref }];
   });
 }

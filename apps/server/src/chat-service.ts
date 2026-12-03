@@ -1,4 +1,4 @@
-import { workbenchNexusTurnReceipts } from "./workbench-native.js";
+import { readWorkbenchNexusReceipts, workbenchNexusTurnReceipts } from "./workbench-native.js";
 import { assertProjectMembership, nativeConversationId, projectConflict, readNativeProject, requireNativeProject } from "./workbench-project.js";
 import { abortable, turnDeadline } from "./deadlines.js";
 import { randomUUID } from "node:crypto";
@@ -117,6 +117,7 @@ export async function runChat(
   result: SendMessageResult;
   storedAssistantMessageId: string;
   nexusToolVerified?: boolean;
+  nexusToolReceipts?: ReturnType<typeof readWorkbenchNexusReceipts>;
 }> {
   // Do not throwIfAborted() here, before the conversation/messages
   // exist: an already-aborted signal must still leave a real
@@ -331,6 +332,7 @@ export async function runChat(
     );
     committed = true;
     let nexusToolVerified = opts.useNexusDock ? false : undefined;
+    let nexusToolReceipts: ReturnType<typeof readWorkbenchNexusReceipts> | undefined;
     if (!transient && opts.useNexusDock && result.conversationId && result.messageId) {
       // Persist the completed turn before waiting for the optional proof.
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
@@ -340,6 +342,7 @@ export async function runChat(
         if (receipts.length) {
           updateMessage(assistant.id, result.text || fullText, result.status ?? "done", result.messageId, [...events, ...receipts]);
           nexusToolVerified = true;
+          nexusToolReceipts = readWorkbenchNexusReceipts(receipts);
         }
       }
     }
@@ -348,6 +351,7 @@ export async function runChat(
       result,
       storedAssistantMessageId: assistant.id,
       nexusToolVerified,
+      ...(nexusToolReceipts ? { nexusToolReceipts } : {}),
     };
     if (projectId) {
       for (const event of events) opts.onEvent?.(event);

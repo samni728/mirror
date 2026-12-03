@@ -50,6 +50,9 @@
 .pb-agenda time { color: #5c6a5f; font-size: 12px; white-space: nowrap; }
 .pb-app .pb-agenda li button { background: transparent; border: 0; text-align: left; flex: 1; }
 .pb-task-list li > div:first-child { flex: 1 1 100px; }
+.pb-task-list .pb-live-task { align-items: start; }
+.pb-live-task details { flex: 1 0 100%; }
+.pb-live-task li code { overflow-wrap: anywhere; }
 .pb-task-list li > div:first-child, .pb-detail > header > div:first-child { min-width: 0; }
 .pb-detail a, .pb-agenda button, .pb-region a { color: #235d43; }
 .pb-detail a.pb-primary { color: #fff; }

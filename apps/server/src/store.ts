@@ -601,6 +601,73 @@ export function deleteWorkbenchBoardRelation(accountId: string, sourceId: string
   return result.changes > 0 || Boolean(getWorkbenchProject(accountId, sourceId) && getWorkbenchProject(accountId, targetId));
 }
 
+export interface LiveNexusTaskScope {
+  projectId: string;
+  nodeId: string;
+  taskId: string;
+  nexusProject: string;
+}
+
+export interface LiveNexusTaskEvidence {
+  title: string;
+  status: "active" | "blocked" | "cancelled" | "completed" | "unknown";
+  phase: string;
+  stepId: string | null;
+  stepStatus: string | null;
+  checkpointVersion: string;
+  officialProjectVerified: boolean;
+  completedSteps: number;
+  totalSteps: number;
+  progress: number | null;
+  review: "not_started" | "pass" | "failed" | "unknown";
+  observedAt: string;
+  updatedAt: string;
+}
+
+export type LiveNexusTask = LiveNexusTaskScope & LiveNexusTaskEvidence & { enabled: boolean; available: boolean };
+export type LiveNexusTaskStorageScope = LiveNexusTaskScope & { endpointFingerprint: string };
+
+const liveNexusScopeWhere = `account_id = ? AND project_id = ? AND node_id = ? AND task_id = ? AND nexus_project = ?
+  AND endpoint_fingerprint = ?
+  AND EXISTS (SELECT 1 FROM workbench_projects p WHERE p.id = project_id AND p.account_id = workbench_live_nexus_tasks.account_id)`;
+
+function liveNexusScopeValues(accountId: string, scope: LiveNexusTaskStorageScope): [string, string, string, string, string, string] {
+  return [accountId, scope.projectId, scope.nodeId, scope.taskId, scope.nexusProject, scope.endpointFingerprint];
+}
+
+export function getStoredLiveNexusTask(accountId: string, scope: LiveNexusTaskStorageScope): LiveNexusTask | undefined {
+  const row = db.prepare(`SELECT enabled, available, evidence_json AS evidence FROM workbench_live_nexus_tasks WHERE ${liveNexusScopeWhere}`)
+    .get(...liveNexusScopeValues(accountId, scope)) as { enabled: number; available: number; evidence: string } | undefined;
+  if (!row) return;
+  const evidence = JSON.parse(row.evidence) as LiveNexusTaskEvidence;
+  return { projectId: scope.projectId, nodeId: scope.nodeId, taskId: scope.taskId, nexusProject: scope.nexusProject,
+    ...evidence, enabled: Boolean(row.enabled), available: Boolean(row.available) };
+}
+
+export function storeLiveNexusTask(accountId: string, scope: LiveNexusTaskStorageScope, evidence: LiveNexusTaskEvidence, version: string): boolean {
+  const result = db.prepare(`
+    INSERT INTO workbench_live_nexus_tasks (account_id, project_id, node_id, task_id, nexus_project, endpoint_fingerprint, evidence_json, evidence_version)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ? FROM workbench_projects p WHERE p.id = ? AND p.account_id = ?
+    ON CONFLICT (account_id, project_id, node_id, task_id, nexus_project, endpoint_fingerprint) DO UPDATE SET
+      evidence_json = excluded.evidence_json, evidence_version = excluded.evidence_version, available = 1
+    WHERE excluded.evidence_version >= workbench_live_nexus_tasks.evidence_version
+  `).run(...liveNexusScopeValues(accountId, scope), JSON.stringify(evidence), version, scope.projectId, accountId);
+  return result.changes > 0;
+}
+
+export function markLiveNexusTaskUnavailable(accountId: string, scope: LiveNexusTaskStorageScope): void {
+  db.prepare(`UPDATE workbench_live_nexus_tasks SET available = 0 WHERE ${liveNexusScopeWhere}`)
+    .run(...liveNexusScopeValues(accountId, scope));
+}
+
+export function setLiveNexusTaskFollow(accountId: string, scope: LiveNexusTaskStorageScope, enabled: boolean): LiveNexusTask | undefined {
+  const row = db.prepare(`
+    UPDATE workbench_live_nexus_tasks SET enabled = ? WHERE ${liveNexusScopeWhere}
+    AND (? = 0 OR (available = 1 AND json_extract(evidence_json, '$.officialProjectVerified') = 1))
+  `).run(Number(enabled), ...liveNexusScopeValues(accountId, scope), Number(enabled));
+  return row.changes > 0 ? getStoredLiveNexusTask(accountId, scope) : undefined;
+}
+
 export function setWorkbenchVerifiedProject(conversationId: string, projectId: string | null): void {
   db.prepare("UPDATE workbench_threads SET verified_project_id = ? WHERE conversation_id = ?")
     .run(projectId, conversationId);

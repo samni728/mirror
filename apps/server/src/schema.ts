@@ -145,6 +145,23 @@ const migrations = [
       END;
     `);
   },
+  function workbenchLiveNexusTasks(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_live_nexus_tasks (
+        account_id TEXT NOT NULL,
+        project_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        nexus_project TEXT NOT NULL,
+        endpoint_fingerprint TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        evidence_version TEXT NOT NULL,
+        available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+        PRIMARY KEY (account_id, project_id, node_id, task_id, nexus_project, endpoint_fingerprint)
+      );
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

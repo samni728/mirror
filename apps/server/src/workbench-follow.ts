@@ -8,7 +8,7 @@ import {
   enterWorkbenchFollow, findVerifiedWorkbenchThread, fingerprintValue, finishWorkbenchFollow, getSession,
   getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
 } from "./store.js";
-import { workbenchNexusPrompt } from "./workbench-native.js";
+import { workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
 import { nativeProjectId, projectConflict } from "./workbench-project.js";
 
 export const followResumePath = "/api/workbench/follows/resume";
@@ -54,7 +54,8 @@ export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undef
 }
 
 type ResumeBody = z.infer<typeof requestBody>;
-type OfficialTaskReference = z.infer<typeof taskReference>;
+export type ScheduledFollowInput = z.infer<typeof sharedFollow>;
+export type OfficialTaskReference = z.infer<typeof taskReference>;
 type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown";
 type State = "completed" | "in_progress" | "uncertain" | "not_dispatched" | "preflight_resumable";
 
@@ -99,9 +100,15 @@ function sharedFollowPrompt(tasks: OfficialTaskReference[]): string {
   ].join("\n");
 }
 
-export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?: string): void {
+export type FollowResult = ReturnType<typeof result> & { nexus_tool_verified?: boolean };
+type RunOptions = {
+  stillEnabled?: () => boolean;
+  onFinish?: (response: FollowResult, receipts: NativeReceipt[]) => void;
+};
+
+function createWorkbenchFollowRunner(logError: () => void) {
   const active = new Set<string>();
-  function readResult(body: ResumeBody, scopeHash: string, receipt?: WorkbenchFollowReceipt) {
+  function readResult(body: ResumeBody, scopeHash: string, receipt?: WorkbenchFollowReceipt): FollowResult {
     if (!receipt) return result(body, "not_dispatched", "no_receipt");
     if (receipt.scopeHash !== scopeHash) return result(body, "not_dispatched", "key_scope_mismatch");
     if (receipt.state === "entered") {
@@ -114,22 +121,7 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
       ? { ...response, nexus_tool_verified: receipt.nexusToolVerified } : response;
   }
 
-  app.post(followResumePath, {
-    bodyLimit: 4096,
-    preHandler: async (req, reply) => {
-      reply.header("Cache-Control", "no-store");
-      if (!serviceToken) return reply.code(404).send({ error: "follow_unavailable" });
-      if (req.headers.origin !== undefined || req.headers.cookie !== undefined || req.headers["sec-fetch-site"] !== undefined) {
-        return reply.code(403).send({ error: "browser_request_rejected" });
-      }
-      if (req.url !== followResumePath || !tokenMatches(bearerToken(req.headers.authorization), [serviceToken])) {
-        return reply.code(401).send({ error: "follow_auth_required" });
-      }
-    },
-  }, async (req, reply) => {
-    const parsed = requestBody.safeParse(req.body);
-    if (!parsed.success) return reply.code(400).send({ error: "invalid_request" });
-    const body = parsed.data;
+  return function runFollow(body: ResumeBody, options?: RunOptions): FollowResult {
     const { idempotency_key: key, status_only: statusOnly, ...scope } = body;
     const accountId = getSession()?.accountId;
     if (!accountId) return result(body, "not_dispatched", "scope_mismatch");
@@ -151,6 +143,7 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     }
     const conversationId = findVerifiedWorkbenchThread(accountId, body.project_id, body.conversation_id);
     if (!conversationId) return result(body, "not_dispatched", "scope_mismatch");
+    if (options?.stillEnabled && !options.stillEnabled()) return result(body, "not_dispatched", "preflight_rejected");
     if (prior && workbenchConversationBusy(conversationId)) return readResult(body, scopeHash, prior);
     const owner = randomUUID();
     if (!enterWorkbenchFollow(key, scopeHash, owner)) return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
@@ -166,19 +159,48 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
       conversationId, prompt, upstreamPrompt: workbenchNexusPrompt(prompt, true), useNexusDock: true,
       scheduledFollow: {
         projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: () => {
-          if (!markWorkbenchFollowDispatch(key, owner, accountId)) throw projectConflict("The Follow authorization changed before sending");
+          if ((options?.stillEnabled && !options.stillEnabled()) || !markWorkbenchFollowDispatch(key, owner, accountId)) {
+            throw projectConflict("The Follow authorization changed before sending");
+          }
           dispatched = true;
         },
       },
-    }).then(({ result: turn, nexusToolVerified }) => {
+    }).then(({ result: turn, nexusToolVerified, nexusToolReceipts }) => {
       finishWorkbenchFollow(key, turn.status === "finished_successfully" || turn.status === "done"
         ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
         : { state: "uncertain", reason: "outcome_unknown" }, owner);
-    }, () => finishWorkbenchFollow(key, dispatched
-      ? { state: "uncertain", reason: "outcome_unknown" }
-      : { state: "not_dispatched", reason: "preflight_rejected" }, owner))
-      .catch(() => req.log.error("Could not persist scheduled Follow outcome"))
+      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), nexusToolReceipts ?? []);
+    }, () => {
+      finishWorkbenchFollow(key, dispatched ? { state: "uncertain", reason: "outcome_unknown" }
+        : { state: "not_dispatched", reason: "preflight_rejected" }, owner);
+      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), []);
+    })
+      .catch(logError)
       .finally(() => active.delete(key));
     return result(body, "in_progress");
+  };
+}
+
+export type WorkbenchFollowRunner = ReturnType<typeof createWorkbenchFollowRunner>;
+
+export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?: string): WorkbenchFollowRunner {
+  const runFollow = createWorkbenchFollowRunner(() => app.log.error("Could not persist scheduled Follow outcome"));
+  app.post(followResumePath, {
+    bodyLimit: 4096,
+    preHandler: async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      if (!serviceToken) return reply.code(404).send({ error: "follow_unavailable" });
+      if (req.headers.origin !== undefined || req.headers.cookie !== undefined || req.headers["sec-fetch-site"] !== undefined) {
+        return reply.code(403).send({ error: "browser_request_rejected" });
+      }
+      if (req.url !== followResumePath || !tokenMatches(bearerToken(req.headers.authorization), [serviceToken])) {
+        return reply.code(401).send({ error: "follow_auth_required" });
+      }
+    },
+  }, async (req, reply) => {
+    const parsed = requestBody.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_request" });
+    return runFollow(parsed.data);
   });
+  return runFollow;
 }

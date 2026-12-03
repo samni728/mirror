@@ -15,15 +15,24 @@ const contextResult = z.object({
 
 class NexusDockStatusError extends Error {}
 
+export interface NexusConnection {
+  url: URL;
+  token: string;
+}
+
+export function parseNexusConnection(endpoint: string, token: string): NexusConnection | null {
+  if (!/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token) || token.length > 4096) return null;
+  if (endpoint.length > 2048 || /[?#\\\s]/.test(endpoint)) return null;
+  const url = URL.parse(endpoint);
+  if (!url || url.protocol !== "https:" || url.username || url.password) return null;
+  return { url, token };
+}
+
 function connectionConfig(): { url: URL; token: string } | null {
   if (process.env.MIRROR_WORKBENCH_ONLY !== "1") return null;
   const endpoint = process.env.MIRROR_NEXUSDOCK_MCP_URL?.trim() ?? "";
   const token = process.env.MIRROR_NEXUSDOCK_MCP_TOKEN?.trim() ?? "";
-  if (!/^[A-Za-z0-9._~+/-]+={0,2}$/.test(token) || token.length > 4096) return null;
-  if (/[?#\\\s]/.test(endpoint)) return null;
-  const url = URL.parse(endpoint);
-  if (!url || url.protocol !== "https:" || url.username || url.password) return null;
-  return { url, token };
+  return parseNexusConnection(endpoint, token);
 }
 
 export function workbenchNexusEnabled(): boolean {
@@ -99,15 +108,17 @@ function requestError(data: unknown, message: unknown): NexusDockStatusError {
   return new NexusDockStatusError("NexusDock 未返回设备状态");
 }
 
-export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes: Array<{ name: string; online: boolean }> }> {
-  const config = connectionConfig();
-  if (!config) throw new NexusDockStatusError("NexusDock 工作台连接未配置");
+type NexusReadTool = { name: "agentdock_context"; arguments: Record<string, never> } |
+  { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } };
+
+async function callNexusReadTool(config: NexusConnection, call: NexusReadTool, callerSignal?: AbortSignal) {
   const headers = new Headers({
     accept: "application/json, text/event-stream",
     authorization: `Bearer ${config.token}`,
     "content-type": "application/json",
   });
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
   const post = (message: Record<string, unknown>) => fetch(config.url, {
     method: "POST",
     headers,
@@ -149,17 +160,28 @@ export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes:
     void notice.body?.cancel().catch(() => {});
     if (notice.status !== 202) throw new NexusDockStatusError("NexusDock 无法建立 MCP 会话");
 
-    const { result } = await request(2, "tools/call", { name: "agentdock_context", arguments: {} });
+    const { result } = await request(2, "tools/call", call);
     if (result.isError) {
       const firstContent = Array.isArray(result.content) ? object(result.content[0]) : {};
       throw requestError(result.structuredContent, firstContent.text);
     }
-    const parsed = contextResult.safeParse(result);
-    if (!parsed.success) throw malformedResponse();
-    return { checkedAt: new Date().toISOString(), nodes: parsed.data.structuredContent.nodes };
+    return result;
   } catch (error) {
     if (error instanceof NexusDockStatusError) throw error;
     if (signal.aborted) throw new NexusDockStatusError("NexusDock 状态检查超时");
     throw new NexusDockStatusError("无法连接 NexusDock");
   }
+}
+
+export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes: Array<{ name: string; online: boolean }> }> {
+  const config = connectionConfig();
+  if (!config) throw new NexusDockStatusError("NexusDock 工作台连接未配置");
+  const parsed = contextResult.safeParse(await callNexusReadTool(config, { name: "agentdock_context", arguments: {} }));
+  if (!parsed.success) throw malformedResponse();
+  return { checkedAt: new Date().toISOString(), nodes: parsed.data.structuredContent.nodes };
+}
+
+export async function readOfficialNexusTask(config: NexusConnection, nodeId: string, taskId: string, signal?: AbortSignal): Promise<unknown> {
+  const result = await callNexusReadTool(config, { name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId } }, signal);
+  return result.structuredContent;
 }
