@@ -85,6 +85,8 @@ Set `MIRROR_BOARD_FOLLOW_CONFIG_FILE` to a separate `0600` file with `{ accountI
 
 Keep a single shared Thread in the native `Task` Project for scheduled follow. Each turn sends one explicit NexusDock App selection and a batch of official project, node, Task, and Step references. NexusDock resolves project context, Recall and Workflow under the permissions of the individual Task. Its checkpoints and Final Review determine which work remains. Mirror retains the Thread mapping, opt-ins and per-task receipts.
 
+After **同步 ChatGPT 消息** in the shared Thread, **原生查询回执** on a task row shows the latest saved App response matched to that exact node and Task ID. The link opens the source conversation. Synchronization can also fill in the node, Task, and action on an older receipt when the verified call and response IDs still match.
+
 **可交给 Agent** uses the same task evidence and checkpoint checks as the scheduler. A task row shows the current restriction when the evidence, project, or execution step needs verification, or when the shared Thread or a pending receipt pauses scheduling. An existing opt-in can still be turned off during a pause.
 
 Use **核对回执** when dispatch is uncertain or a finished turn is missing a task receipt. Mirror uses the original upstream user message ID to find that turn in the verified shared conversation. It lifts the hold only when each task has its own matched NexusDock tool response, or when the durable record confirms that no request was sent. The check does not start another turn. A task query receipt proves the query; official task completion still comes from NexusDock Final Review.

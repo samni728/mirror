@@ -378,4 +378,33 @@ test("finds a Task ID beyond the first page and jumps to a matching original con
   await page.getByRole("button", { name: "清除查找" }).click();
   await expect(page.getByRole("button", { name: "待我处理 31", exact: true })).toHaveAttribute("aria-pressed", "true");
 });
+
+test("shows a native query receipt on its matching task and links to the source conversation", async ({ page }) => {
+  const taskId = "tsk_1234567890abcdef";
+  const nodeId = "node_query_source";
+  const projectId = "query-project";
+  const path = "/g/g-p-012345678901234567890123456789ab/c/source-of-task-query";
+  const task = { taskId, projectId, status: "active", completedSteps: 1, totalSteps: 2, review: "unknown",
+    available: false, enabled: false, officialProjectVerified: false };
+  await page.route("**/api/workbench/board**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [
+      { ...task, nodeId, title: "已查询任务" }, { ...task, nodeId: "node_other", title: "另一设备的任务" },
+    ] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief"))
+      return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [] } });
+    return route.fulfill({ json: { projects: [{ id: projectId, name: "任务项目", threads: [] }], tasks: [], relations: [],
+      coordination: { threadId: "original-thread", title: "Task", nativePath: path, taskQueries: [
+        { nodeId, taskId, resultId: "original-response-1", recordedAt: "2026-12-03T20:00:00Z" },
+      ] } } });
+  });
+  await page.goto("/mirror/project-board");
+  const verified = page.getByRole("listitem").filter({ hasText: "已查询任务" });
+  await verified.getByText("原生查询回执", { exact: true }).click();
+  await expect(verified.getByText("original-response-1", { exact: true })).toBeVisible();
+  await expect(verified.getByRole("link", { name: "查看原查询对话" })).toHaveAttribute("href", path);
+  await expect(page.getByRole("listitem").filter({ hasText: "另一设备的任务" }).getByText("原生查询回执", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "可交给 Agent 0", exact: true })).toBeVisible();
+});
 });

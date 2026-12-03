@@ -702,6 +702,48 @@ test("sync saves only a paired NexusDock tool response on its original turn", as
   }
 });
 
+test("sync upgrades a verified legacy task receipt without importing a duplicate reply", async () => {
+  const account = "older-native-task-receipt";
+  useAccount(account);
+  const project = (await request("POST", "/projects", { name: "Task query history" })).json();
+  const thread = store.createWorkbenchThread(account, project.id, "Original query");
+  const { conversationId } = store.getWorkbenchThread(account, thread.id);
+  store.updateConversation({ ...store.getConversation(conversationId), conversationId: "task-query-original", currentNodeId: "answer" });
+  const marker = "workbench_nexus_verified";
+  store.addMessage({ conversationId, upstreamNodeId: "query", role: "user", status: "done", content: "Read the task", events: [] });
+  store.addMessage({ conversationId, upstreamNodeId: "answer", role: "assistant", status: "done", content: "Task read", events: [
+    { kind: "tool", name: "task_manage", status: marker, messageId: "result", raw: { callId: "call", resultId: "result" } },
+  ] });
+  const path = "/asdk_app_" + "a".repeat(32) + "/link_" + "b".repeat(32) + "/task_manage";
+  const args = { node_id: "node_task_source", task_id: "tsk_fedcba9876543210", action: "get" };
+  const turn_id = "native-query-turn";
+  const node = (id, parent, role, extra = {}) => ({ parent, message: { id, status: "finished_successfully", author: { role }, ...extra } });
+  const mapping = {
+    query: node("query", "root", "user", { content: { parts: ["Read the task"] } }),
+    call: node("call", "query", "assistant", { recipient: "api_tool.call_tool", metadata: { turn_id, connector_tool_payload: { path, args } } }),
+    result: node("result", "call", "tool", { author: { role: "tool", name: "api_tool.call_tool" },
+      metadata: { turn_id, invoked_resource: { app_name: "nexusdock", resource_uri: path } } }),
+    answer: node("answer", "result", "assistant", { recipient: "all", end_turn: true, content: { content_type: "text", parts: ["Task read"] } }),
+  };
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = (url, init) => new URL(String(url)).pathname.endsWith("/conversation/task-query-original")
+    ? Promise.resolve(Response.json({ current_node: "answer", mapping }))
+    : stubBackend(account)(url, init);
+  try {
+    const expected = [{ tool: "task_manage", callId: "call", resultId: "result", nodeId: args.node_id, taskId: args.task_id, action: "get" }];
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const synced = await request("POST", `/threads/${thread.id}/sync`);
+      assert.equal(synced.statusCode, 200, synced.body);
+      assert.equal(synced.json().imported, 0);
+      assert.deepEqual(synced.json().messages.map(({ content }) => content), ["Read the task", "Task read"]);
+      assert.deepEqual(synced.json().messages[1].nativeReceipts, expected);
+    }
+    assert.equal(store.getConversation(conversationId).currentNodeId, "answer");
+  } finally {
+    globalThis.fetch = fetchOriginal;
+  }
+});
+
 test("sync imports only finished native messages on the bound branch and advances its next parent", async () => {
   const account = "native-sync";
   useAccount(account);

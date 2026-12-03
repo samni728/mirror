@@ -15,8 +15,9 @@ type Project = {
   repository: string | null; branch: string; localCommit: string | null;
 };
 type Relation = { sourceId: string; targetId: string; kind: RelationKind; summary: string; updatedAt: string };
+type NativeTaskQuery = { nodeId: string; taskId: string; resultId: string; recordedAt: string };
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
-  coordination?: { threadId: string; title: string; nativePath: string } };
+  coordination?: { threadId: string; title: string; nativePath: string; taskQueries?: NativeTaskQuery[] } };
 type NativeConversation = { id: string; title: string; updatedAt: string; upstreamProjectId: string | null; nativePath: string };
 type ConversationMatch = { id: string; title: string; projectId?: string; href: string; native: boolean };
 type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; href: string } &
@@ -643,6 +644,7 @@ export default function ProjectBoard() {
   const tasks = snapshot?.tasks ?? [];
   const linkedPlans = new Set(official.map(({ localTaskId }) => localTaskId));
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
+  const nativeTaskQueries = new Map(snapshot?.coordination?.taskQueries?.map((item) => [`${item.nodeId}/${item.taskId}`, item]));
   const lastFollow = new Map(follow?.tasks.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const rows: BoardRow[] = ([
     ...official.map((task) => ({ id: task.nodeId ? `${task.nodeId}/${task.taskId}` : task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
@@ -869,6 +871,7 @@ export default function ProjectBoard() {
               const localTaskId = task?.localTaskId ?? (!evidence ? row.id : undefined);
               const rowProject = row.projectId ? projects.get(row.projectId) : undefined;
               const receipt = row.follow;
+              const nativeQuery = evidence ? nativeTaskQueries.get(`${task?.nodeId ?? incoming?.nodeId}/${evidence.taskId}`) : undefined;
               const receiptPath = receipt?.coordinationPath === undefined ? snapshot.coordination?.nativePath : receipt.coordinationPath;
               const showFollow = task && (task.status === "active" || task.enabled);
               const explanation = showFollow ? followExplanation(task, follow, authorization) : undefined;
@@ -916,6 +919,11 @@ export default function ProjectBoard() {
                 {evidence?.observedAt && !task?.available && <small className="pb-task-evidence">上次核实 · {new Date(evidence.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&
                   <small className="pb-task-evidence" role="status">{receiptNotice.message}</small>}
+                {nativeQuery && snapshot.coordination && !receipt?.receipts.some((result) => result.resultId === nativeQuery.resultId) &&
+                  <details className="pb-task-evidence"><summary>原生查询回执</summary>
+                    <small>工具响应 <code>{nativeQuery.resultId}</code> · 记录于 {new Date(nativeQuery.recordedAt).toLocaleString()}</small>
+                    <a href={snapshot.coordination.nativePath} target={embedded ? "_top" : undefined}>查看原查询对话</a>
+                  </details>}
                 {evidence && <details className="pb-task-evidence"><summary>{receipt ?
                   receiptLabel(receipt, task?.enabled && canDelegate(task, follow)) : incoming ? "正式任务记录" : "调度记录"}</summary>
                   <small>Task ID <code>{evidence.taskId}</code>{task?.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>

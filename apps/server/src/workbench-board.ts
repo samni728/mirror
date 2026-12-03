@@ -11,6 +11,7 @@ import {
   getWorkbenchBoard,
   getWorkbenchBoardTask,
   getWorkbenchProject,
+  readRecentTaskQueryReceipts,
   registerWorkbenchConversationTask,
   saveWorkbenchBoardRelation,
   saveWorkbenchBoardTask,
@@ -121,13 +122,19 @@ export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: (
     const links = board.projects.flatMap(({ name, upstreamProjectId, threads }) => {
       if (!upstreamProjectId || !nativeProjectId.test(upstreamProjectId) ||
         (configured ? configured.projectId !== upstreamProjectId : name !== "Task")) return [];
-      return threads.flatMap(({ id, title, upstreamConversationId }) =>
-        upstreamConversationId && nativeConversationId.test(upstreamConversationId) &&
-          (configured ? configured.conversationId === upstreamConversationId : !taskThreads.has(id)) &&
-          findVerifiedWorkbenchThread(account, upstreamProjectId, upstreamConversationId)
-          ? [{ threadId: id, title, nativePath: `${base}/g/${upstreamProjectId}/c/${upstreamConversationId}` }] : []);
+      return threads.flatMap(({ id, title, upstreamConversationId }) => {
+        if (!upstreamConversationId || !nativeConversationId.test(upstreamConversationId) ||
+          (configured ? configured.conversationId !== upstreamConversationId : taskThreads.has(id))) return [];
+        const conversationId = findVerifiedWorkbenchThread(account, upstreamProjectId, upstreamConversationId);
+        return conversationId
+          ? [{ threadId: id, title, nativePath: `${base}/g/${upstreamProjectId}/c/${upstreamConversationId}`, conversationId }]
+          : [];
+      });
     });
-    return links.length === 1 ? { ...board, coordination: links[0] } : board;
+    if (links.length !== 1) return board;
+    const { conversationId, ...link } = links[0];
+    const taskQueries = readRecentTaskQueryReceipts(conversationId);
+    return { ...board, coordination: { ...link, ...(taskQueries.length > 0 && { taskQueries }) } };
   });
 
   app.get(`${prefix}/recent-conversations`, async (_req, reply) => {

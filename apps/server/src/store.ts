@@ -1,5 +1,5 @@
 import { migrateDatabase } from "./schema.js";
-import { readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts,
+import { mergeVerifiedWorkbenchReceipts, readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts,
   type NativeReceipt, type WorkbenchNexusMessageNode } from "./workbench-native.js";
 import { projectConflict } from "./workbench-project.js";
 import { resolveDataDirectory } from "./storage-config.js";
@@ -1380,10 +1380,8 @@ function restoreWorkbenchReceipts(conversationId: string, snapshot: Record<strin
     if (item) {
       replies.delete(cursor);
       const { message, userId } = item;
-      const verified = new Set(readWorkbenchNexusReceipts(message.events).map(({ resultId }) => resultId));
-      const missing = workbenchNexusTurnReceipts(snapshot, cursor, userId)
-        .filter((event) => event.kind === "tool" && event.messageId && !verified.has(event.messageId));
-      if (missing.length) updateMessage(message.id, message.content, message.status, cursor, [...message.events, ...missing]);
+      const events = mergeVerifiedWorkbenchReceipts(message.events, workbenchNexusTurnReceipts(snapshot, cursor, userId));
+      if (events !== message.events) updateMessage(message.id, message.content, message.status, cursor, events);
     }
     const parent = remoteEntry(mapping[cursor])?.parent;
     cursor = typeof parent === "string" ? parent : "";
@@ -1776,6 +1774,26 @@ export function listMessages(conversationId: string): StoredMessage[] {
     attachments: JSON.parse(String(row.attachments_json)),
     createdAt: String(row.created_at),
   }));
+}
+
+export function readRecentTaskQueryReceipts(conversationId: string) {
+  const replies = db.prepare(`SELECT events_json AS eventsJson, created_at AS recordedAt FROM messages
+    WHERE conversation_id = ? AND role = 'assistant' AND upstream_node_id IS NOT NULL
+      AND status IN ('done', 'finished_successfully') AND events_json <> '[]'
+    ORDER BY created_at DESC, rowid DESC LIMIT 100`).all(conversationId) as Array<{ eventsJson: string; recordedAt: string }>;
+  const latest = new Map<string, { nodeId: string; taskId: string; resultId: string; recordedAt: string }>();
+  for (const reply of replies) {
+    let events: unknown;
+    try { events = JSON.parse(reply.eventsJson); }
+    catch { continue; }
+    if (!Array.isArray(events)) continue;
+    for (const { tool, action, nodeId, taskId, resultId } of readWorkbenchNexusReceipts(events).reverse()) {
+      if (tool !== "task_manage" || action !== "get" || !nodeId || !taskId) continue;
+      const key = `${nodeId}/${taskId}`;
+      if (!latest.has(key)) latest.set(key, { nodeId, taskId, resultId, recordedAt: reply.recordedAt });
+    }
+  }
+  return [...latest.values()];
 }
 
 export function saveFile(file: UploadedFile, accountId = "default"): void {

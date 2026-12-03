@@ -241,6 +241,38 @@ test.describe("server / native workbench board", () => {
     assert.equal((await request("GET", "/board")).json().coordination, undefined);
   });
 
+  test("projects only verified task queries from the account's existing coordination Thread", async () => {
+    const owner = "board-task-query-receipts-owner";
+    const upstreamProjectId = "g-p-" + "a".repeat(32);
+    const upstream = "bbaaaaaa-aaaa-4333-8444-555bbbbbcdef";
+    useAccount(owner);
+    const project = createWorkbenchProject(owner, { name: "Task", folder: "", model: "auto", instructions: "", memory: "", upstreamProjectId });
+    const thread = await createThread(project, "Existing shared thread");
+    const { conversationId } = getWorkbenchThread(owner, thread.id);
+    updateConversation({ ...getConversation(conversationId), conversationId: upstream });
+    setWorkbenchVerifiedProject(conversationId, upstreamProjectId);
+    const taskId = "tsk_1234567890abcdef";
+    const nodeId = "node_query_source";
+    const verified = (resultId, action = "get", sourceNode = nodeId) => ({
+      kind: "tool", name: "task_manage", status: "workbench_nexus_verified",
+      raw: { resultId, callId: "call-" + resultId, action, taskId, nodeId: sourceNode },
+    });
+    addMessage({ conversationId, role: "assistant", status: "done", upstreamNodeId: "older-reply", content: "Private reply", events: [verified("result-old")] });
+    const current = addMessage({ conversationId, role: "assistant", status: "done", upstreamNodeId: "newer-reply", content: "Private reply", events: [
+      verified("result-current"), verified("other-result", "get", "node_other_source"), verified("mutation-result", "checkpoint"),
+      { ...verified("unverified-result"), status: "done" },
+    ] });
+    addMessage({ conversationId, role: "assistant", status: "streaming", upstreamNodeId: null, content: "", events: [verified("draft-result")] });
+    const board = (await request("GET", "/board")).json();
+    assert.deepEqual(board.coordination.taskQueries, [
+      { nodeId: "node_other_source", taskId, resultId: "other-result", recordedAt: current.createdAt },
+      { nodeId, taskId, resultId: "result-current", recordedAt: current.createdAt },
+    ]);
+    assert.doesNotMatch(JSON.stringify(board.coordination), /Private reply|result-old|mutation-result|draft-result/);
+    useAccount("other-task-receipts-owner");
+    assert.equal((await request("GET", "/board")).json().coordination, undefined);
+  });
+
   test("a migrated legacy project and Thread receive only board defaults", () => {
     const db = new DatabaseSync(":memory:");
     try {

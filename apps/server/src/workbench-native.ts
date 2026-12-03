@@ -179,3 +179,29 @@ export function readWorkbenchNexusReceipts(events: NormalizedConversationEvent[]
     return [{ tool: event.name, callId, resultId, ...ref }];
   });
 }
+
+export function mergeVerifiedWorkbenchReceipts(
+  existing: NormalizedConversationEvent[], verified: NormalizedConversationEvent[],
+): NormalizedConversationEvent[] {
+  if (!verified.length) return existing;
+  const newReceipts = new Map(readWorkbenchNexusReceipts(verified).map((receipt) => [receipt.resultId, receipt]));
+  const savedIds = new Set<string>();
+  let enriched = false;
+  const result = existing.map((event) => {
+    if (event.kind !== "tool") return event;
+    const [saved] = readWorkbenchNexusReceipts([event]);
+    if (!saved) return event;
+    savedIds.add(saved.resultId);
+    const incoming = newReceipts.get(saved.resultId);
+    if (saved.tool !== "task_manage" || incoming?.tool !== saved.tool || incoming.callId !== saved.callId ||
+      !incoming.nodeId || !incoming.taskId) return event;
+    const fields = { nodeId: incoming.nodeId, taskId: incoming.taskId, ...(incoming.action && { action: incoming.action }) };
+    const pairs = Object.entries(fields);
+    if (pairs.some(([key, value]) => event.raw[key] !== undefined && event.raw[key] !== value) ||
+      pairs.every(([key]) => event.raw[key] !== undefined)) return event;
+    enriched = true;
+    return { ...event, raw: { ...event.raw, ...fields } };
+  });
+  const added = verified.filter((event) => event.kind === "tool" && event.messageId && !savedIds.has(event.messageId));
+  return enriched || added.length ? [...result, ...added] : existing;
+}
