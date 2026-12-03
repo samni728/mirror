@@ -77,6 +77,8 @@ Set `MIRROR_BOARD_FOLLOW_CONFIG_FILE` to a separate `0600` file with `{ accountI
 
 Keep a single shared Thread in the native `Task` Project for scheduled follow. Each turn sends one explicit NexusDock App selection and a batch of official project, node, Task, and Step references. NexusDock resolves project context, Recall and Workflow under the permissions of the individual Task. Its checkpoints and Final Review determine which work remains. Mirror retains the Thread mapping, opt-ins and per-task receipts.
 
+**可交给 Agent** uses the same task evidence and checkpoint checks as the scheduler. A task row shows the current restriction when the evidence, project, or execution step needs verification, or when the shared Thread or a pending receipt pauses scheduling. An existing opt-in can still be turned off during a pause.
+
 Keep using the verified `conversationId` while the conversation accepts new turns. If ChatGPT explicitly reports that the conversation reached its maximum length, reconcile the last submission and bind a verified replacement Thread in the same Project before changing the operator's `conversationId`. The next sweep selects outstanding checkpoints by their official IDs. Rotation is operator-managed in this version. Native ChatGPT Scheduled is a possible trigger after a real run has proved that it can use the NexusDock App with the intended Project and conversation. Choose one scheduler for the same group of Tasks.
 
 An existing ChatGPT App grant does not authorize Mirror's server credential. Use a separately approved NexusDock connection for the configured nodes. Raw connection secrets stay in server configuration. The older dedicated-only read and Follow endpoints retain their existing access rules.

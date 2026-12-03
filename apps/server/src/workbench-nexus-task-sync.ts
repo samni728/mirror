@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import { assessBoardFollowTask, type BoardScheduleHold } from "./board-follow-readiness.js";
 import {
   fingerprintValue, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
@@ -70,7 +71,7 @@ const officialTask = z.object({
   action: z.literal("get"),
   node_id: officialId.optional(),
   task: z.object({
-    id: taskId, node_id: officialId.optional(), project: projectName.optional(),
+    id: taskId, node_id: officialId.optional(), project: projectName.nullish(),
     title: z.string().max(200).transform((value) => value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim()).pipe(z.string().min(1)),
     status: z.enum(["active", "blocked", "cancelled", "completed"]), phase: taskPhase,
     updated_at: timestamp, steps: z.array(officialStep).max(200),
@@ -86,7 +87,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
   const parsed = officialTask.safeParse(value);
   if (!parsed.success) return;
   const { task, node_id: nodeId } = parsed.data;
-  if (task.id !== target.taskId || (target.nexusProject && task.project !== undefined && task.project !== target.nexusProject) ||
+  if (task.id !== target.taskId || (target.nexusProject && task.project != null && task.project !== target.nexusProject) ||
     (nodeId !== undefined && nodeId !== target.nodeId) || (task.node_id !== undefined && task.node_id !== target.nodeId)) return;
   const steps = new Map(task.steps.map((step) => [step.id, step]));
   if (steps.size !== task.steps.length) return;
@@ -167,7 +168,8 @@ export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeo
   return readObservations(config, targets).map((task) => {
     const link = links.get(`${task.projectId}/${task.taskId}`);
     const threadId = link?.threadId;
-    return { ...task, localTaskId: link?.localTaskId, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null };
+    return { ...task, localTaskId: link?.localTaskId, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null,
+      followBlockedBy: assessBoardFollowTask(task, Date.now(), true).hold };
   });
 }
 
@@ -246,7 +248,15 @@ function snapshot(config?: TaskSyncConfig, targets: LiveNexusTaskStorageScope[] 
   return { source: "nexusdock_live", configured: Boolean(config && targets.length), tasks: config ? readObservations(config, targets) : [] };
 }
 
-export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => string): void {
+const scheduleErrors: Record<BoardScheduleHold, string> = {
+  scheduler_unconfigured: "自动巡检尚未配置",
+  coordination_unverified: "共享 Task Thread 待核实",
+  receipt_review: "请先核对上一次调度回执",
+};
+
+export function registerLiveNexusBoard(
+  app: FastifyInstance, accountKey: () => string, scheduleHold: (accountId: string) => BoardScheduleHold | undefined,
+): void {
   const throttles = new Map<string, number>();
   app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, (request, reply) => {
     const selection = taskFollowSelection.parse(request.body);
@@ -254,15 +264,19 @@ export function registerLiveNexusBoard(app: FastifyInstance, accountKey: () => s
     const config = loadConfig(accountId);
     reply.header("Cache-Control", "no-store");
     if (!config) return reply.code(409).send({ error: "NexusDock 实时连接待授权" });
+    if (selection.enabled) {
+      const reason = scheduleHold(accountId);
+      if (reason) return reply.code(409).send({ error: scheduleErrors[reason], reason });
+    }
     const configured = matchingTargets(config);
     const targets: LiveNexusTaskStorageScope[] = [];
     for (const { projectId, taskId } of selection.tasks) {
       const target = configured.find((entry) => entry.projectId === projectId && entry.taskId === taskId);
       const task = target && getStoredLiveNexusTask(accountId, target);
       if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
-      if (selection.enabled && (!connectionReady(config) || !isFresh(task) || !task.officialProjectVerified || task.status !== "active" ||
-          task.phase !== "execute" || task.stepStatus !== "in_progress" || !task.stepId || task.requiresApproval)) {
-        return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
+      if (selection.enabled) {
+        const { hold } = assessBoardFollowTask({ ...task, available: connectionReady(config) && isFresh(task) }, Date.now(), true);
+        if (hold) return reply.code(409).send({ error: "该任务的实时状态或执行步骤需重新核实", reason: hold });
       }
       targets.push(target);
     }

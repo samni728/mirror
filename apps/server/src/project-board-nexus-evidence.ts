@@ -42,7 +42,8 @@ export async function readOfficialBoardTasks(accountId: string, projects: Board[
   const tasks = readLiveBoardTasks(accountId, projects);
   const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
   const historical = history.filter((item) => item.accountId === accountId && allowed.has(item.projectId)).flatMap(({ projectId, tasks }) =>
-    tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId, taskId, available: false, enabled: false, officialProjectVerified: false })));
+    tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId, taskId, available: false, enabled: false, officialProjectVerified: false,
+      followBlockedBy: "evidence_unavailable" as const })));
   const retained = new Map(historical.map((task) => [`${task.projectId}/${task.taskId}`, task]));
   const projected = [
     ...tasks.map((task) => {

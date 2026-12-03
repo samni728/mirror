@@ -45,8 +45,9 @@ function installMcp(task, events = []) {
 }
 
 let currentAccount = account;
+let schedulerHold;
 const app = Fastify();
-live.registerLiveNexusBoard(app, () => currentAccount);
+live.registerLiveNexusBoard(app, () => currentAccount, () => schedulerHold);
 registerBoardNexusEvidence(app, () => currentAccount);
 test.after(async () => { await app.close(); rmSync(temp, { recursive: true, force: true }); });
 const get = async () => (await app.inject({ url: route })).json();
@@ -65,13 +66,15 @@ test.describe("server / live Workbench Nexus task evidence", () => {
   test("a task without a NexusDock project can be freshly read under its configured node and task IDs", async () => {
     const { nexusProject, ...readOnlyTarget } = target;
     writeConfig({ ...config, targets: [readOnlyTarget] });
-    const restore = installMcp(() => official({ project: undefined, title: "Verified legacy task" }));
+    const restore = installMcp(() => official({ project: null, title: "Verified legacy task" }));
     const stop = live.startNexusTaskSync(() => account);
     try {
       assert.equal((await get()).configured, true);
       const state = await waitFor(({ tasks }) => tasks[0]?.available === true);
       assert.equal(state.tasks[0].title, "Verified legacy task");
       assert.equal(state.tasks[0].officialProjectVerified, false);
+      const overview = (await app.inject({ url: "/api/workbench/board/official" })).json();
+      assert.equal(overview.tasks[0].followBlockedBy, "project_unverified");
       assert.deepEqual(live.listLiveNexusTasks(account), []);
       assert.equal((await update(true)).statusCode, 409);
     } finally {
@@ -129,6 +132,16 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       assert.equal((await get()).tasks[0].enabled, true);
       assert.equal((await setSelection(false, [targetRef])).statusCode, 204);
       assert.equal((await get()).tasks[0].enabled, false);
+      schedulerHold = "coordination_unverified";
+      const blocked = await setSelection(true, [targetRef]);
+      assert.equal(blocked.statusCode, 409);
+      assert.equal(blocked.json().reason, "coordination_unverified");
+      assert.equal((await get()).tasks[0].enabled, false);
+      schedulerHold = undefined;
+      assert.equal((await setSelection(true, [targetRef])).statusCode, 204);
+      schedulerHold = "receipt_review";
+      assert.equal((await setSelection(false, [targetRef])).statusCode, 204);
+      schedulerHold = undefined;
       assert.equal((await setSelection(true, [targetRef])).statusCode, 204);
       writeConfig({ ...config, url: "https://different.nexus.example/mcp" });
       assert.deepEqual((await get()).tasks, []);
@@ -138,6 +151,7 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       assert.equal((await app.inject({ url: route })).statusCode, 404);
       assert.equal((await update(false)).statusCode, 404);
     } finally {
+      schedulerHold = undefined;
       currentAccount = account;
       restore();
     }

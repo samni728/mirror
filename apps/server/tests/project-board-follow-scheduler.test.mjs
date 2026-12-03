@@ -122,6 +122,10 @@ test.describe("Mirror board follow scheduling", () => {
       assert.equal(receipts.length, 2);
       assert.ok(receipts.every((task) => task.batchId === body.idempotency_key && task.state === "completed"));
       assert.deepEqual(receipts.map((task) => task.receipts[0].resultId).sort(), ["result-0", "result-1"]);
+      store.setWorkbenchVerifiedProject(conversationId, null);
+      const withoutThread = await app.inject({ url: "/api/workbench/board/follow-status" });
+      assert.equal(withoutThread.json().holdReason, "coordination_unverified");
+      assert.equal(withoutThread.json().tasks.length, 2);
     } finally { await app.close(); t.mock.timers.reset(); }
   });
 });

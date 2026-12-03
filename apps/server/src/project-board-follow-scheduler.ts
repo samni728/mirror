@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance } from "fastify";
+import { assessBoardFollowTask, type BoardScheduleHold } from "./board-follow-readiness.js";
 import { z } from "zod";
 import { findVerifiedWorkbenchThread, fingerprintValue, getSession } from "./store.js";
 import { listLiveNexusTasks } from "./workbench-nexus-task-sync.js";
@@ -16,8 +17,6 @@ const settingsSchema = z.object({
   intervalSeconds: z.number().int().min(60).max(86_400).default(3_600),
 }).strict();
 type Settings = z.infer<typeof settingsSchema>;
-const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
-const freshnessMs = 120_000;
 const schedulerPollMs = 10_000;
 
 type Candidate = {
@@ -30,15 +29,14 @@ type Selected = Candidate & { stepId: string; checkpointVersion: string };
 
 export function selectBoardFollowTasks(tasks: Candidate[], now: number, alreadyClaimed: (task: Selected) => boolean, stalledAfterMs = 0): Selected[] {
   return tasks.flatMap((task) => {
-    const age = now - Date.parse(task.observedAt);
-    if (!task.enabled || !task.officialProjectVerified || task.requiresApproval || task.status !== "active" || task.phase !== "execute" ||
-      task.stepStatus !== "in_progress" || !task.stepId || !task.checkpointVersion || !Number.isFinite(age) || age < -5_000 || age > freshnessMs ||
-      !/^[a-z][a-z0-9_-]{0,63}$/.test(task.nexusProject) || ![task.nodeId, task.taskId, task.stepId].every((id) => identifier.test(id))) return [];
+    if (!task.enabled) return [];
+    const assessed = assessBoardFollowTask(task, now, stalledAfterMs > 0);
+    if (assessed.hold) return [];
     if (stalledAfterMs) {
       const checkpointAge = now - Date.parse(task.checkpointAt ?? "");
       if (!Number.isFinite(checkpointAge) || checkpointAge < stalledAfterMs) return [];
     }
-    const selected = { ...task, stepId: task.stepId, checkpointVersion: task.checkpointVersion };
+    const selected = { ...task, stepId: assessed.stepId, checkpointVersion: assessed.checkpointVersion };
     return alreadyClaimed(selected) ? [] : [selected];
   }).slice(0, 6);
 }
@@ -89,12 +87,22 @@ function openLedger(dataDir: string): DatabaseSync {
   return database;
 }
 
-export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string): void {
+export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: WorkbenchFollowRunner, accountKey: () => string) {
   const settings = loadSettings();
   const dataDir = process.env.MIRROR_DATA_DIR?.trim();
   const db = settings && dataDir && path.isAbsolute(dataDir) ? openLedger(dataDir) : undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
+
+  function holdReason(accountId: string): BoardScheduleHold | undefined {
+    if (closed || !db || !settings || settings.accountId !== accountId || getSession()?.accountId !== accountId) {
+      return "scheduler_unconfigured";
+    }
+    if (!findVerifiedWorkbenchThread(accountId, settings.projectId, settings.conversationId)) return "coordination_unverified";
+    if (db.prepare("SELECT 1 FROM mirror_follow_batches WHERE account_id=? AND state='uncertain' LIMIT 1").get(accountId)) {
+      return "receipt_review";
+    }
+  }
 
   function save(batch: string, result: FollowResult, proofs: NativeReceipt[] = []): void {
     if (!db || closed) return;
@@ -138,7 +146,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
       }
       return;
     }
-    if (!findVerifiedWorkbenchThread(settings.accountId, settings.projectId, settings.conversationId)) return;
+    if (holdReason(settings.accountId)) return;
 
     db.exec("BEGIN IMMEDIATE");
     let input: ScheduledFollowInput | undefined;
@@ -194,10 +202,12 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
       seen.add(key);
       return [{ ...row, updatedAt: new Date(row.updatedAt).toISOString(), receipts: JSON.parse(receiptsJson) as NativeReceipt[] }];
     });
-    return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks };
+    const hold = holdReason(account);
+    return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks,
+      ...(hold && { holdReason: hold }) };
   });
 
-  if (!db || !settings) return;
+  if (!db || !settings) return holdReason;
   app.addHook("onReady", async () => {
     timer = setInterval(() => { try { tick(); } catch { app.log.error("Mirror scheduled task follow failed"); } }, schedulerPollMs);
     timer.unref();
@@ -207,4 +217,5 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     clearInterval(timer);
     db.close();
   });
+  return holdReason;
 }

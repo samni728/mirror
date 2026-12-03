@@ -26,8 +26,10 @@ type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title:
   status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepId?: string | null; stepStatus?: string | null;
   completedSteps: number; totalSteps: number;
   review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
-  available: boolean; enabled: boolean; officialProjectVerified: boolean; };
+  available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
 type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
+type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
+type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review";
 type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
   progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; follow?: FollowTask;
   updatedAt?: string; discussionPending?: boolean };
@@ -37,7 +39,7 @@ type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[];
 };
-type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
+type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null;
   progress?: number | null; observedAt?: string };
 type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
@@ -367,22 +369,49 @@ const authorizationLabels: Partial<Record<NexusAuthorization, string>> = {
   authorization_required: "自动跟进已暂停 · NexusDock 需要重新授权",
   pending: "自动跟进等待 NexusDock 凭据更新",
 };
+const taskFollowReasons: Record<TaskFollowHold, string> = {
+  approval_required: "等待任务审批",
+  evidence_unavailable: "等待核实 NexusDock 实时状态",
+  project_unverified: "NexusDock 项目关联待核实",
+  checkpoint_unavailable: "可继续的执行步骤待核实",
+};
+const scheduleReasons: Record<ScheduleHold, string> = {
+  scheduler_unconfigured: "自动巡检待配置",
+  coordination_unverified: "共享 Task Thread 待核实",
+  receipt_review: "等待核对上一次调度回执",
+};
 
-function canDelegate(task: OfficialTask, configured: boolean | undefined): boolean {
-  return Boolean(configured && task.available && task.officialProjectVerified && !task.requiresApproval && task.status === "active" &&
-    task.phase === "execute" && task.stepStatus === "in_progress" && task.stepId);
+function taskFollowHold(task: OfficialTask): TaskFollowHold | null {
+  if (task.requiresApproval) return "approval_required";
+  if (!task.available) return "evidence_unavailable";
+  if (task.followBlockedBy !== undefined) return task.followBlockedBy;
+  if (!task.officialProjectVerified) return "project_unverified";
+  return task.status === "active" && task.phase === "execute" && task.stepStatus === "in_progress" && task.stepId
+    ? null : "checkpoint_unavailable";
+}
+
+function canDelegate(task: OfficialTask, schedule?: FollowSnapshot): boolean {
+  return Boolean(schedule?.configured && !schedule.holdReason && !taskFollowHold(task));
+}
+
+function followExplanation(task: OfficialTask, schedule?: FollowSnapshot, authorization?: NexusAuthorization): string | undefined {
+  const hold = taskFollowHold(task);
+  if (hold === "evidence_unavailable" && authorization && authorizationLabels[authorization]) return authorizationLabels[authorization];
+  if (hold) return taskFollowReasons[hold];
+  if (schedule?.holdReason) return scheduleReasons[schedule.holdReason];
+  if (schedule && !schedule.configured) return scheduleReasons.scheduler_unconfigured;
 }
 
 function needsReceiptReview(row: BoardRow): boolean {
   return row.follow?.state === "uncertain" && row.state !== "completed" && row.state !== "cancelled";
 }
 
-function matchesFilter(row: BoardRow, filter: BoardFilter, configured: boolean | undefined): boolean {
+function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnapshot): boolean {
   if (filter === "all") return true;
   if (filter === "approval") return Boolean(row.official?.requiresApproval && row.state !== "completed" && row.state !== "cancelled");
   if (filter === "attention") return !row.official?.requiresApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
-  if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, configured));
+  if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, schedule));
   if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
   return row.state === filter;
 }
@@ -454,10 +483,10 @@ export default function ProjectBoard() {
   const scheduled = rows.filter((item) => inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = rows.filter((item) => !item.dueDate);
   const selection = rows.filter((row) => (!selected || selected === row.projectId));
-  const visible = selection.filter((row) => matchesFilter(row, filter, follow?.configured));
+  const visible = selection.filter((row) => matchesFilter(row, filter, follow));
   const discussions = snapshot ? unlinkedDiscussions(snapshot, rows, recent, today)
     .filter((discussion) => !selected || discussion.projectId === selected) : [];
-  const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow?.configured);
+  const canChange = (task: OfficialTask) => task.enabled || canDelegate(task, follow);
   const available = visible.flatMap(({ official }) => official && canChange(official) ? [official] : []);
   const showFollowControls = visible.some(({ official }) => official?.status === "active" || official?.enabled);
   const followAll = available.some((task) => !task.enabled);
@@ -549,7 +578,7 @@ export default function ProjectBoard() {
       {snapshot && <>
         {brief?.configured && <DailyBrief snapshot={brief} select={select} />}
         <div className="pb-counts pb-board-filters" aria-label="任务汇总">{(Object.entries(boardFilters) as [BoardFilter, string][]).map(([key, label]) => {
-          const count = selection.filter((row) => matchesFilter(row, key, follow?.configured)).length +
+          const count = selection.filter((row) => matchesFilter(row, key, follow)).length +
             (key === "discussion" ? discussions.length : 0);
           return <button key={key} type="button" aria-pressed={filter === key} aria-label={`${label} ${count}`} onClick={() => setFilter(key)}>
             <span>{label}</span><strong>{count}</strong>
@@ -583,29 +612,35 @@ export default function ProjectBoard() {
               </button>}
             </div>
             {follow && <p className="pb-meta">{(authorization && authorizationLabels[authorization]) ??
-              (follow.configured ? `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
+              (follow.holdReason ? "自动跟进已暂停" : follow.configured ?
+                `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
             {followError && <p className="pb-error" role="alert">{followError}</p>}
             {visible.length === 0 && (filter !== "discussion" || discussions.length === 0) &&
               <p className="pb-meta">当前没有符合条件的任务。</p>}
             <ul className="pb-task-list">{visible.map((row) => {
               const task = row.official;
               const receipt = row.follow;
+              const showFollow = task && (task.status === "active" || task.enabled);
+              const explanation = showFollow ? followExplanation(task, follow, authorization) : undefined;
+              const explanationId = explanation ? `follow-reason-${row.projectId}-${row.id}` : undefined;
               return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
                 <div><strong>{row.title}</strong><small>{projects.get(row.projectId)?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
                 {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
-                {matchesFilter(row, "approval", follow?.configured) && <span className="pb-state pb-review">待授权</span>}
+                {matchesFilter(row, "approval", follow) && <span className="pb-state pb-review">待授权</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
                 <div className="pb-actions">
                   {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
                   {needsReceiptReview(row) && snapshot.coordination && <a href={snapshot.coordination.nativePath}
                     target={embedded ? "_top" : undefined}>查看调度对话</a>}
-                  {task && (task.status === "active" || task.enabled) && <label>
+                  {showFollow && <label>
                     <input type="checkbox" aria-label={`自动跟进 ${task.title}`} checked={task.enabled} disabled={savingFollow || !canChange(task)}
+                      aria-describedby={explanationId}
                       onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进
                   </label>}
                 </div>
+                {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
                 {task && <details className="pb-task-evidence"><summary>{receipt ? receiptStates[receipt.state] ?? "回执待核实" : "调度记录"}</summary>
                   <small>Task ID <code>{task.taskId}</code>{task.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>

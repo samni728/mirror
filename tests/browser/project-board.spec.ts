@@ -140,6 +140,30 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
   await expect(page.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=task-thread");
 });
 
+test("explains why a fresh official task cannot be handed off without a verified shared Thread", async ({ page }) => {
+  await page.route("**/api/workbench/board**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/official")) return route.fulfill({ json: { authorization: "ready", tasks: [{
+      projectId: "project-a", nodeId: "node-a", taskId: "official", title: "核对发布",
+      status: "active", phase: "execute", stepId: "verify", stepStatus: "in_progress",
+      completedSteps: 1, totalSteps: 2, review: "not_started", available: true,
+      officialProjectVerified: true, enabled: false, followBlockedBy: null,
+    }] } });
+    if (path.endsWith("/follow-status")) return route.fulfill({ json: {
+      configured: true, holdReason: "coordination_unverified", tasks: [],
+    } });
+    if (path.endsWith("/daily-brief") || path.endsWith("/recent-conversations")) {
+      return route.fulfill({ json: { configured: false, items: [] } });
+    }
+    return route.fulfill({ json: { projects: [{ id: "project-a", name: "发布", threads: [] }], tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  const row = page.getByRole("listitem").filter({ hasText: "核对发布" });
+  await expect(row.getByRole("checkbox", { name: "自动跟进 核对发布" })).toBeDisabled();
+  await expect(row.getByText("共享 Task Thread 待核实", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "可交给 Agent 0" })).toBeVisible();
+});
+
 test("finds today's native and Workbench conversations that still need a task", async ({ page }) => {
   const today = "2026-12-03T16:15:00Z";
   const pageErrors: string[] = [];
