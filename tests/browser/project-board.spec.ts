@@ -187,4 +187,43 @@ test("finds today's native and Workbench conversations that still need a task", 
   await expect(unlinked.getByRole("link")).toHaveCount(1);
   expect(pageErrors).toEqual([]);
 });
+
+test("registers a native conversation under its own Project from the board", async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-12-03T19:05:00Z"));
+  const upstreamProjectId = "g-p-" + "b".repeat(32);
+  const updatedAt = "2026-12-03T16:15:00Z";
+  const thread = { id: "original-thread", title: "交付讨论", upstreamConversationId: "recent-native" };
+  const task = { id: "task", projectId: "prepared", title: "验收账单", threadId: thread.id, state: "planned",
+    dueDate: "2026-12-08", updatedAt, progress: 0 };
+  const saved: unknown[] = [];
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [{
+      id: "recent-native", title: thread.title, updatedAt, upstreamProjectId, nativePath: `/g/${upstreamProjectId}/c/recent-native`,
+    }] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [] } });
+    if (pathname.endsWith("/follow-status") || pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/local-agent")) return route.fulfill({ json: { profile: null, notes: [] } });
+    if (pathname.endsWith("/conversation-tasks")) {
+      saved.push(route.request().postDataJSON());
+      return route.fulfill({ status: 201, json: task });
+    }
+    return route.fulfill({ json: { projects: saved.length ? [{ id: "prepared", name: "账单", upstreamProjectId, threads: [thread] }] : [],
+      tasks: saved.length ? [task] : [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  await page.getByRole("button", { name: "今天聊过待跟进 1" }).click();
+  await page.getByRole("button", { name: "登记任务 交付讨论" }).click({ timeout: 6000 });
+  const form = page.getByRole("form", { name: "从对话登记任务" });
+  await expect(form.getByLabel("任务名称")).toHaveValue("交付讨论");
+  await form.getByLabel("任务名称").fill(task.title);
+  await form.getByLabel("看板项目名称").fill("账单");
+  await form.getByLabel("计划日期").fill(task.dueDate);
+  await form.getByRole("button", { name: "保存任务" }).click();
+  await expect(page.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=original-thread");
+  expect(saved).toEqual([{
+    title: task.title, dueDate: task.dueDate, source: { upstreamConversationId: "recent-native" },
+    project: { name: "账单", upstreamProjectId },
+  }]);
+});
 });

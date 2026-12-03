@@ -18,8 +18,8 @@ type Relation = { sourceId: string; targetId: string; kind: RelationKind; summar
 type Snapshot = { projects: Project[]; tasks: Task[]; relations: Relation[];
   coordination?: { threadId: string; title: string; nativePath: string } };
 type NativeConversation = { id: string; title: string; updatedAt: string; upstreamProjectId: string | null; nativePath: string };
-type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; projectId?: string;
-  href: string; native: boolean };
+type UnlinkedDiscussion = { id: string; title: string; updatedAt: string; href: string } &
+  ({ native: false; projectId: string } | { native: true; projectId?: string; upstreamProjectId: string | null });
 type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string; checkedAt: string };
 type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title: string; threadId?: string | null;
   localTaskId?: string | null; dueDate?: string | null;
@@ -84,11 +84,12 @@ function unlinkedDiscussions(snapshot: Snapshot, rows: BoardRow[], recent: Nativ
     if ((tracked || discussed) && thread.upstreamConversationId) handled.add(thread.upstreamConversationId);
     if (tracked || !updatedAt || !discussed) return [];
     return [{ id: thread.id, title: thread.title, updatedAt, projectId: project.id,
-      href: existingThreadUrl(thread.id), native: false }];
+      href: existingThreadUrl(thread.id), native: false as const }];
   }));
   const native = recent.filter((item) => !handled.has(item.id) && isToday(item.updatedAt, today))
     .map((item) => ({ id: item.id, title: item.title, updatedAt: item.updatedAt,
-      projectId: projectIds.get(item.upstreamProjectId), href: item.nativePath, native: true }));
+      projectId: projectIds.get(item.upstreamProjectId), upstreamProjectId: item.upstreamProjectId,
+      href: item.nativePath, native: true as const }));
   return [...local, ...native].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
@@ -167,6 +168,52 @@ function TaskEditor({ task, project, onSave, onCancel }: {
     </select></label>
     {error && <p className="pb-error" role="alert">{error}</p>}
     <div className="pb-actions"><button type="submit" className="pb-primary" disabled={pending}>保存任务</button><button type="button" onClick={onCancel}>取消</button></div>
+  </form>;
+}
+
+function ConversationTaskEditor({ discussion, projects, onSave, onCancel }: {
+  discussion: UnlinkedDiscussion; projects: Project[]; onSave: (task: Task) => void; onCancel: () => void;
+}) {
+  const available = discussion.native ? projects.filter((project) => project.upstreamProjectId === discussion.upstreamProjectId) : [];
+  const [projectId, setProjectId] = useState(discussion.projectId ?? available[0]?.id ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const selectedProject = projects.find((project) => project.id === projectId);
+  const canCreateProject = discussion.native && (!discussion.upstreamProjectId || available.length === 0);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const form = new FormData(event.currentTarget);
+    const fields = { title: String(form.get("title") ?? "").trim(), dueDate: form.get("dueDate") || null };
+    const body = discussion.native
+      ? { ...fields, source: { upstreamConversationId: discussion.id }, project: projectId ? { id: projectId } :
+        { name: String(form.get("projectName") ?? "").trim(), upstreamProjectId: discussion.upstreamProjectId } }
+      : { ...fields, source: { threadId: discussion.id } };
+    setSaving(true);
+    setError("");
+    try {
+      onSave(await boardRequest<Task>("/conversation-tasks", change("POST", body)));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "任务登记失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="pb-form" onSubmit={(event) => void save(event)} aria-label="从对话登记任务">
+    <label>任务名称<input name="title" required maxLength={120} defaultValue={discussion.title.slice(0, 120)} /></label>
+    {discussion.native && available.length > 0
+      ? <label>归属项目<select value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+        {available.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+        {canCreateProject && <option value="">在看板里新增项目</option>}
+      </select></label>
+      : selectedProject && <p className="pb-meta">归属项目 · {selectedProject.name}</p>}
+    {canCreateProject && !projectId && <label>看板项目名称<input name="projectName" required maxLength={120} /></label>}
+    <label>计划日期<input name="dueDate" type="date" /></label>
+    {error && <p className="pb-error" role="alert">{error}</p>}
+    <div className="pb-actions"><button type="submit" className="pb-primary" disabled={saving}>保存任务</button>
+      <button type="button" onClick={onCancel} disabled={saving}>取消</button></div>
   </form>;
 }
 
@@ -382,6 +429,7 @@ export default function ProjectBoard() {
   const [recent, setRecent] = useState<NativeConversation[]>([]);
   const [recentRevision, setRecentRevision] = useState(0);
   const [recentStatus, setRecentStatus] = useState<"loading" | "loaded" | "unavailable">("loading");
+  const [taskDiscussion, setTaskDiscussion] = useState<UnlinkedDiscussion>();
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
@@ -577,7 +625,17 @@ export default function ProjectBoard() {
                 <div><a href={discussion.href} target={discussion.native && embedded ? "_top" : undefined}>{discussion.title}</a>
                   <small>{discussion.projectId ? projects.get(discussion.projectId)?.name : "未关联项目"}</small></div>
                 <span className="pb-state">{discussion.native ? "原对话今日更新" : "今天有用户发言"}</span>
+                <div className="pb-actions"><button type="button" aria-label={`登记任务 ${discussion.title}`}
+                  onClick={() => setTaskDiscussion(discussion)}>登记任务</button></div>
               </li>)}</ul>
+              {taskDiscussion && discussions.some((item) => item.id === taskDiscussion.id && item.native === taskDiscussion.native) &&
+                <ConversationTaskEditor key={`${taskDiscussion.native}/${taskDiscussion.id}`} discussion={taskDiscussion}
+                  projects={snapshot.projects} onCancel={() => setTaskDiscussion(undefined)} onSave={(task) => {
+                    setTaskDiscussion(undefined);
+                    select(task.projectId);
+                    setFilter("all");
+                    reload();
+                  }} />}
             </section>}
           </section>
           {project && <ProjectDetail key={project.id} project={project} snapshot={snapshot} reload={reload} select={select} />}

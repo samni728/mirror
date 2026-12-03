@@ -628,14 +628,112 @@ export function saveWorkbenchBoardTask(
     if (task.threadId && getWorkbenchThread(accountId, task.threadId)?.thread.projectId !== task.projectId) {
       throw Object.assign(new Error("Thread must belong to this project"), { statusCode: 400 });
     }
-    db.prepare(`
-      INSERT INTO workbench_board_tasks (id, project_id, title, state, due_date, thread_id, updated_at, progress)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-        title = excluded.title, state = excluded.state, due_date = excluded.due_date,
-        thread_id = excluded.thread_id, updated_at = excluded.updated_at, progress = excluded.progress
-    `).run(task.id, task.projectId, task.title, task.state, task.dueDate, task.threadId, task.updatedAt, task.progress);
+    writeWorkbenchBoardTask(task);
     db.exec("COMMIT");
     return task;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function writeWorkbenchBoardTask(task: BoardTask): void {
+  db.prepare(`
+    INSERT INTO workbench_board_tasks (id, project_id, title, state, due_date, thread_id, updated_at, progress)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title, state = excluded.state, due_date = excluded.due_date,
+      thread_id = excluded.thread_id, updated_at = excluded.updated_at, progress = excluded.progress
+  `).run(task.id, task.projectId, task.title, task.state, task.dueDate, task.threadId, task.updatedAt, task.progress);
+}
+
+type ConversationTaskProject = WorkbenchProject | Pick<WorkbenchProject, "name" | "upstreamProjectId">;
+type NativeTaskSource = {
+  upstreamConversationId: string;
+  snapshot: Record<string, unknown>;
+  upstreamGizmoId: string | null;
+  project: ConversationTaskProject;
+};
+
+function resolveConversationTaskProject(accountId: string, requested: ConversationTaskProject, existingId?: string) {
+  if ("id" in requested || existingId) {
+    const id = "id" in requested ? requested.id : existingId!;
+    const project = getWorkbenchProject(accountId, id);
+    if (!project || project.upstreamProjectId !== requested.upstreamProjectId ||
+      ("id" in requested && project.requireProjectOnlyMemory !== requested.requireProjectOnlyMemory) ||
+      (!("id" in requested) && !project.upstreamProjectId && project.name !== requested.name)) {
+      throw projectConflict("The Workbench project changed. Reload and select the project again.");
+    }
+    return project;
+  }
+
+  if (requested.upstreamProjectId) {
+    const matches = db.prepare(`SELECT ${projectFields} FROM workbench_projects p
+      WHERE p.account_id = ? AND p.upstream_project_id = ? LIMIT 2`)
+      .all(accountId, requested.upstreamProjectId) as unknown as WorkbenchProjectRow[];
+    if (matches.length > 1 || matches[0]?.requireProjectOnlyMemory) {
+      throw projectConflict("Select the existing project so its ChatGPT Project settings can be verified.");
+    }
+    if (matches[0]) return mapWorkbenchProject(matches[0]);
+  }
+  return createWorkbenchProject(accountId, { ...requested, folder: "", model: "auto", instructions: "", memory: "" });
+}
+
+function attachConversationForTask(accountId: string, source: NativeTaskSource, title: string): string {
+  const matches = db.prepare(`SELECT c.id, t.id AS threadId FROM conversations c
+    LEFT JOIN workbench_threads t ON t.conversation_id = c.id
+    WHERE c.account_id = ? AND c.upstream_id = ? AND c.is_branch = 0 LIMIT 2`)
+    .all(accountId, source.upstreamConversationId) as Array<{ id: string; threadId: string | null }>;
+  if (matches.length > 1) throw projectConflict("More than one local copy of this conversation exists.");
+  const available = matches[0];
+  const bound = available?.threadId ? getWorkbenchThread(accountId, available.threadId) : undefined;
+  const project = resolveConversationTaskProject(accountId, source.project, bound?.thread.projectId);
+  if (bound) {
+    if (bound.thread.projectId !== project.id) throw projectConflict("This conversation is already linked to another project.");
+    if (project.upstreamProjectId && bound.verifiedProjectId !== project.upstreamProjectId) {
+      setWorkbenchVerifiedProject(bound.conversationId, project.upstreamProjectId);
+    }
+    return bound.thread.id;
+  }
+
+  const nativeTitle = typeof source.snapshot.title === "string" ? source.snapshot.title.trim().slice(0, 120) : "";
+  const conversation = available ? getConversation(available.id)! :
+    createConversation({ accountId, title: nativeTitle || title, model: project.model });
+  if (conversation.private) throw projectConflict("A private conversation cannot be registered as a task.");
+  const threadId = randomUUID();
+  db.prepare("INSERT INTO workbench_threads (id, conversation_id, project_id, title, mode) VALUES (?, ?, ?, ?, ?)")
+    .run(threadId, conversation.id, project.id, nativeTitle || conversation.title, project.defaultThreadMode);
+
+  if (listMessages(conversation.id).length) {
+    verifyRestorableWorkbenchHistory(conversation.id, conversation.currentNodeId, source.snapshot);
+    writeRemoteConversation(conversation, source.snapshot, project.upstreamProjectId ? { id: project.upstreamProjectId } : undefined);
+  } else {
+    if (available) db.prepare("UPDATE conversations SET upstream_id = NULL WHERE id = ?").run(conversation.id);
+    writeRemoteConversation(conversation, source.snapshot, {
+      id: project.upstreamProjectId, attachConversationId: source.upstreamConversationId, allowHistory: true,
+    });
+  }
+  db.prepare("UPDATE conversations SET initialized = 1, gizmo_id = ? WHERE id = ?")
+    .run(source.upstreamGizmoId, conversation.id);
+  return threadId;
+}
+
+export function registerWorkbenchConversationTask(
+  accountId: string, source: { threadId: string } | NativeTaskSource, title: string, dueDate: string | null,
+): { task: BoardTask; created: boolean } {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const threadId = "threadId" in source ? source.threadId : attachConversationForTask(accountId, source, title);
+    const thread = getWorkbenchThread(accountId, threadId);
+    if (!thread) throw Object.assign(new Error("Thread not found"), { statusCode: 404 });
+    const { projectId } = thread.thread;
+    const existing = db.prepare(`SELECT ${boardTaskFields} FROM workbench_board_tasks t
+      WHERE t.thread_id = ? AND t.project_id = ? ORDER BY t.updated_at DESC, t.id LIMIT 1`)
+      .get(threadId, projectId) as BoardTask | undefined;
+    const task: BoardTask = existing ?? { id: randomUUID(), projectId, threadId, title, state: "planned",
+      progress: 0, dueDate, updatedAt: new Date().toISOString() };
+    if (!existing) writeWorkbenchBoardTask(task);
+    db.exec("COMMIT");
+    return { task, created: !existing };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -1294,10 +1392,28 @@ export function restoreVerifiedWorkbenchThreads(
   }
 }
 
+type RemoteConversationProject = { id: string | null; attachConversationId?: string; allowHistory?: boolean };
+
 export function appendRemoteConversation(
   conversation: StoredConversation,
   snapshot: Record<string, unknown>,
-  project?: { id: string; attachConversationId?: string; allowHistory?: boolean },
+  project?: RemoteConversationProject,
+): number {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const imported = writeRemoteConversation(conversation, snapshot, project);
+    db.exec("COMMIT");
+    return imported;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function writeRemoteConversation(
+  conversation: StoredConversation,
+  snapshot: Record<string, unknown>,
+  project?: RemoteConversationProject,
 ): number {
   const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
   const mapping = remoteEntry(snapshot.mapping);
@@ -1372,65 +1488,57 @@ export function appendRemoteConversation(
   }
   finishTurn();
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    if (attachmentId) {
-      const duplicate = db.prepare(`
-        SELECT 1 FROM conversations c JOIN workbench_threads t ON t.conversation_id = c.id
-        WHERE c.account_id = ? AND c.upstream_id = ? AND c.id <> ? LIMIT 1
-      `).get(conversation.accountId, attachmentId, conversation.id);
-      if (duplicate) throw conflict("That ChatGPT conversation is already linked to another Thread");
-      const result = db.prepare(`
-        UPDATE conversations SET upstream_id = ?, current_node_id = ?, gizmo_id = ?, updated_at = ?
-        WHERE id = ? AND account_id = ? AND upstream_id IS NULL AND current_node_id = ?
-      `).run(attachmentId, tip, project.id, new Date().toISOString(), conversation.id,
-        conversation.accountId, conversation.currentNodeId);
-      if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
-    } else if (changed) {
-      const result = db.prepare(`
-        UPDATE conversations SET current_node_id = ?, gizmo_id = COALESCE(?, gizmo_id), updated_at = ?
-        WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
-      `).run(tip, project?.id ?? null, new Date().toISOString(), conversation.id, conversation.accountId,
-        conversation.conversationId ?? "", conversation.currentNodeId);
-      if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
-
-    } else {
-      const current = getConversation(conversation.id);
-      if (current?.currentNodeId !== tip || current.accountId !== conversation.accountId ||
-        current.conversationId !== conversation.conversationId) throw conflict("The local conversation changed during synchronization");
-      if (project && current.gizmoId !== project.id) {
-        db.prepare("UPDATE conversations SET gizmo_id = ? WHERE id = ?").run(project.id, current.id);
-      }
+  if (attachmentId) {
+    const duplicate = db.prepare(`
+      SELECT 1 FROM conversations c JOIN workbench_threads t ON t.conversation_id = c.id
+      WHERE c.account_id = ? AND c.upstream_id = ? AND c.id <> ? LIMIT 1
+    `).get(conversation.accountId, attachmentId, conversation.id);
+    if (duplicate) throw conflict("That ChatGPT conversation is already linked to another Thread");
+    const result = db.prepare(`
+      UPDATE conversations SET upstream_id = ?, current_node_id = ?, gizmo_id = ?, updated_at = ?
+      WHERE id = ? AND account_id = ? AND upstream_id IS NULL AND current_node_id = ?
+    `).run(attachmentId, tip, project.id, new Date().toISOString(), conversation.id,
+      conversation.accountId, conversation.currentNodeId);
+    if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+  } else if (changed) {
+    const result = db.prepare(`
+      UPDATE conversations SET current_node_id = ?, gizmo_id = COALESCE(?, gizmo_id), updated_at = ?
+      WHERE id = ? AND account_id = ? AND upstream_id = ? AND current_node_id = ?
+    `).run(tip, project?.id ?? null, new Date().toISOString(), conversation.id, conversation.accountId,
+      conversation.conversationId ?? "", conversation.currentNodeId);
+    if (result.changes !== 1) throw conflict("The local conversation changed during synchronization");
+  } else {
+    const current = getConversation(conversation.id);
+    if (current?.currentNodeId !== tip || current.accountId !== conversation.accountId ||
+      current.conversationId !== conversation.conversationId) throw conflict("The local conversation changed during synchronization");
+    if (project && current.gizmoId !== project.id) {
+      db.prepare("UPDATE conversations SET gizmo_id = ? WHERE id = ?").run(project.id, current.id);
     }
-
-    const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
-    let imported = 0;
-    for (const { message, id, role, events } of visibleChain) {
-      if (existing.has(id)) continue;
-      addMessage({
-        conversationId: conversation.id, upstreamNodeId: id, role,
-        content: textFromRemoteMessage(message),
-        status: message.status === "finished_successfully" || role === "user" ? "done" : "interrupted",
-        events,
-      });
-      existing.add(id);
-      imported++;
-    }
-    if (imported && getOpenAiTranscript(conversation.id)) {
-      const transcript = [
-        ...getInstructions(conversation.id),
-        ...listMessages(conversation.id).map(({ role, content }) => ({ role, content })),
-      ];
-      saveOpenAiTranscript(conversation.id, conversation.accountId, fingerprintValue(transcript));
-    }
-    if (project) setWorkbenchVerifiedProject(conversation.id, project.id);
-    restoreWorkbenchReceipts(conversation.id, snapshot, tip);
-    db.exec("COMMIT");
-    return imported;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
   }
+
+  const existing = new Set(listMessages(conversation.id).map(({ upstreamNodeId }) => upstreamNodeId));
+  let imported = 0;
+  for (const { message, id, role, events } of visibleChain) {
+    if (existing.has(id)) continue;
+    addMessage({
+      conversationId: conversation.id, upstreamNodeId: id, role,
+      content: textFromRemoteMessage(message),
+      status: message.status === "finished_successfully" || role === "user" ? "done" : "interrupted",
+      events,
+    });
+    existing.add(id);
+    imported++;
+  }
+  if (imported && getOpenAiTranscript(conversation.id)) {
+    const transcript = [
+      ...getInstructions(conversation.id),
+      ...listMessages(conversation.id).map(({ role, content }) => ({ role, content })),
+    ];
+    saveOpenAiTranscript(conversation.id, conversation.accountId, fingerprintValue(transcript));
+  }
+  if (project) setWorkbenchVerifiedProject(conversation.id, project.id);
+  restoreWorkbenchReceipts(conversation.id, snapshot, tip);
+  return imported;
 }
 
 export function importRemoteConversation(

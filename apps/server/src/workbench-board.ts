@@ -8,11 +8,13 @@ import {
   findVerifiedWorkbenchThread,
   getSessionRevision,
   getWorkbenchBoard,
+  getWorkbenchProject,
+  registerWorkbenchConversationTask,
   saveWorkbenchBoardRelation,
   saveWorkbenchBoardTask,
   updateWorkbenchRepository,
 } from "./store.js";
-import { nativeConversationId, nativeProjectId } from "./workbench-project.js";
+import { nativeConversationId, nativeProjectId, projectConflict, requireNativeProject } from "./workbench-project.js";
 
 const prefix = "/api/workbench/board";
 const idParam = z.object({ id: z.string().uuid() });
@@ -34,6 +36,18 @@ const taskCreate = z.object({
 }).strict();
 const taskPatch = z.object(taskFields).partial().strict()
   .refine((fields) => Object.keys(fields).length > 0, "Provide a task field to update");
+const conversationTaskFields = { title: taskFields.title, dueDate: taskFields.dueDate.default(null) };
+const conversationTaskCreate = z.union([
+  z.object({ ...conversationTaskFields, source: z.object({ threadId: z.string().uuid() }).strict() }).strict(),
+  z.object({
+    ...conversationTaskFields,
+    source: z.object({ upstreamConversationId: z.string().regex(nativeConversationId) }).strict(),
+    project: z.union([
+      z.object({ id: z.string().uuid() }).strict(),
+      z.object({ name: z.string().trim().min(1).max(120), upstreamProjectId: z.string().regex(nativeProjectId).nullable() }).strict(),
+    ]),
+  }).strict(),
+]);
 
 function validRepository(value: string): boolean {
   if (/^[A-Za-z0-9_-][A-Za-z0-9_.\/-]*$/.test(value)) return true;
@@ -91,6 +105,53 @@ export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: (
       const nativePath = `${base}${upstreamProjectId ? `/g/${upstreamProjectId}` : ""}/c/${id}`;
       return [{ id, title, updatedAt: updateTime, upstreamProjectId, nativePath }];
     }) };
+  });
+
+  app.post(`${prefix}/conversation-tasks`, { bodyLimit: 4096 }, async (req, reply) => {
+    const account = accountKey();
+    const input = conversationTaskCreate.parse(req.body);
+    if (!("project" in input)) {
+      const result = registerWorkbenchConversationTask(account, input.source, input.title, input.dueDate);
+      return reply.code(result.created ? 201 : 200).send(result.task);
+    }
+
+    if (account === "default") throw projectConflict("Verify the ChatGPT account before registering its conversations.");
+    const project = "id" in input.project ? getWorkbenchProject(account, input.project.id) : input.project;
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    const revision = getSessionRevision();
+    const { upstreamConversationId } = input.source;
+    const signal = AbortSignal.timeout(20_000);
+    const credentials = await getValidCredentials();
+    assertSessionRevision(revision);
+    const client = new ChatGptBackendClient(credentials);
+    if (!credentials.workspaceId) {
+      await client.fetchMe(signal);
+      if (!client.confirmAccountOwner(account)) throw projectConflict("The ChatGPT account changed.");
+    }
+    const snapshot = await client.fetchConversation(upstreamConversationId, signal);
+    if ((snapshot.id ?? snapshot.conversation_id) !== upstreamConversationId ||
+      (snapshot.conversation_id !== undefined && snapshot.conversation_id !== upstreamConversationId) ||
+      snapshot.is_archived === true || snapshot.is_temporary === true || snapshot.is_private === true ||
+      snapshot.is_do_not_remember === true) {
+      throw projectConflict("ChatGPT did not confirm an active conversation with this ID.");
+    }
+    const upstreamGizmoId = snapshot.gizmo_id ?? null;
+    if (upstreamGizmoId !== null && (typeof upstreamGizmoId !== "string" || !nativeConversationId.test(upstreamGizmoId))) {
+      throw projectConflict("ChatGPT did not confirm the conversation's Project.");
+    }
+    const nativeProject = upstreamGizmoId && nativeProjectId.test(upstreamGizmoId) ? upstreamGizmoId : null;
+    if (project.upstreamProjectId !== nativeProject) {
+      throw projectConflict("The original conversation belongs to a different ChatGPT Project.");
+    }
+    if (nativeProject) {
+      await requireNativeProject(client, nativeProject,
+        "requireProjectOnlyMemory" in project && project.requireProjectOnlyMemory === true, signal);
+    }
+    signal.throwIfAborted();
+    assertSessionRevision(revision);
+    const result = registerWorkbenchConversationTask(account, { upstreamConversationId, snapshot, project, upstreamGizmoId },
+      input.title, input.dueDate);
+    return reply.code(result.created ? 201 : 200).send(result.task);
   });
 
   app.post(`${prefix}/projects/:id/tasks`, { bodyLimit: 4096 }, (req, reply) => {

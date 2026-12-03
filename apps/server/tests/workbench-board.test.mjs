@@ -60,6 +60,96 @@ test.describe("server / native workbench board", () => {
     assert.deepEqual(fetchPage.mock.calls[0].arguments[0], { offset: 0, limit: 50, archived: false, requireActivityTime: true });
   });
 
+  test("registers an existing native Project conversation as a task once and keeps its upstream thread", async (t) => {
+    const account = "native-intake-owner";
+    const nativeProject = "g-p-" + "3".repeat(32);
+    const nativeConversation = "f197cabd-4156-499d-ab14-01722219622a";
+    useAccount(account);
+    updateMintedToken("test-access", Date.now() + 3_600_000, null);
+    t.mock.method(ChatGptBackendClient.prototype, "fetchMe", async () => ({}));
+    t.mock.method(ChatGptBackendClient.prototype, "confirmAccountOwner", (id) => id === account);
+    t.mock.method(ChatGptBackendClient.prototype, "fetchGizmo", async (id) => ({ id, memory_scope: "project_v2" }));
+    const reply = { id: nativeConversation, gizmo_id: nativeProject, title: "Original Chat",
+      current_node: "answer", mapping: {
+        root: { parent: null },
+        user: { parent: "root", message: { id: "user", author: { role: "user" }, status: "finished_successfully", content: { parts: ["Check the release"] } } },
+        answer: { parent: "user", message: { id: "answer", author: { role: "assistant" }, status: "finished_successfully", content: { parts: ["Verified"] } } },
+      } };
+    let snapshot = reply;
+    t.mock.method(ChatGptBackendClient.prototype, "fetchConversation", async () => snapshot);
+
+    const intake = { title: "Finish validating the release", source: { upstreamConversationId: nativeConversation },
+      project: { name: "Release", upstreamProjectId: nativeProject }, dueDate: "2026-12-08" };
+    const wrong = await request("POST", "/board/conversation-tasks", {
+      ...intake, project: { name: "Incorrect", upstreamProjectId: "g-p-" + "4".repeat(32) },
+    });
+    assert.equal(wrong.statusCode, 409);
+    assert.deepEqual((await request("GET", "/board")).json().projects, []);
+    snapshot = { ...reply, current_node: "user" };
+    assert.equal((await request("POST", "/board/conversation-tasks", intake)).statusCode, 409);
+    assert.deepEqual((await request("GET", "/board")).json().projects, []);
+    snapshot = reply;
+    const responses = await Promise.all([
+      request("POST", "/board/conversation-tasks", intake), request("POST", "/board/conversation-tasks", intake),
+    ]);
+    assert.deepEqual(responses.map((response) => response.statusCode).sort(), [200, 201]);
+    const first = responses.find((response) => response.statusCode === 201);
+    const task = first.json();
+    assert.equal(task.state, "planned");
+    assert.equal(task.dueDate, "2026-12-08");
+    assert.ok(task.threadId);
+    const second = responses.find((response) => response.statusCode === 200);
+    assert.deepEqual(second.json(), task);
+    const board = (await request("GET", "/board")).json();
+    assert.equal(board.projects.length, 1);
+    assert.equal(board.projects[0].threads.length, 1);
+    assert.equal(board.tasks.length, 1);
+    const original = (await request("GET", `/threads/${task.threadId}`)).json();
+    assert.equal(original.upstreamConversationId, nativeConversation);
+    assert.equal(original.upstreamProjectMembership, "verified");
+    assert.deepEqual(original.messages.map(({ content }) => content), ["Check the release", "Verified"]);
+  });
+
+  test("registers a standalone native conversation in a local project with the original ID", async (t) => {
+    const account = "standalone-intake-owner";
+    const id = "f197cabd-4156-499d-ab14-01722219622b";
+    useAccount(account);
+    updateMintedToken("test-access", Date.now() + 3_600_000, null);
+    t.mock.method(ChatGptBackendClient.prototype, "fetchMe", async () => ({}));
+    t.mock.method(ChatGptBackendClient.prototype, "confirmAccountOwner", (candidate) => candidate === account);
+    const project = await createProject("Standalone");
+    t.mock.method(ChatGptBackendClient.prototype, "fetchConversation", async () => ({
+      conversation_id: id, gizmo_id: null, title: "Original",
+      current_node: "answer", mapping: {
+        root: { parent: null },
+        user: { parent: "root", message: { id: "user", author: { role: "user" }, status: "finished_successfully", content: { parts: ["Ask"] } } },
+        answer: { parent: "user", message: { id: "answer", author: { role: "assistant" }, status: "finished_successfully", content: { parts: ["Reply"] } } },
+      },
+    }));
+    const created = await request("POST", "/board/conversation-tasks",
+      { title: "Follow up", source: { upstreamConversationId: id }, project: { id: project.id } });
+    assert.equal(created.statusCode, 201, created.body);
+    const thread = (await request("GET", `/threads/${created.json().threadId}`)).json();
+    assert.equal(thread.upstreamConversationId, id);
+    assert.equal(thread.upstreamProjectMembership, "unbound");
+    assert.deepEqual(thread.messages.map(({ content }) => content), ["Ask", "Reply"]);
+  });
+
+  test("starts a task from a local project Thread without creating another conversation", async () => {
+    useAccount("local-intake-owner");
+    const project = await createProject("Notes");
+    const thread = await createThread(project, "Original notes");
+    const intake = { title: "Act on the original notes", source: { threadId: thread.id } };
+    const result = await request("POST", "/board/conversation-tasks", intake);
+    assert.equal(result.statusCode, 201, result.body);
+    assert.equal(result.json().threadId, thread.id);
+    assert.equal(result.json().projectId, project.id);
+    assert.equal((await request("POST", "/board/conversation-tasks", intake)).json().id, result.json().id);
+    assert.equal((await request("GET", "/board")).json().projects[0].threads.length, 1);
+    useAccount("other-intake-owner");
+    assert.equal((await request("POST", "/board/conversation-tasks", intake)).statusCode, 404);
+  });
+
   test("the shared coordination link resolves a unique verified Task Project conversation", async () => {
     const owner = "board-task-coordination";
     const upstreamProjectId = "g-p-" + "1".repeat(32);
