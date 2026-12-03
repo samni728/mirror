@@ -237,9 +237,10 @@ app.post("/api/session", async (req) => {
   const client = new ChatGptBackendClient(candidate.credentials);
   const me = await client.fetchMe();
   assertSessionRevision(revision);
+  const workspaceOwner = workbenchOnly && !client.accountId ? client.authenticatedWorkspaceOwner : undefined;
   saveVerifiedSession(
     candidate.persistedSessionToken,
-    client.accountId ?? undefined,
+    workspaceOwner ?? client.accountId ?? undefined,
     candidate.credentials.deviceId,
     body.turnstileToken ?? candidate.turnstileToken,
   );
@@ -251,7 +252,7 @@ app.post("/api/session", async (req) => {
   );
   return {
     ok: true,
-    accountId: client.accountId,
+    accountId: workspaceOwner?.ownerId ?? client.accountId,
     email: typeof me.email === "string" ? me.email : null,
   };
 });

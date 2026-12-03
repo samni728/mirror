@@ -1,6 +1,8 @@
 export interface SessionCredentials {
   /** Bearer token minted from the long-lived ChatGPT sessionToken. */
   accessToken: string;
+  /** Upstream workspace verified against this credential by the session owner. */
+  workspaceId?: string;
   /** Optional cookie string. The working PoC currently succeeds bearer-only. */
   cookie?: string;
   /** Stable per-install/device UUID sent as oai-device-id. */

@@ -363,21 +363,28 @@ test("manual linking imports only the chosen native chat and rejects duplicate T
   useAccount(account);
   const projectId = "g-p-dddddddddddddddddddddddddddddddd";
   const savedFetch = globalThis.fetch;
+  const sent = [];
+  const backend = stubBackend(account, { sent });
   let membership = null;
+  let hiddenStatus = "in_progress";
   globalThis.fetch = async (url, init) => {
     const pathname = new URL(String(url)).pathname;
     if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ id: projectId });
     if (pathname.endsWith("/conversation/native-ui")) {
       const message = (id, role, text) => ({ id, author: { role }, status: "finished_successfully", content: { parts: [text] } });
       return Response.json({
-        conversation_id: "native-ui", gizmo_id: membership, current_node: "reply", mapping: {
+        conversation_id: "native-ui", gizmo_id: membership, current_node: "hidden-tail", mapping: {
           root: { parent: null, message: null },
           user: { parent: "root", message: message("user", "user", "Native prompt") },
           reply: { parent: "user", message: message("reply", "assistant", "Native reply") },
+          "hidden-tail": { parent: "reply", message: {
+            ...message("hidden-tail", "assistant", "Hidden metadata"), status: hiddenStatus, recipient: "all", end_turn: true,
+            content: { content_type: "text", parts: ["Hidden metadata"] }, metadata: { is_visually_hidden_from_conversation: true },
+          } },
         },
       });
     }
-    return stubBackend(account)(url, init);
+    return backend(url, init);
   };
   try {
     const project = (await request("POST", "/projects", { name: "Native UI", upstreamProjectId: projectId })).json();
@@ -387,6 +394,8 @@ test("manual linking imports only the chosen native chat and rejects duplicate T
     const attach = (id) => request("POST", `/threads/${id}/bind`, { upstreamConversationId: "native-ui" });
     assert.equal((await attach(first)).statusCode, 409);
     membership = projectId;
+    assert.equal((await attach(first)).statusCode, 409);
+    hiddenStatus = "finished_successfully";
     const attached = await attach(first);
     assert.equal(attached.statusCode, 200, attached.body);
     assert.equal(attached.json().imported, 2);
@@ -394,8 +403,87 @@ test("manual linking imports only the chosen native chat and rejects duplicate T
     assert.equal((await attach(first)).json().imported, 0);
     assert.equal((await attach(second)).statusCode, 409);
     assert.equal((await request("GET", `/threads/${second}`)).json().upstreamConversationId, null);
+    assert.match((await request("POST", `/threads/${first}/chat`, { prompt: "Continue here" })).body, /event: done/);
+    assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), false);
+    const providerTurn = sent.find(({ pathname }) => pathname.endsWith("/f/conversation")).body;
+    assert.equal(providerTurn.conversation_id, "native-ui");
+    assert.equal(providerTurn.parent_message_id, "hidden-tail");
   } finally {
     globalThis.fetch = savedFetch;
+  }
+});
+
+test("explicit sign-in binds a workspace before project use and preserves unassigned legacy history", async () => {
+  const user = "user-workbench-profile";
+  const owner = "user-workbench-owner";
+  const firstWorkspace = "07aff353-8025-4fa5-a1af-c02346b97931";
+  const otherWorkspace = "18e72799-d434-484f-9e34-b2b81069d7cb";
+  const projectId = "g-p-11111111111111111111111111111111";
+  const conversationId = "d29d3a5a-cf92-424d-bed6-31e77cc8a113";
+  const legacy = store.createWorkbenchProject("default", { name: "Unassigned", folder: "", model: "auto", instructions: "", memory: "" });
+  const encoded = (data) => Buffer.from(JSON.stringify(data)).toString("base64url");
+  const credential = (workspace) => `${encoded({ alg: "RS256" })}.${encoded({
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": {
+      chatgpt_user_id: user, chatgpt_account_user_id: owner, chatgpt_account_id: workspace,
+    },
+  })}.fixture-signature`;
+  let signingInto = firstWorkspace;
+  let workspaceRequests = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    if (pathname === "/api/auth/session") return Response.json({ accessToken: credential(signingInto) });
+    if (pathname === "/backend-api/me") return Response.json({ id: user });
+    assert.equal(init.headers["chatgpt-account-id"], firstWorkspace);
+    workspaceRequests++;
+    if (pathname === "/backend-api/models") return Response.json({ models: [] });
+    if (pathname === `/backend-api/gizmos/${projectId}`) {
+      return Response.json({ gizmo: { gizmo: { id: projectId, memory_scope: "project_v2" } } });
+    }
+    if (pathname === `/backend-api/conversation/${conversationId}`) {
+      return Response.json({ conversation_id: conversationId, gizmo_id: projectId, current_node: "root", mapping: { root: { parent: null, message: null } } });
+    }
+    throw new Error(`Unexpected workspace route ${pathname}`);
+  };
+  const login = () => app.inject({
+    method: "POST", url: "/api/session", headers, payload: { sessionToken: "explicit-workbench-session-fixture" },
+  });
+  try {
+    const signedIn = await login();
+    assert.equal(signedIn.statusCode, 200, signedIn.body);
+    assert.equal(signedIn.json().accountId, owner);
+    assert.equal((await app.inject({ url: "/api/models", headers })).statusCode, 200);
+    assert.deepEqual((await request("GET", "/projects")).json().projects, []);
+    const reloadedStore = await import("../dist/store.js?workspace-owner-restart");
+    assert.ok(reloadedStore.getWorkbenchProject("default", legacy.id));
+    const project = await request("POST", "/projects", { name: "Scoped", upstreamProjectId: projectId, requireProjectOnlyMemory: true });
+    assert.equal(project.statusCode, 201, project.body);
+    const newThread = await request("POST", `/projects/${project.json().id}/threads`, { title: "Original" });
+    assert.equal(newThread.statusCode, 201, newThread.body);
+    const route = `/threads/${newThread.json().id}`;
+    const attached = await request("POST", route + "/bind", { upstreamConversationId: conversationId });
+    assert.equal(attached.statusCode, 200, attached.body);
+    assert.equal(attached.json().upstreamProjectMembership, "verified");
+    const requestsBefore = workspaceRequests;
+    store.updateMintedToken(credential(otherWorkspace), Date.now() + 3600000, null);
+    assert.equal((await app.inject({ url: "/api/models", headers })).statusCode, 409);
+    assert.equal((await request("POST", route + "/sync")).statusCode, 409);
+    assert.match((await request("POST", route + "/chat", { prompt: "Do not send" })).body, /event: error/);
+    assert.equal(workspaceRequests, requestsBefore);
+    assert.deepEqual((await request("GET", route)).json().messages, []);
+    const oldCredential = credential(firstWorkspace);
+    store.updateMintedToken(oldCredential, Date.now() - 1000, null);
+    signingInto = otherWorkspace;
+    assert.equal((await app.inject({ url: "/api/models", headers })).statusCode, 409);
+    assert.equal(store.getSession().cachedAccessToken, oldCredential, "a credential for another workspace must not replace the stored token");
+    assert.equal((await login()).statusCode, 200);
+    assert.equal((await request("GET", route)).statusCode, 404);
+    signingInto = firstWorkspace;
+    assert.equal((await login()).statusCode, 200);
+    assert.equal((await request("GET", route)).json().upstreamConversationId, conversationId);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 

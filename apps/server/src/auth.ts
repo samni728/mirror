@@ -1,6 +1,8 @@
 import {
+  ChatGptBackendClient,
   mintAccessToken,
   SessionTokenInvalidError,
+  type AuthenticatedWorkspaceOwner,
   type SessionCredentials,
 } from "@mirror/protocol";
 import { getSession, updateMintedToken, getSessionRevision, assertSessionRevision } from "./store.js";
@@ -9,6 +11,20 @@ import { randomUUID } from "node:crypto";
 const REFRESH_BUFFER_MS = 60_000; // re-mint a bit before actual expiry, not right at the edge
 let refreshRevision = -1;
 let refreshInFlight: Promise<SessionCredentials> | null = null;
+
+async function verifyWorkspaceCredentials(
+  credentials: SessionCredentials,
+  owner: AuthenticatedWorkspaceOwner,
+  revision: number,
+): Promise<SessionCredentials> {
+  const client = new ChatGptBackendClient(credentials);
+  await client.fetchMe(AbortSignal.timeout(20_000));
+  assertSessionRevision(revision);
+  if (!client.confirmAccountOwner(owner.ownerId, owner.workspaceId)) {
+    throw Object.assign(new Error("The ChatGPT workspace account changed. Sign in again to use this workspace."), { statusCode: 409 });
+  }
+  return { ...credentials, workspaceId: owner.workspaceId };
+}
 
 /**
  * Returns valid backend-api credentials, minting a fresh accessToken from the
@@ -29,11 +45,14 @@ export async function getValidCredentials(): Promise<SessionCredentials> {
     session.cachedAccessTokenExpiresAt - Date.now() < REFRESH_BUFFER_MS;
 
   if (!needsMint) {
-    return {
+    const credentials = {
       accessToken: session.cachedAccessToken!,
       deviceId: session.deviceId,
       sessionToken: session.sessionToken,
     };
+    return session.workspaceOwner
+      ? verifyWorkspaceCredentials(credentials, session.workspaceOwner, getSessionRevision())
+      : credentials;
   }
 
   if (refreshRevision !== getSessionRevision()) refreshInFlight = null;
@@ -48,16 +67,18 @@ export async function getValidCredentials(): Promise<SessionCredentials> {
         const revision = getSessionRevision();
         const minted = await mintAccessToken(current.sessionToken);
         assertSessionRevision(revision);
+        let credentials: SessionCredentials = {
+          accessToken: minted.accessToken,
+          deviceId: current.deviceId,
+          sessionToken: minted.rotatedSessionToken ?? current.sessionToken,
+        };
+        if (current.workspaceOwner) credentials = await verifyWorkspaceCredentials(credentials, current.workspaceOwner, revision);
         updateMintedToken(
           minted.accessToken,
           minted.expiresAt,
           minted.rotatedSessionToken,
         );
-        return {
-          accessToken: minted.accessToken,
-          deviceId: current.deviceId,
-          sessionToken: minted.rotatedSessionToken ?? current.sessionToken,
-        };
+        return credentials;
       } catch (err) {
         if (err instanceof SessionTokenInvalidError)
           (err as any).statusCode = 401;

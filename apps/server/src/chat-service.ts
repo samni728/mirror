@@ -4,7 +4,6 @@ import { abortable, turnDeadline } from "./deadlines.js";
 import { randomUUID } from "node:crypto";
 import {
   ChatGptBackendClient,
-  type ConversationInitResult,
   type NormalizedConversationEvent,
   type SendMessageResult,
   type UploadedFile,
@@ -124,10 +123,11 @@ export async function runChat(
   // local record at all. The first real abort check happens inside
   // the try block via abortable()/controller.signal.
   const revision = getSessionRevision();
+  const session = getSession();
   const transient = Boolean(opts.ephemeral);
   if (opts.scheduledFollow && (!opts.conversationId || transient)) throw projectConflict("A Follow requires an existing Thread");
   const conversation = transient ? {
-    id: randomUUID(), accountId: getSession()?.accountId ?? "default", model: opts.model ?? "auto",
+    id: randomUUID(), accountId: session?.accountId ?? "default", model: opts.model ?? "auto",
     conversationId: null, currentNodeId: "client-created-root", gizmoId: opts.gizmoId,
     private: true, initialized: false, isBranch: false, title: "One-shot",
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), init: null,
@@ -139,13 +139,13 @@ export async function runChat(
         gizmoId: opts.gizmoId,
         private: opts.private || opts.ephemeral,
         title: titleFromPrompt(opts.prompt),
-        accountId: getSession()?.accountId ?? "default",
+        accountId: session?.accountId ?? "default",
       });
   if (!conversation)
     throw Object.assign(new Error("Conversation not found"), {
       statusCode: 404,
     });
-  if (conversation.accountId !== (getSession()?.accountId ?? "default"))
+  if (conversation.accountId !== (session?.accountId ?? "default"))
     throw Object.assign(new Error("Conversation not found"), {
       statusCode: 404,
     });
@@ -189,7 +189,7 @@ export async function runChat(
     status: "streaming",
     events: [],
   })] as const;
-  let messages = projectId ? undefined : startMessages();
+  let messages = projectId || session?.workspaceOwner ? undefined : startMessages();
 
   let fullText = "";
   const events: NormalizedConversationEvent[] = [];
@@ -199,9 +199,12 @@ export async function runChat(
     const creds = await abortable(getValidCredentials(), controller.signal);
     assertSessionRevision(revision);
     const client = new ChatGptBackendClient(creds);
-    const profile = client.fetchMe(controller.signal);
-    await abortable(follow ? profile : profile.catch(() => undefined), controller.signal);
-    if (follow && !client.confirmAccountOwner(conversation.accountId)) throw projectConflict("The ChatGPT account changed");
+    if (!creds.workspaceId && follow) {
+      await abortable(client.fetchMe(controller.signal), controller.signal);
+      if (!client.confirmAccountOwner(conversation.accountId)) throw projectConflict("The ChatGPT account changed");
+    } else if (!creds.workspaceId) {
+      await abortable(client.fetchMe(controller.signal).catch(() => undefined), controller.signal);
+    }
     controller.signal.throwIfAborted();
 
     if (projectId && project) {
@@ -216,9 +219,9 @@ export async function runChat(
       }
     }
 
-    let init: ConversationInitResult | null = null;
-    if (!conversation.initialized || (projectId && !conversation.conversationId)) {
-      init = await abortable(client.initConversation(
+    // A verified native conversation already has an upstream head to continue.
+    if (projectId ? !conversation.conversationId : !conversation.initialized) {
+      const init = await abortable(client.initConversation(
         {
           timezone: opts.timezone ?? "UTC",
           timezoneOffsetMin: opts.timezoneOffsetMin ?? 0,
@@ -230,11 +233,10 @@ export async function runChat(
         },
         controller.signal,
       ), controller.signal);
-      if (projectId && ((init.raw.gizmo_id !== undefined && init.raw.gizmo_id !== projectId) ||
-        (conversation.conversationId && init.raw.conversation_id != null && init.raw.conversation_id !== conversation.conversationId))) {
+      if (projectId && init.raw.gizmo_id !== undefined && init.raw.gizmo_id !== projectId) {
         throw projectConflict("ChatGPT initialized a different Project or conversation. The Thread was kept unchanged.");
       }
-      if (projectId && !conversation.conversationId) {
+      if (projectId) {
         const id = init.raw.conversation_id;
         if (typeof id !== "string" || !nativeConversationId.test(id)) {
           throw projectConflict("ChatGPT did not allocate an empty Project conversation. Open the native Project, start a chat, and link it to this Thread.");

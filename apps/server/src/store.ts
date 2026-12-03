@@ -20,6 +20,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AuthenticatedWorkspaceOwner,
   ConversationSessionState,
   NormalizedConversationEvent,
   RemoteConversationSummary,
@@ -113,6 +114,7 @@ export interface StoredSession {
   savedAt: string;
   assetLinkGeneration?: string;
   accountId?: string;
+  workspaceOwner?: AuthenticatedWorkspaceOwner;
   cachedAccessToken?: string;
   cachedAccessTokenExpiresAt?: number;
   turnstileToken?: string;
@@ -147,8 +149,8 @@ function migrateLegacyStore(): void {
   }
 }
 migrateLegacyStore();
-const storedAccountId = getSession()?.accountId;
-if (storedAccountId) claimDefaultAccountData(storedAccountId);
+const storedSession = getSession();
+if (storedSession?.accountId && !storedSession.workspaceOwner) claimDefaultAccountData(storedSession.accountId);
 
 export function databaseHealthy(): boolean {
   return (db.prepare("SELECT 1 AS ok").get() as { ok: number }).ok === 1;
@@ -205,10 +207,12 @@ export function setHotkeys(accountId: string, hotkeys: Record<string, string>): 
 
 export function saveVerifiedSession(
   sessionToken: string,
-  accountId?: string,
+  account?: string | AuthenticatedWorkspaceOwner,
   deviceId?: string,
   turnstileToken?: string,
 ): StoredSession {
+  const workspaceOwner = typeof account === "object" ? account : undefined;
+  const accountId = workspaceOwner ? `workspace:${workspaceOwner.workspaceId}:${workspaceOwner.ownerId}` : typeof account === "string" ? account : undefined;
   changedSession();
   const prior = getSession();
   const isSameSession = Boolean(
@@ -227,6 +231,7 @@ export function saveVerifiedSession(
     savedAt: new Date().toISOString(),
     assetLinkGeneration: randomUUID(),
     ...(accountId ? { accountId } : {}),
+    ...(workspaceOwner ? { workspaceOwner } : {}),
     ...(effectiveTurnstile ? { turnstileToken: effectiveTurnstile } : {}),
     ...(effectiveTurnstileSavedAt ? { turnstileTokenSavedAt: effectiveTurnstileSavedAt } : {}),
   };
@@ -779,6 +784,27 @@ function restoreWorkbenchReceipts(conversationId: string, snapshot: Record<strin
   }
 }
 
+function hasCompletedRemoteReply(mapping: Record<string, unknown>, tip: string): boolean {
+  const seen = new Set<string>();
+  let cursor = tip;
+  while (Object.hasOwn(mapping, cursor) && !seen.has(cursor)) {
+    seen.add(cursor);
+    const node = remoteEntry(mapping[cursor]);
+    if (!node) return false;
+    const visible = visibleRemoteMessage(node);
+    if (visible) return visible.role === "assistant" && visible.message.status === "finished_successfully";
+    // A completed visible reply can be followed by a hidden, terminal assistant note.
+    const message = remoteEntry(node.message);
+    if (remoteEntry(message?.author)?.role !== "assistant" ||
+      remoteEntry(message?.content)?.content_type !== "text" ||
+      remoteEntry(message?.metadata)?.is_visually_hidden_from_conversation !== true ||
+      message?.status !== "finished_successfully" || message?.end_turn !== true ||
+      message?.recipient !== "all" || typeof node.parent !== "string") return false;
+    cursor = node.parent;
+  }
+  return false;
+}
+
 export function appendRemoteConversation(
   conversation: StoredConversation,
   snapshot: Record<string, unknown>,
@@ -826,8 +852,7 @@ export function appendRemoteConversation(
     chain.push(node);
     cursor = node.parent;
   }
-  const latest = visibleRemoteMessage(Object.hasOwn(mapping, tip) ? mapping[tip] : undefined);
-  if (changed && (latest?.role !== "assistant" || latest.message.status !== "finished_successfully")) {
+  if (changed && !hasCompletedRemoteReply(mapping, tip)) {
     throw conflict("The latest ChatGPT reply is not confirmed complete yet");
   }
 
