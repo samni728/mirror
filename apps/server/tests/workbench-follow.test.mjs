@@ -224,6 +224,47 @@ test.describe("server / workbench scheduled continuation", () => {
     }
   });
 
+  test("several official tasks use one verified Thread turn and one batch receipt", async () => {
+    seed();
+    writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
+    process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
+    process.env.MIRROR_WORKBENCH_ONLY = "1";
+    const app = await buildApp();
+    const sent = [];
+    const restore = installBackend({ sent, nativeTool: "paired" });
+    const tasks = [
+      { nexus_project: "mirror", node_id: "node_h200", task_id: "tsk_mirror", step_id: "step_02" },
+      { nexus_project: "nexusdock", node_id: "node_mac_m2", task_id: "tsk_board", step_id: "step_07" },
+    ];
+    const body = { idempotency_key: "b".repeat(64), conversation_id: upstreamId, project_id: projectId, tasks };
+    try {
+      assert.equal((await post(app, { ...body, tasks: [tasks[0], { ...tasks[0], step_id: "step_03" }] })).statusCode, 400);
+      const tooMany = Array.from({ length: 7 }, (_, slot) => ({ ...tasks[0], task_id: `tsk_${slot}` }));
+      assert.equal((await post(app, { ...body, tasks: tooMany })).statusCode, 400);
+      const wrongThread = { ...body, conversation_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+      assert.deepEqual((await post(app, wrongThread)).json(), reply(wrongThread, "not_dispatched", "scope_mismatch"));
+      const accepted = await post(app, body);
+      assert.equal(accepted.statusCode, 200);
+      assert.deepEqual(accepted.json(), reply(body, "in_progress"));
+      const completed = { ...reply(body, "completed"), nexus_tool_verified: true };
+      assert.deepEqual(await terminal(app, body), completed);
+      assert.deepEqual((await post(app, { ...body, tasks: [...tasks].reverse() })).json(), completed);
+      const revised = { ...body, tasks: [tasks[0], { ...tasks[1], step_id: "changed" }] };
+      assert.deepEqual((await post(app, revised)).json(), reply(revised, "not_dispatched", "key_scope_mismatch"));
+      const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
+      assert.equal(turns.length, 1);
+      assert.equal(turns[0].body.conversation_id, upstreamId);
+      assert.equal(turns[0].body.conversation_mode.gizmo_id, projectId);
+      const prompt = turns[0].body.messages[0].content.parts[0];
+      assert.match(prompt, /^@nexusdock /);
+      for (const task of tasks) for (const value of Object.values(task)) assert.ok(prompt.includes(value));
+      assert.doesNotMatch(prompt, /local-project-secret|local-memory-secret/);
+    } finally {
+      restore();
+      await app.close();
+    }
+  });
+
   test("only an actual same-turn native tool pair sets the durable verification flag", async () => {
     const app = await buildApp();
     try {

@@ -14,16 +14,26 @@ import { nativeProjectId, projectConflict } from "./workbench-project.js";
 export const followResumePath = "/api/workbench/follows/resume";
 const preflightLeaseMs = 120_000;
 const officialId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
-const requestBody = z.object({
-  idempotency_key: z.string().regex(/^[a-f0-9]{64}$/),
-  project_id: z.string().regex(nativeProjectId),
-  conversation_id: z.string().uuid(),
+const taskReference = z.object({
   nexus_project: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
   node_id: officialId,
   task_id: officialId,
   step_id: officialId,
-  status_only: z.boolean().default(false),
 }).strict();
+const followScope = z.object({
+  idempotency_key: z.string().regex(/^[a-f0-9]{64}$/),
+  project_id: z.string().regex(nativeProjectId),
+  conversation_id: z.string().uuid(),
+  status_only: z.boolean().default(false),
+});
+const singleFollow = followScope.merge(taskReference).strict();
+const sharedFollow = followScope.extend({
+  tasks: z.array(taskReference).min(1).max(6).refine(
+    tasks => new Set(tasks.map(officialTaskKey)).size === tasks.length,
+    "Each official node and task pair may appear only once",
+  ),
+}).strict();
+const requestBody = z.union([singleFollow, sharedFollow]);
 
 export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undefined {
   const file = process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE;
@@ -44,6 +54,7 @@ export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undef
 }
 
 type ResumeBody = z.infer<typeof requestBody>;
+type OfficialTaskReference = z.infer<typeof taskReference>;
 type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown";
 type State = "completed" | "in_progress" | "uncertain" | "not_dispatched" | "preflight_resumable";
 
@@ -57,7 +68,11 @@ function result(body: ResumeBody, state: State, reason?: Reason) {
   };
 }
 
-function followPrompt(body: ResumeBody): string {
+function officialTaskKey(task: OfficialTaskReference): string {
+  return `${task.node_id}/${task.task_id}`;
+}
+
+function followPrompt(body: OfficialTaskReference): string {
   return [
     "This scheduled NexusDock Follow authorizes continuing one specific AgentDock Task step.",
     "First call the selected NexusDock App's agentdock_context tool. Verify that the result identifies the requested node. Stop if the native App cannot confirm it.",
@@ -70,6 +85,17 @@ function followPrompt(body: ResumeBody): string {
     "If the official record is unavailable, conflicts, has changed, or is already complete, report the condition and stop.",
     "Continue only this step and within its existing authorizations. Do not start other steps, change scope, approve a review, deploy, or bypass approvals.",
     "If the step needs review, deployment, or an approval, leave it for a human. Leave the result in AgentDock for the normal Final Review.",
+  ].join("\n");
+}
+
+function sharedFollowPrompt(tasks: OfficialTaskReference[]): string {
+  return [
+    "This NexusDock Follow contains several separately authorized AgentDock Task checkpoints in one turn.",
+    "Call the selected NexusDock App's agentdock_context tool once. For each entry, use NexusDock to verify its listed node, the official Task, its project, and its current pending Step before acting.",
+    JSON.stringify(tasks),
+    "Each entry has its own scope. Use only that task's authorized project context and files. Keep other projects' memory and instructions out of that task.",
+    "Continue only the listed pending step. If it is unavailable, has changed, is blocked, or needs approval or Final Review, leave it at its current checkpoint and report the reason for that task.",
+    "Record progress on each official Task through NexusDock. Return a brief result for each task ID. Treat completion of this chat turn as a transport result and leave official acceptance to Final Review.",
   ].join("\n");
 }
 
@@ -107,7 +133,10 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     const { idempotency_key: key, status_only: statusOnly, ...scope } = body;
     const accountId = getSession()?.accountId;
     if (!accountId) return result(body, "not_dispatched", "scope_mismatch");
-    const scopeHash = fingerprintValue([accountId, scope]);
+    const canonicalScope = "tasks" in scope
+      ? { ...scope, tasks: [...scope.tasks].sort((a, b) => officialTaskKey(a).localeCompare(officialTaskKey(b), "en")) }
+      : scope;
+    const scopeHash = fingerprintValue([accountId, canonicalScope]);
     const prior = getWorkbenchFollowReceipt(key);
     if (statusOnly) {
       if (prior?.scopeHash === scopeHash && prior.state === "entered" && prior.dispatchPhase === "preflight" && !active.has(key)) {
@@ -132,7 +161,7 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
 
     active.add(key);
     let dispatched = false;
-    const prompt = followPrompt(body);
+    const prompt = "tasks" in canonicalScope ? sharedFollowPrompt(canonicalScope.tasks) : followPrompt(canonicalScope);
     void runChat({
       conversationId, prompt, upstreamPrompt: workbenchNexusPrompt(prompt, true), useNexusDock: true,
       scheduledFollow: {
