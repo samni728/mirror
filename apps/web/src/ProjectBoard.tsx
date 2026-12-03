@@ -29,6 +29,7 @@ type OfficialSummary = { taskId: string; title: string;
   review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean; };
 type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; threadId?: string | null;
   localTaskId?: string | null; dueDate?: string | null; stepId?: string | null; stepStatus?: string | null;
+  connectionAuthorization?: "device_access" | "connection";
   available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
 type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
 type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
@@ -557,10 +558,16 @@ function needsReceiptReview(row: BoardRow): boolean {
     row.state !== "completed" && row.state !== "cancelled");
 }
 
+function approvalLabel(reason?: string): string | undefined {
+  if (reason === "device_access") return "设备待授权";
+  if (reason === "connection") return "连接待授权";
+  if (reason === "approval") return "待授权";
+}
+
 function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnapshot): boolean {
   if (filter === "all") return true;
   if (filter === "unassigned") return Boolean(row.unassigned && row.state !== "completed" && row.state !== "cancelled");
-  const waitingApproval = row.official?.requiresApproval || row.unassigned?.requiresApproval;
+  const waitingApproval = row.official?.requiresApproval || row.unassigned?.requiresApproval || row.official?.connectionAuthorization;
   if (filter === "approval") return Boolean(waitingApproval && row.state !== "completed" && row.state !== "cancelled");
   if (filter === "attention") return !waitingApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
@@ -570,7 +577,7 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnap
 }
 
 function DailyBrief({ snapshot, select, openQueue }: {
-  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string) => void;
+  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string, projectId: string | null) => void;
 }) {
   const brief = snapshot.brief;
   const groups = brief ? [
@@ -585,17 +592,20 @@ function DailyBrief({ snapshot, select, openQueue }: {
     {brief && <div className="pb-brief-groups">{groups.map(([title, items]) => <section key={title}>
       <h3>{title}</h3>
       {!items.length && <p className="pb-meta">暂无</p>}
-      <ul className="pb-task-list">{items.map((item) => <li key={item.id}>
-        {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
-          <button type="button" className="pb-brief-link"
-            onClick={() => item.projectId ? select(item.projectId) : openQueue(item.status)}>{item.title}</button>}
-        {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
-        {item.status === "approval" && <span className="pb-state pb-review">待授权</span>}
-        {title === "进行中" && <>
-          {item.progress != null && <small className="pb-meta">{item.progress}%</small>}
-          {item.observedAt && <small className="pb-meta">上次核实 · {new Date(item.observedAt).toLocaleString()}</small>}
-        </>}
-      </li>)}</ul>
+      <ul className="pb-task-list">{items.map((item) => {
+        const approval = approvalLabel(item.status);
+        return <li key={item.id}>
+          {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
+            <button type="button" className="pb-brief-link"
+              onClick={() => item.projectId && !approval ? select(item.projectId) : openQueue(item.status, item.projectId)}>{item.title}</button>}
+          {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
+          {approval && <span className="pb-state pb-review">{approval}</span>}
+          {(title === "进行中" || (title === "需要处理" && approval)) && <>
+            {item.progress != null && <small className="pb-meta">{item.progress}%</small>}
+            {item.observedAt && <small className="pb-meta">上次核实 · {new Date(item.observedAt).toLocaleString()}</small>}
+          </>}
+        </li>;
+      })}</ul>
     </section>)}</div>}
   </details>;
 }
@@ -800,10 +810,10 @@ export default function ProjectBoard() {
             value={lookup} onChange={(event) => { setLookup(event.target.value); setRowLimit(24); }} />
           {lookup && <button type="button" onClick={() => { setLookup(""); setRowLimit(24); }}>清除查找</button>}
         </div>
-        {brief?.configured && <DailyBrief snapshot={brief} select={select} openQueue={(status) => {
-          select(null);
+        {brief?.configured && <DailyBrief snapshot={brief} select={select} openQueue={(status, projectId) => {
+          select(projectId);
           setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" ? "attention" :
-            status === "approval" ? "approval" : "unassigned");
+            approvalLabel(status) ? "approval" : "unassigned");
         }} />}
         <div className="pb-counts pb-board-filters" data-has-inventory={inventorySources.length > 0} aria-label="任务汇总">
           {(Object.entries(boardFilters) as [BoardFilter, string][]).filter(([key]) => key !== "unassigned" || inventorySources.length > 0).map(([key, label]) => {
@@ -881,7 +891,8 @@ export default function ProjectBoard() {
                   {evidence && ` · ${evidence.completedSteps}/${evidence.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
                 {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
-                {matchesFilter(row, "approval", follow) && <span className="pb-state pb-review">待授权</span>}
+                {matchesFilter(row, "approval", follow) &&
+                  <span className="pb-state pb-review">{approvalLabel(task?.connectionAuthorization) ?? "待授权"}</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
                 <div className="pb-actions">
                   {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id} disabled={!snapshot.projects.length}

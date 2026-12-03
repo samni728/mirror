@@ -209,14 +209,19 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
   test("an accepted device grant starts the exact staged read-only task sync across a restart", async (t) => {
     const store = await import("../dist/store.js");
     const sync = await import("../dist/workbench-nexus-task-sync.js");
+    const { registerBoardNexusEvidence } = await import("../dist/project-board-nexus-evidence.js");
+    const { projectDailyBrief } = await import("../dist/workbench-daily-brief.js");
     const root = mkdtempSync(join(dir, "staged-task-sync-"));
     const requestFile = join(root, "oauth-request.json");
     const oauthFile = join(root, "oauth-session.json");
     const active = join(root, "task-sync.json");
     const staged = join(root, "task-sync.awaiting-device.json");
+    const evidenceFile = join(root, "board-evidence.json");
     const previous = { MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE,
-      MIRROR_BOARD_NEXUS_CONFIG_FILE: process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE };
-    Object.assign(process.env, { MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: requestFile, MIRROR_BOARD_NEXUS_CONFIG_FILE: active });
+      MIRROR_BOARD_NEXUS_CONFIG_FILE: process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE,
+      MIRROR_BOARD_NEXUS_EVIDENCE_FILE: process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE };
+    Object.assign(process.env, { MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: requestFile, MIRROR_BOARD_NEXUS_CONFIG_FILE: active,
+      MIRROR_BOARD_NEXUS_EVIDENCE_FILE: evidenceFile });
     t.after(() => {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];
@@ -233,10 +238,17 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
     const link = "https://nexus.example/authorize#nxl_" + "l".repeat(43);
     store.saveVerifiedSession("scoped-handoff-session", accountId, "approved-device");
     const project = store.createWorkbenchProject(accountId, { name: "Staged project", folder: "", model: "auto", instructions: "", memory: "" });
+    const otherProject = store.createWorkbenchProject(accountId, { name: "Other project", folder: "", model: "auto", instructions: "", memory: "" });
     const config = { url: scopeUrl, oauthSessionFile: oauthFile, accountId, targets: [{ projectId: project.id, nodeId, taskId }] };
     const write = (file, data) => writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
     const oauth = { url: scopeUrl, accountId, clientId, accessToken: "staged-access", refreshToken: "staged-refresh", expiresAt: Date.now() + 3600_000 };
     write(staged, config);
+    const snapshot = { id: taskId, title: "Read without dispatch", status: "active", completedSteps: 1, totalSteps: 2,
+      review: "not_started", observedAt: new Date().toISOString() };
+    write(evidenceFile, [
+      { accountId, projectId: project.id, tasks: [{ ...snapshot, nodeId }] },
+      { accountId, projectId: otherProject.id, tasks: [{ ...snapshot, nodeId: "node_other_fixture" }] },
+    ]);
     write(oauthFile, oauth);
     write(requestFile, { issuer: "https://nexus.example", clientId, state: "s".repeat(48), verifier: "k".repeat(48),
       redirectUri: origin + nexusEnrollmentCallbackPath, accountId,
@@ -272,13 +284,28 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
     };
     const app = Fastify();
     registerNexusEnrollmentCallback(app);
+    registerBoardNexusEvidence(app, () => accountId);
+    const official = async () => {
+      const response = await app.inject({ url: "/api/workbench/board/official" });
+      assert.equal(response.statusCode, 200);
+      return response.json().tasks;
+    };
     try {
       assert.deepEqual(calls, []);
       assert.equal(sync.nexusBoardAuthorization(accountId), "device_authorization_required");
+      const waiting = await official();
+      assert.deepEqual(waiting.filter((task) => task.connectionAuthorization).map((task) =>
+        [task.projectId, task.nodeId, task.taskId, task.connectionAuthorization]), [[project.id, nodeId, taskId, "device_access"]]);
+      const clock = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles",
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" });
+      const brief = projectDailyBrief(store.getWorkbenchBoard(accountId), waiting, clock, new Date());
+      assert.deepEqual(brief.attention.map(({ projectId, status, progress }) => [projectId, status, progress]),
+        [[project.id, "device_access", 50]]);
       const approved = await app.inject({ method: "POST", url: "/mirror/nexus-device-access",
         headers: { host: "mirror.example:8802", origin }, payload: { key: nonce, authorizationUrl: link } });
       assert.deepEqual(approved.json(), { ok: true, taskSync: "pending" });
       assert.equal(sync.nexusBoardAuthorization(accountId), "verifying_device_access");
+      assert.ok((await official()).every((task) => !task.connectionAuthorization));
       assert.deepEqual(calls, [{ name: "authorize_connection", arguments: { authorization_url: link } }]);
       stop();
       stop = sync.startNexusTaskSync(() => accountId);

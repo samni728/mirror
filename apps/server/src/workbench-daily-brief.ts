@@ -65,6 +65,9 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
     if (task.status === "cancelled") continue;
     if (task.dueDate) due.push(item);
     if (task.requiresApproval) attention.push({ ...item, status: "approval" });
+    else if ("connectionAuthorization" in task && task.connectionAuthorization) {
+      attention.push({ ...item, status: task.connectionAuthorization });
+    }
     else if (task.status === "completed" || task.phase === "review" || task.phase === "final_review" || task.phase === "closeout") {
       attention.push({ ...item, status: "review" });
     }

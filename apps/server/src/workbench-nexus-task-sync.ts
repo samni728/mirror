@@ -215,6 +215,15 @@ function connectionReady(config: TaskSyncConfig): boolean {
     nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) === "ready";
 }
 
+export function pendingBoardTaskAuthorization(accountId: string) {
+  const config = loadConfig(accountId);
+  if (!config) return (stagedTaskConfig(accountId)?.config.targets ?? []).map(({ projectId, nodeId, taskId }) =>
+    ({ projectId, nodeId, taskId, reason: "device_access" as const }));
+  if (config.credential.kind !== "oauth" ||
+      nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) !== "authorization_required") return [];
+  return config.targets.map(({ projectId, nodeId, taskId }) => ({ projectId, nodeId, taskId, reason: "connection" as const }));
+}
+
 export function nexusBoardAuthorization(accountId: string) {
   if (accountId === "default") return "account_unverified";
   const config = loadConfig(accountId);

@@ -45,7 +45,8 @@ test("filters the overview and opts available official tasks in together", async
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/daily-brief")) return route.fulfill({ json: {
       configured: true, timeZone: "America/Los_Angeles", brief: {
-        day: "2026-12-03", generatedAt: "2026-12-03T18:00:00Z", completed: [], attention: [],
+        day: "2026-12-03", generatedAt: "2026-12-03T18:00:00Z", completed: [],
+        attention: [{ id: "access", projectId: "project-a", title: "同步 Mac M2 任务", status: "device_access", progress: 50 }],
         inProgress: [{ id: "active-brief", projectId: "project-a", title: "本轮待续", status: "active", progress: 63 }],
         weekDue: [{ id: "planned", projectId: "project-a", title: "本周验收网站", status: "in_progress", dueDate: "2026-12-05" }],
         overdue: [],
@@ -67,6 +68,8 @@ test("filters the overview and opts available official tasks in together", async
         available: true, officialProjectVerified: true, enabled: false },
       { projectId: "project-b", taskId: "approval", title: "等待授权", status: "blocked", completedSteps: 0, totalSteps: 2,
         requiresApproval: true, available: true, officialProjectVerified: true, enabled: false },
+      { projectId: "project-a", taskId: "access", title: "同步 Mac M2 任务", status: "active", completedSteps: 1, totalSteps: 2,
+        connectionAuthorization: "device_access", available: false, officialProjectVerified: false, enabled: false },
     ] } });
     return route.fulfill({ json: { projects: [
       { id: "project-a", name: "网站", threads: [{ id: "original-thread", title: "已有会话", lastUserMessageAt: discussion }] },
@@ -86,11 +89,18 @@ test("filters the overview and opts available official tasks in together", async
   await expect(page.getByText("本周验收网站")).toBeVisible();
   await expect(page.getByText("本轮待续", { exact: true })).toBeVisible();
   await expect(page.getByText("63%", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "同步 Mac M2 任务", exact: true }).click();
+  await expect(page.getByRole("button", { name: "待授权 1", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("region", { name: "任务列表" }).getByText("设备待授权", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "所有项目", exact: true }).click();
   await page.getByRole("button", { name: "今天聊过待跟进 1" }).click();
   await expect(page.getByText("检查前端")).toBeVisible();
   await expect(page.getByText("完成发布")).toBeHidden();
-  await page.getByRole("button", { name: "待授权 1" }).click();
+  await page.getByRole("button", { name: "待授权 2" }).click();
   await expect(page.getByText("等待授权")).toBeVisible();
+  await expect(page.getByRole("region", { name: "任务列表" }).getByText("同步 Mac M2 任务", { exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "任务列表" }).getByText("设备待授权", { exact: true })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "自动跟进 同步 Mac M2 任务" })).toBeDisabled();
   await expect(page.getByText("检查前端")).toBeHidden();
   await page.getByRole("button", { name: "待我处理 2" }).click();
   await expect(page.getByText("等待验收")).toBeVisible();

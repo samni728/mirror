@@ -2,7 +2,7 @@ import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
-import { nexusBoardAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+import { nexusBoardAuthorization, pendingBoardTaskAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
@@ -56,6 +56,8 @@ async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
 const evidenceKey = ({ nodeId, taskId }: { nodeId?: string; taskId: string }) => `${nodeId ?? ""}/${taskId}`;
+const projectEvidenceKey = (task: { projectId: string; nodeId?: string; taskId: string }) =>
+  `${task.projectId}/${evidenceKey(task)}`;
 
 export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"]) {
   const allowed = new Map(projects.map(({ id, threads }) => [id, new Set(threads.map((thread) => thread.id))]));
@@ -96,6 +98,7 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
   });
   const all = [...projected, ...projectedInventory];
   const local = new Map(planned.map((task) => [task.id, task]));
+  const authorization = new Map(pendingBoardTaskAuthorization(accountId).map((task) => [projectEvidenceKey(task), task.reason]));
   const assigned = new Map<string, number>();
   for (const { localTaskId, projectId } of all) {
     if (localTaskId && local.get(localTaskId)?.projectId === projectId) {
@@ -107,7 +110,9 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
     const linked = plan?.projectId === task.projectId ? plan : undefined;
     const threads = allowed.get(task.projectId);
     const threadId = [task.threadId, linked?.threadId].find((id) => id && threads?.has(id)) ?? null;
-    return { ...task, threadId, localTaskId: linked?.id ?? null, dueDate: linked?.dueDate ?? null };
+    const connectionAuthorization = authorization.get(projectEvidenceKey(task));
+    return { ...task, threadId, localTaskId: linked?.id ?? null, dueDate: linked?.dueDate ?? null,
+      ...(connectionAuthorization ? { connectionAuthorization } : {}) };
   });
   const unassigned = [...candidates.values()].filter((task) => !alreadyProjected(task) && !linked.has(evidenceKey(task)));
   return { boardTasks, candidates, alreadyProjected, unassigned,
