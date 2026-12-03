@@ -601,6 +601,78 @@ export function deleteWorkbenchBoardRelation(accountId: string, sourceId: string
   return result.changes > 0 || Boolean(getWorkbenchProject(accountId, sourceId) && getWorkbenchProject(accountId, targetId));
 }
 
+interface LocalAgentProfileFields {
+  name: string;
+  role: string;
+  instructions: string;
+}
+
+interface LocalAgentProfile extends LocalAgentProfileFields {
+  updatedAt: string;
+}
+
+interface WorkbenchLocalNoteFields {
+  title: string;
+  content: string;
+}
+
+interface WorkbenchLocalNote extends WorkbenchLocalNoteFields {
+  id: string;
+  updatedAt: string;
+}
+
+const localAgentProfileFields = "name, role, instructions, updated_at AS updatedAt";
+const localNoteFields = "id, title, content, updated_at AS updatedAt";
+
+export function getLocalAgentProject(accountId: string, projectId: string) {
+  db.exec("BEGIN");
+  try {
+    if (!getWorkbenchProject(accountId, projectId)) {
+      db.exec("COMMIT");
+      return;
+    }
+    const profile = db.prepare(`SELECT ${localAgentProfileFields} FROM workbench_local_agent_profiles WHERE project_id = ?`)
+      .get(projectId) as LocalAgentProfile | undefined;
+    const notes = db.prepare(`SELECT ${localNoteFields} FROM workbench_local_notes WHERE project_id = ? ORDER BY updated_at DESC, id`)
+      .all(projectId) as unknown as WorkbenchLocalNote[];
+    db.exec("COMMIT");
+    return { profile: profile ?? null, notes };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function saveLocalAgentProfile(accountId: string, projectId: string, patch: Partial<LocalAgentProfileFields>) {
+  const { name, role, instructions } = patch;
+  return db.prepare(`
+    INSERT INTO workbench_local_agent_profiles (project_id, name, role, instructions, updated_at)
+    SELECT id, ?, ?, ?, ? FROM workbench_projects WHERE id = ? AND account_id = ?
+    ON CONFLICT (project_id) DO UPDATE SET name = COALESCE(?, workbench_local_agent_profiles.name),
+      role = COALESCE(?, workbench_local_agent_profiles.role), instructions = COALESCE(?, workbench_local_agent_profiles.instructions),
+      updated_at = excluded.updated_at
+    RETURNING ${localAgentProfileFields}
+  `).get(name ?? "", role ?? "", instructions ?? "", new Date().toISOString(), projectId, accountId,
+    name ?? null, role ?? null, instructions ?? null) as LocalAgentProfile | undefined;
+}
+
+export function createWorkbenchLocalNote(accountId: string, projectId: string, fields: WorkbenchLocalNoteFields) {
+  return db.prepare(`
+    INSERT INTO workbench_local_notes (id, project_id, title, content, updated_at)
+    SELECT ?, p.id, ?, ?, ? FROM workbench_projects p WHERE p.id = ? AND p.account_id = ?
+      AND (SELECT COUNT(*) FROM workbench_local_notes n WHERE n.project_id = p.id) < 50
+    RETURNING ${localNoteFields}
+  `).get(randomUUID(), fields.title, fields.content, new Date().toISOString(), projectId, accountId) as WorkbenchLocalNote | undefined;
+}
+
+export function updateWorkbenchLocalNote(accountId: string, projectId: string, noteId: string, patch: Partial<WorkbenchLocalNoteFields>) {
+  return db.prepare(`
+    UPDATE workbench_local_notes SET title = COALESCE(?, title), content = COALESCE(?, content), updated_at = ?
+    WHERE id = ? AND project_id = ? AND EXISTS (SELECT 1 FROM workbench_projects p WHERE p.id = ? AND p.account_id = ?)
+    RETURNING ${localNoteFields}
+  `).get(patch.title ?? null, patch.content ?? null, new Date().toISOString(), noteId, projectId, projectId, accountId) as WorkbenchLocalNote | undefined;
+}
+
 export interface LiveNexusTaskScope {
   projectId: string;
   nodeId: string;

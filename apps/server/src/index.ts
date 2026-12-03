@@ -4,6 +4,7 @@ import { registerConversionRoutes } from "./conversion-routes.js";
 import { registerWorkbenchRoutes } from "./workbench-routes.js";
 import { registerBoardGitHub } from "./project-board-github.js";
 import { registerBoardNexusEvidence } from "./project-board-nexus-evidence.js";
+import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
 import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
 import { registerLiveNexusBoard, startNexusTaskSync } from "./workbench-nexus-task-sync.js";
 import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute } from "./workbench-follow.js";
@@ -551,6 +552,7 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
 registerWorkbenchRoutes(app, accountKey, streamChat);
 registerBoardGitHub(app, accountKey);
 registerBoardNexusEvidence(app, accountKey);
+registerLocalAgentProfileRoutes(app, accountKey);
 registerLiveNexusBoard(app, accountKey);
 const runFollow = registerWorkbenchFollowRoute(app, followServiceToken);
 registerBoardFollowScheduler(app, runFollow, accountKey);

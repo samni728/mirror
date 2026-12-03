@@ -20,6 +20,9 @@
   outline-offset: 3px;
 }
 
+.wb-app.wb-embedded { grid-template-rows: minmax(0, 1fr); }
+.wb-app.wb-embedded .wb-toolbar > a { text-decoration: none; }
+
 .wb-topbar {
   grid-column: 1 / -1;
   display: flex;

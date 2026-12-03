@@ -162,6 +162,25 @@ const migrations = [
       );
     `);
   },
+  function workbenchLocalAgentProfile(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_local_agent_profiles (
+        project_id TEXT PRIMARY KEY REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE workbench_local_notes (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX workbench_local_notes_project_idx ON workbench_local_notes (project_id, updated_at DESC);
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

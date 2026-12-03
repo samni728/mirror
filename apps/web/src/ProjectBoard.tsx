@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { embeddedWorkbenchPath, inEmbeddedWorkbench } from "./workbench-embedded.js";
+import LocalAgentProfile from "./LocalAgentProfile.js";
 
 type Mode = "chat" | "work";
 type Period = "day" | "week" | "month" | "all";
@@ -60,7 +62,11 @@ function inPeriod(task: Task, period: Period, today: Date): boolean {
 function threadUrl(projectId: string, mode: Mode, taskId?: string): string {
   const query = new URLSearchParams({ project: projectId, new: "1", mode });
   if (taskId) query.set("task", taskId);
-  return `/mirror/workbench?${query}`;
+  return embeddedWorkbenchPath(`/mirror/workbench?${query}`);
+}
+
+function existingThreadUrl(id: string): string {
+  return embeddedWorkbenchPath(`/mirror/workbench?thread=${encodeURIComponent(id)}`);
 }
 
 function projectPath(id: string): string { return `/projects/${encodeURIComponent(id)}`; }
@@ -225,7 +231,7 @@ function OfficialEvidence({ projectId, threads }: { projectId: string; threads: 
     const shared = threads.find((thread) => thread.upstreamConversationId === follow?.conversationId);
     return <section className="pb-section"><div className="pb-row"><h3>NexusDock 官方任务</h3>
       <button type="button" onClick={() => void refresh()} disabled={Boolean(pending)}>立即同步</button></div>
-      {follow?.configured && <p className="pb-meta">每 {Math.round((follow.intervalSeconds ?? 1_800) / 60)} 分钟最多发送一批。{shared && <a href={`/mirror/workbench?thread=${encodeURIComponent(shared.id)}`}>打开共享 Thread</a>}</p>}
+      {follow?.configured && <p className="pb-meta">每 {Math.round((follow.intervalSeconds ?? 1_800) / 60)} 分钟最多发送一批。{shared && <a href={existingThreadUrl(shared.id)}>打开共享 Thread</a>}</p>}
       <ul className="pb-task-list">{live.tasks.map((task) => {
         const receipt = follow?.tasks.find((row) => row.projectId === projectId && row.taskId === task.taskId && row.nodeId === task.nodeId);
         const canEnable = Boolean(follow?.configured && task.available && task.officialProjectVerified && task.status === "active");
@@ -292,14 +298,14 @@ function ProjectDetail({ project, snapshot, reload, select }: {
         <div><strong>{task.title}</strong><small>{task.dueDate ?? "未安排日期"}</small></div>
         <State state={task.state} /><Progress value={task.progress} />
         <div className="pb-actions">
-          <a href={task.threadId ? `/mirror/workbench?thread=${encodeURIComponent(task.threadId)}` : threadUrl(project.id, "work", task.id)}>{task.threadId ? "继续原 Thread" : "开始 Work"}</a>
+          <a href={task.threadId ? existingThreadUrl(task.threadId) : threadUrl(project.id, "work", task.id)}>{task.threadId ? "继续原 Thread" : "开始 Work"}</a>
           <button type="button" onClick={() => setEditing(task)}>编辑</button>
         </div>
       </li>)}</ul>
     </section>
     <section className="pb-section"><h3>Thread</h3>
       {project.threads.length ? <ul className="pb-threads">{project.threads.map((thread) => <li key={thread.id}>
-        <span className="pb-mode">{thread.mode === "work" ? "Work" : "Chat"}</span><a href={`/mirror/workbench?thread=${encodeURIComponent(thread.id)}`}>{thread.title}</a>
+        <span className="pb-mode">{thread.mode === "work" ? "Work" : "Chat"}</span><a href={existingThreadUrl(thread.id)}>{thread.title}</a>
       </li>)}</ul> : <p className="pb-meta">暂无 Thread。</p>}
     </section>
     <section className="pb-section"><h3>项目关联</h3>
@@ -325,10 +331,12 @@ function ProjectDetail({ project, snapshot, reload, select }: {
     </section>
     <section className="pb-section"><h3>GitHub 同步</h3><Repository key={project.id} project={project} reload={reload} /></section>
     <OfficialEvidence projectId={project.id} threads={snapshot.projects.flatMap((item) => item.threads)} />
+    <LocalAgentProfile projectId={project.id} />
   </article>;
 }
 
 export default function ProjectBoard() {
+  const embedded = inEmbeddedWorkbench();
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -357,12 +365,12 @@ export default function ProjectBoard() {
     return () => controller.abort();
   }, [revision]);
 
-  return <div className="pb-app" lang="zh-CN">
-    <header className="pb-top"><a href="/mirror/project-board" className="pb-brand"><span aria-hidden="true">◈</span> Mirror</a>
+  return <div className={`pb-app${embedded ? " pb-embedded" : ""}`} lang="zh-CN">
+    {!embedded && <header className="pb-top"><a href="/mirror/project-board" className="pb-brand"><span aria-hidden="true">◈</span> Mirror</a>
       <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
-    </header>
+    </header>}
     <main className="pb-main">
-      <div className="pb-row pb-masthead"><h1>项目总览</h1><a className="pb-button pb-primary" href="/mirror/workbench?new=project">新建项目</a></div>
+      <div className="pb-row pb-masthead"><h1>项目总览</h1><a className="pb-button pb-primary" href={embeddedWorkbenchPath("/mirror/workbench?new=project")}>新建项目</a></div>
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>

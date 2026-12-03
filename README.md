@@ -41,7 +41,9 @@ The conversion API exposes LoaF, PngSpeak, gptgif, and gptgif v4 under `/api/con
 
 ## Project workbench
 
-Open `/mirror/project-board` for the Mirror-native dashboard. The links in Mirror controls, Playground, and Workbench use the same origin. Create a project in Workbench, add dated tasks and directed project relationships in the dashboard, and open a task's existing Thread or start a Work Thread. The database records the task-to-Thread link in the same transaction as creation. The agenda shows today, the local calendar week and month, or all tasks. Completed and current progress values come from the tasks stored in Mirror.
+In the proxied ChatGPT page, open **项目进度** immediately below the native Plugins icon in the far-left rail. The board and its Workbench views occupy the original ChatGPT center pane. **返回 ChatGPT** restores the current native chat and draft. `/mirror/project-board` remains the same-origin address for bookmarked project links. Create a project in Workbench, add dated tasks and directed project relationships in the dashboard, and open a task's existing Thread or start a Work Thread. The database records the task-to-Thread link in the same transaction as creation. The agenda shows today, the local calendar week and month, or all tasks. Completed and current progress values come from the tasks stored in Mirror.
+
+The project's **本地 Agent 档案** and its notes are stored in Mirror's SQLite database. The existing project prompt and memory settings remain explicit per-turn inputs. Local Agent fields and documents do not enter the outbound chat context.
 
 Chat is the default. Work is Mirror's task-oriented Thread mode and uses the existing ChatGPT Web chat transport. Mirror does not dispatch the separate asynchronous ChatGPT Work protocol or infer plan or Codex billing from that choice. Project, account, and verified upstream conversation rules are shared across both Mirror modes.
 

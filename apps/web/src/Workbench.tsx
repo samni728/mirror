@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readWorkbenchStream } from "./workbench-stream.js";
+import { embeddedWorkbenchPath, inEmbeddedWorkbench } from "./workbench-embedded.js";
 
 interface ThreadSummary {
   id: string;
@@ -599,16 +600,16 @@ function ThreadPanel({
           </div>
         </form>
         <div className="wb-compose-meta">
-          {work && <a href={`/mirror/project-board?project=${encodeURIComponent(project.id)}`}>Work · 查看任务进程</a>}
+          {work && <a href={embeddedWorkbenchPath(`/mirror/project-board?project=${encodeURIComponent(project.id)}`)}>Work · 查看任务进程</a>}
           <span>模型 {detail?.model ?? project.model ?? "auto"}</span>
           {includeContext && <span id="wb-context-note">项目提示词、记忆和已绑定的上下文文件会随本次消息发送给 ChatGPT，并可能留在会话记录里。</span>}
           {sending && <span role="status">正在接收回复…</span>}
         </div>
         {detail && (
           <div className="wb-native">
-            {projectUrl && <a href={projectUrl} target="_blank" rel="noopener noreferrer">打开 ChatGPT Project <span aria-hidden="true">↗</span></a>}
+            {projectUrl && <a href={projectUrl} target={inEmbeddedWorkbench() ? "_top" : "_blank"} rel="noopener noreferrer">打开 ChatGPT Project <span aria-hidden="true">↗</span></a>}
             {detail.upstreamConversationId ? <>
-              {nativeUrl && <a href={nativeUrl} target="_blank" rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>}
+              {nativeUrl && <a href={nativeUrl} target={inEmbeddedWorkbench() ? "_top" : "_blank"} rel="noopener noreferrer">在 ChatGPT 使用 NexusDock App <span aria-hidden="true">↗</span></a>}
               <button type="button" className="wb-button" disabled={sending || syncing || Boolean(pendingTurn)} onClick={() => void syncChatGpt()}>同步 ChatGPT 消息</button>
               {nativeUrl && <span>在 ChatGPT 选择 @NexusDock，等回复结束后同步。工具执行情况请查看 NexusDock 回执。</span>}
               {syncing && <span role="status">正在同步 ChatGPT 消息…</span>}
@@ -649,6 +650,7 @@ function Message({ role, content, status, nativeReceipts }: Omit<ThreadMessage, 
 }
 
 export default function Workbench() {
+  const embedded = inEmbeddedWorkbench();
   const [intent] = useState(() => new URLSearchParams(window.location.search));
   const [projects, setProjects] = useState<Project[]>([]);
   const [folderEnabled, setFolderEnabled] = useState(false);
@@ -713,8 +715,8 @@ export default function Workbench() {
   }
 
   return (
-    <div className="wb-app" lang="zh-CN">
-      <header className="wb-topbar">
+    <div className={`wb-app${embedded ? " wb-embedded" : ""}`} lang="zh-CN">
+      {!embedded && <header className="wb-topbar">
         <div className="wb-brand">
           <div className="wb-mark" aria-hidden="true"><i /><i /></div>
           <span>Mirror</span>
@@ -727,7 +729,7 @@ export default function Workbench() {
           <a href="/mirror/playground">Playground</a>
           <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT <span aria-hidden="true">↗</span></a>
         </nav>
-      </header>
+      </header>}
       <aside className={`wb-sidebar ${mobileNav ? "wb-sidebar-open" : ""}`} id="wb-sidebar" aria-label="项目与 Thread">
         <div className="wb-sidebar-head">
           <h2>项目</h2>
@@ -767,6 +769,7 @@ export default function Workbench() {
       </aside>
       <main className="wb-main">
         <div className="wb-toolbar">
+          {embedded && <a className="wb-button" href={embeddedWorkbenchPath(`/mirror/project-board${project ? `?project=${encodeURIComponent(project.id)}` : ""}`)}>返回项目进度</a>}
           <button type="button" className="wb-button wb-mobile-toggle" aria-expanded={mobileNav} aria-controls="wb-sidebar" onClick={() => setMobileNav(!mobileNav)}>项目列表</button>
           <div className="wb-heading">
             {summary && <p className="wb-project-name">{project?.name}</p>}

@@ -7,6 +7,8 @@
 .pb-brand { font-size: 18px; font-weight: 750; white-space: nowrap; }
 .pb-brand span { margin-right: 4px; color: #bee493; }
 .pb-main { max-width: 1320px; margin-inline: auto; padding: 34px clamp(16px, 4vw, 54px) 62px; }
+.pb-embedded { background: #fafaf8; }
+.pb-embedded .pb-main { padding-top: 24px; }
 .pb-row { justify-content: space-between; }
 .pb-masthead { margin-bottom: 20px; }
 .pb-masthead h1 { margin: 0; font-size: clamp(27px, 3vw, 43px); letter-spacing: -.035em; line-height: 1.16; }
