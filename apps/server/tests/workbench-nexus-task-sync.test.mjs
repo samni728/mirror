@@ -62,6 +62,25 @@ async function waitFor(predicate) {
 }
 
 test.describe("server / live Workbench Nexus task evidence", () => {
+  test("a task without a NexusDock project can be freshly read under its configured node and task IDs", async () => {
+    const { nexusProject, ...readOnlyTarget } = target;
+    writeConfig({ ...config, targets: [readOnlyTarget] });
+    const restore = installMcp(() => official({ project: undefined, title: "Verified legacy task" }));
+    const stop = live.startNexusTaskSync(() => account);
+    try {
+      assert.equal((await get()).configured, true);
+      const state = await waitFor(({ tasks }) => tasks[0]?.available === true);
+      assert.equal(state.tasks[0].title, "Verified legacy task");
+      assert.equal(state.tasks[0].officialProjectVerified, false);
+      assert.deepEqual(live.listLiveNexusTasks(account), []);
+      assert.equal((await update(true)).statusCode, 409);
+    } finally {
+      stop();
+      restore();
+      writeConfig();
+    }
+  });
+
   test("a private scoped configuration reads and stores only the official task projection", async () => {
     writeConfig();
     chmodSync(file, 0o644);

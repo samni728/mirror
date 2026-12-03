@@ -46,6 +46,7 @@ test("filters the overview and opts available official tasks in together", async
     if (url.pathname.endsWith("/daily-brief")) return route.fulfill({ json: {
       configured: true, timeZone: "America/Los_Angeles", brief: {
         day: "2026-12-03", generatedAt: "2026-12-03T18:00:00Z", completed: [], attention: [],
+        inProgress: [{ id: "active-brief", projectId: "project-a", title: "本轮待续", status: "active", progress: 63 }],
         weekDue: [{ id: "planned", projectId: "project-a", title: "本周验收网站", status: "in_progress", dueDate: "2026-12-05" }],
         overdue: [],
       },
@@ -82,6 +83,8 @@ test("filters the overview and opts available official tasks in together", async
   await expect(page.getByRole("link", { name: "打开调度对话" })).toHaveAttribute("href", "/g/g-p-example/c/shared-chat");
   await page.getByText("10:00 工作简报", { exact: true }).click();
   await expect(page.getByText("本周验收网站")).toBeVisible();
+  await expect(page.getByText("本轮待续", { exact: true })).toBeVisible();
+  await expect(page.getByText("63%", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "今天聊过待跟进 1" }).click();
   await expect(page.getByText("检查前端")).toBeVisible();
   await expect(page.getByText("完成发布")).toBeHidden();
@@ -100,5 +103,39 @@ test("filters the overview and opts available official tasks in together", async
   await page.getByRole("button", { name: "已交给 Agent 1" }).click();
   await expect(page.getByRole("checkbox", { name: "自动跟进 检查前端" })).toBeChecked();
   expect(saved).toEqual([{ enabled: true, tasks: [{ projectId: "project-a", taskId: "first" }] }]);
+});
+
+test("puts a task with an unverified dispatch receipt into the human queue and preserves its original thread", async ({ page }) => {
+  const at = "2026-12-03T18:00:00Z";
+  const onHold = { projectId: "project-a", nodeId: "node-a", taskId: "paused", title: "核对发布回执",
+    threadId: "task-thread", status: "active", stepId: "release", phase: "execute", review: "not_started",
+    available: true, enabled: true, officialProjectVerified: true, totalSteps: 2, completedSteps: 1 };
+  const receipt = { projectId: onHold.projectId, nodeId: onHold.nodeId, taskId: onHold.taskId, stepId: onHold.stepId,
+    batchId: "batch", state: "uncertain", reason: "outcome_unknown", updatedAt: at, receipts: [] };
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, tasks: [
+      receipt, { ...receipt, taskId: "accepted" },
+    ] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [
+      onHold,
+      { ...onHold, taskId: "working", title: "正在执行" },
+      { ...onHold, taskId: "accepted", title: "已独立验收", status: "completed", review: "pass", completedSteps: 2 },
+    ] } });
+    return route.fulfill({ json: { projects: [{ id: "project-a", name: "网站", threads: [
+      { id: "task-thread", title: "既有开发对话" },
+    ] }], tasks: [], relations: [], coordination: {
+      threadId: "shared-thread", nativePath: "https://chatgpt.com/g/g-p-example/c/existing-chat",
+    } } });
+  });
+  await page.goto("/mirror/project-board");
+  await expect(page.getByText("正在执行", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "待我处理 1" }).click();
+  await expect(page.getByText("核对发布回执", { exact: true })).toBeVisible();
+  await expect(page.getByText("正在执行", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("已独立验收", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("需要核对调度回执", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "查看调度对话", exact: true })).toHaveAttribute("href", "https://chatgpt.com/g/g-p-example/c/existing-chat");
+  await expect(page.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=task-thread");
 });
 });

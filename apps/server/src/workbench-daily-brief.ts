@@ -4,8 +4,10 @@ import { getSession, getWorkbenchBoard, getWorkbenchDailyBrief, saveWorkbenchDai
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
 type OfficialTasks = Awaited<ReturnType<typeof readOfficialBoardTasks>>;
-type BriefItem = { id: string; projectId: string; title: string; threadId?: string | null; status: string; dueDate?: string | null };
-type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
+type BriefItem = { id: string; projectId: string; title: string; threadId?: string | null; status: string;
+  dueDate?: string | null; progress?: number | null; observedAt?: string };
+type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; inProgress: BriefItem[];
+  attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 
 function localDay(clock: Intl.DateTimeFormat, date: Date): { day: string; hour: number } {
   const parts = Object.fromEntries(clock.formatToParts(date).map(({ type, value }) => [type, value]));
@@ -36,19 +38,22 @@ export function projectDailyBrief(board: Board, official: OfficialTasks, clock: 
   const start = offsetDay(day, -((weekday + 6) % 7));
   const end = offsetDay(start, 6);
   const completed: BriefItem[] = [];
+  const inProgress: BriefItem[] = [];
   const attention: BriefItem[] = [];
   const due: BriefItem[] = [];
   const linked = new Set(official.map(({ localTaskId }) => localTaskId));
-  for (const { id, title, projectId, state: status, threadId, updatedAt, dueDate } of board.tasks) {
+  for (const { id, title, projectId, state: status, threadId, updatedAt, dueDate, progress } of board.tasks) {
     if (linked.has(id)) continue;
-    const item = { id, title, projectId, status, threadId, dueDate };
+    const item = { id, title, projectId, status, threadId, dueDate, progress };
     if (status !== "completed" && dueDate) due.push(item);
     if (status === "completed" && localDay(clock, new Date(updatedAt)).day === day) completed.push(item);
     if (status === "review" || status === "blocked") attention.push(item);
+    else if (status === "in_progress") inProgress.push(item);
   }
   for (const task of official) {
     const item = { id: task.taskId, title: task.title, projectId: task.projectId, status: task.status,
-      threadId: task.threadId, dueDate: task.dueDate };
+      threadId: task.threadId, dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
+      observedAt: task.available ? undefined : task.observedAt };
     const updatedAt = validDate(task.updatedAt);
     if (task.review === "pass" && task.status === "completed") {
       if (updatedAt && localDay(clock, updatedAt).day === day) completed.push(item);
@@ -61,9 +66,10 @@ export function projectDailyBrief(board: Board, official: OfficialTasks, clock: 
       attention.push({ ...item, status: "review" });
     }
     else if (task.status === "blocked") attention.push(item);
+    else if (task.status === "active") inProgress.push(item);
   }
   due.sort((a, b) => a.dueDate!.localeCompare(b.dueDate!));
-  return { day, generatedAt: now.toISOString(), completed, attention,
+  return { day, generatedAt: now.toISOString(), completed, inProgress, attention,
     weekDue: due.filter(({ dueDate }) => dueDate! >= start && dueDate! <= end),
     overdue: due.filter(({ dueDate }) => dueDate! < day) };
 }

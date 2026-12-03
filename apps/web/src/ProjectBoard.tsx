@@ -26,15 +26,19 @@ type OfficialTask = { projectId: string; taskId: string; nodeId?: string; title:
   available: boolean; enabled: boolean; officialProjectVerified: boolean; };
 type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
 type BoardRow = { id: string; projectId: string; title: string; state: TaskState | "unknown" | "cancelled";
-  progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; updatedAt?: string; discussionPending?: boolean };
+  progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; follow?: FollowTask;
+  updatedAt?: string; discussionPending?: boolean };
 type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed";
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
-type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: Array<{
+type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[];
-}> };
-type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null };
-type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
+};
+type FollowSnapshot = { configured: boolean; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
+type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null;
+  progress?: number | null; observedAt?: string };
+type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
+  attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefReport | null };
 
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
@@ -293,10 +297,14 @@ function canDelegate(task: OfficialTask, configured: boolean | undefined): boole
     task.phase === "execute" && task.stepStatus === "in_progress" && task.stepId);
 }
 
+function needsReceiptReview(row: BoardRow): boolean {
+  return row.follow?.state === "uncertain" && row.state !== "completed" && row.state !== "cancelled";
+}
+
 function matchesFilter(row: BoardRow, filter: BoardFilter, configured: boolean | undefined): boolean {
   if (filter === "all") return true;
   if (filter === "approval") return Boolean(row.official?.requiresApproval && row.state !== "completed" && row.state !== "cancelled");
-  if (filter === "attention") return !row.official?.requiresApproval && (row.state === "review" || row.state === "blocked");
+  if (filter === "attention") return !row.official?.requiresApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
   if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, configured));
   if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
@@ -306,7 +314,8 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, configured: boolean |
 function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id: string) => void }) {
   const brief = snapshot.brief;
   const groups = brief ? [
-    ["今日已完成", brief.completed], ["需要处理", brief.attention], ["本周计划", brief.weekDue], ["已到期", brief.overdue],
+    ["今日已完成", brief.completed], ["需要处理", brief.attention], ["进行中", brief.inProgress ?? []],
+    ["本周计划", brief.weekDue], ["已到期", brief.overdue],
   ] as const : [];
   return <details className="pb-panel pb-brief">
     <summary><strong>10:00 工作简报</strong>
@@ -321,6 +330,10 @@ function DailyBrief({ snapshot, select }: { snapshot: BriefSnapshot; select: (id
           <button type="button" className="pb-brief-link" onClick={() => select(item.projectId)}>{item.title}</button>}
         {item.dueDate && <time dateTime={item.dueDate}>{item.dueDate}</time>}
         {item.status === "approval" && <span className="pb-state pb-review">待授权</span>}
+        {title === "进行中" && <>
+          {item.progress != null && <small className="pb-meta">{item.progress}%</small>}
+          {item.observedAt && <small className="pb-meta">上次核实 · {new Date(item.observedAt).toLocaleString()}</small>}
+        </>}
       </li>)}</ul>
     </section>)}</div>}
   </details>;
@@ -345,10 +358,11 @@ export default function ProjectBoard() {
   const tasks = snapshot?.tasks ?? [];
   const linkedPlans = new Set(official.map(({ localTaskId }) => localTaskId));
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
+  const lastFollow = new Map(follow?.tasks.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const rows: BoardRow[] = ([
     ...official.map((task) => ({ id: task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
       dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
-      official: task, updatedAt: task.updatedAt })),
+      official: task, updatedAt: task.updatedAt, follow: lastFollow.get(`${task.projectId}/${task.nodeId}/${task.taskId}`) })),
     ...tasks.filter((task) => !linkedPlans.has(task.id)),
   ] satisfies BoardRow[]).map((row) => {
     if (!row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
@@ -478,15 +492,18 @@ export default function ProjectBoard() {
             {visible.length === 0 && <p className="pb-meta">当前没有符合条件的任务。</p>}
             <ul className="pb-task-list">{visible.map((row) => {
               const task = row.official;
-              const receipt = task && follow?.tasks.find((item) => item.projectId === row.projectId && item.taskId === task.taskId && item.nodeId === task.nodeId);
+              const receipt = row.follow;
               return <li className="pb-overview-task" key={`${row.projectId}/${row.id}`}>
                 <div><strong>{row.title}</strong><small>{projects.get(row.projectId)?.name}{task && ` · ${task.completedSteps}/${task.totalSteps} 步`}</small></div>
                 <State state={row.state} /><Progress value={row.progress} />
                 {row.discussionPending && <span className="pb-state">聊过待跟进</span>}
                 {matchesFilter(row, "approval", follow?.configured) && <span className="pb-state pb-review">待授权</span>}
+                {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
                 <div className="pb-actions">
                   {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
+                  {needsReceiptReview(row) && snapshot.coordination && <a href={snapshot.coordination.nativePath}
+                    target={embedded ? "_top" : undefined}>查看调度对话</a>}
                   {task && (task.status === "active" || task.enabled) && <label>
                     <input type="checkbox" aria-label={`自动跟进 ${task.title}`} checked={task.enabled} disabled={savingFollow || !canChange(task)}
                       onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进

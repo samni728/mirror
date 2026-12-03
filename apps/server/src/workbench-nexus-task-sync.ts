@@ -17,7 +17,7 @@ const officialId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const projectName = z.string().min(1).max(120).refine((value) => value.trim() === value && !/[\p{Cc}\p{Cf}]/u.test(value));
 const timestamp = z.string().datetime().regex(/^.{19}(?:\.\d{1,9})?Z$/);
-const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName,
+const targetSchema = z.object({ projectId: z.string().uuid(), nodeId: officialId, taskId, nexusProject: projectName.optional(),
   threadId: z.string().uuid().optional(), localTaskId: z.string().uuid().optional() }).strict();
 const configSchema = z.object({
   url: z.string().min(1).max(2048), token: z.string().min(1).max(4096).optional(),
@@ -53,7 +53,8 @@ function loadConfig(accountId: string): TaskSyncConfig | undefined {
     const url = credential.kind === "static" ? parseNexusConnection(parsed.data.url, credential.value)?.url : parseNexusEndpoint(parsed.data.url);
     if (!url || (credential.kind === "oauth" && url.pathname !== "/mcp")) return;
     const endpointFingerprint = fingerprintValue(credential.kind === "static" ? url.href : [url.href, credential.value]);
-    return { url, credential, accountId, targets: parsed.data.targets.map((target) => ({ ...target, endpointFingerprint })) };
+    return { url, credential, accountId, targets: parsed.data.targets.map((target) =>
+      ({ ...target, nexusProject: target.nexusProject ?? "", endpointFingerprint })) };
   } catch {
     return;
   } finally {
@@ -85,7 +86,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
   const parsed = officialTask.safeParse(value);
   if (!parsed.success) return;
   const { task, node_id: nodeId } = parsed.data;
-  if (task.id !== target.taskId || (task.project !== undefined && task.project !== target.nexusProject) ||
+  if (task.id !== target.taskId || (target.nexusProject && task.project !== undefined && task.project !== target.nexusProject) ||
     (nodeId !== undefined && nodeId !== target.nodeId) || (task.node_id !== undefined && task.node_id !== target.nodeId)) return;
   const steps = new Map(task.steps.map((step) => [step.id, step]));
   if (steps.size !== task.steps.length) return;
@@ -113,7 +114,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
     stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: step?.updated_at ?? task.updated_at,
     checkpointAt: step?.updated_at ?? task.updated_at,
     requiresApproval: task.approval_required === true || task.current_step?.approval_required === true,
-    officialProjectVerified: task.project === target.nexusProject,
+    officialProjectVerified: Boolean(target.nexusProject && task.project === target.nexusProject),
     completedSteps, totalSteps, progress: totalSteps ? Math.floor(completedSteps * 100 / totalSteps) : null, review,
     observedAt: new Date().toISOString(), updatedAt: task.updated_at,
   };

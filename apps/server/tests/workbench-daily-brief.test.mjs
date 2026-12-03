@@ -53,6 +53,9 @@ test.describe("server / daily workbench brief", () => {
       assert.deepEqual(report.weekDue.map(({ id, title, threadId }) => [id, title, threadId]), [
         [separate.id, "Independent follow-up", thread.id], ["tsk_1111111111111111", "Official acceptance", thread.id],
       ]);
+      assert.deepEqual(report.inProgress.map(({ title, progress, observedAt }) => [title, progress, observedAt]), [
+        ["Unassigned official Task", 75, at],
+      ]);
     } finally {
       delete process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
     }
@@ -69,6 +72,7 @@ test.describe("server / daily workbench brief", () => {
       { title: "Friday review", state: "review", dueDate: "2026-12-04", progress: 90 },
       { title: "Last week", state: "planned", dueDate: "2026-11-28", progress: 0 },
       { title: "Next week", state: "planned", dueDate: "2026-12-07", progress: 0 },
+      { title: "Active without a deadline", state: "in_progress", dueDate: null, progress: 35 },
     ]) store.saveWorkbenchBoardTask(account, { projectId: project.id, fields: { ...fields, threadId: null } });
     const app = Fastify();
     registerWorkbenchDailyBrief(app, () => account);
@@ -86,6 +90,7 @@ test.describe("server / daily workbench brief", () => {
       assert.deepEqual(daily.attention.map((item) => item.title), ["Friday review"]);
       assert.deepEqual(daily.weekDue.map((item) => item.title), ["Friday review"]);
       assert.deepEqual(daily.overdue.map((item) => item.title), ["Last week"]);
+      assert.deepEqual(daily.inProgress.map(({ title, progress }) => [title, progress]), [["Active without a deadline", 35]]);
       t.mock.timers.tick(60_000);
       assert.deepEqual(await read(), daily);
       account = "separate-daily-brief-owner";
