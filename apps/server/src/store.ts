@@ -467,16 +467,21 @@ export function findVerifiedWorkbenchThread(accountId: string, projectId: string
   return matches.length === 1 ? matches[0].id : undefined;
 }
 
-type WorkbenchFollowOutcome = { state: "completed" } |
+type WorkbenchFollowOutcome = { state: "completed"; nexusToolVerified?: boolean } |
   { state: "not_dispatched"; reason: "active_turn" | "preflight_rejected" } |
   { state: "uncertain"; reason: "outcome_unknown" };
 
 export type WorkbenchFollowReceipt = (WorkbenchFollowOutcome | { state: "entered" }) & { scopeHash: string };
 
 export function getWorkbenchFollowReceipt(key: string): WorkbenchFollowReceipt | undefined {
-  const row = db.prepare("SELECT scope_hash AS scopeHash, state, reason FROM workbench_follow_receipts WHERE idempotency_key = ?")
-    .get(key) as WorkbenchFollowReceipt | undefined;
-  return row;
+  const row = db.prepare(`
+    SELECT scope_hash AS scopeHash, state, reason, nexus_tool_verified AS nativeEvidence
+    FROM workbench_follow_receipts WHERE idempotency_key = ?
+  `).get(key) as (WorkbenchFollowReceipt & { nativeEvidence: number | null }) | undefined;
+  if (!row) return;
+  const { nativeEvidence, ...receipt } = row;
+  return receipt.state === "completed" && nativeEvidence !== null
+    ? { ...receipt, nexusToolVerified: nativeEvidence === 1 } : receipt;
 }
 
 export function enterWorkbenchFollow(key: string, scopeHash: string): boolean {
@@ -487,10 +492,12 @@ export function enterWorkbenchFollow(key: string, scopeHash: string): boolean {
 }
 
 export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome): void {
+  const nativeEvidence = outcome.state === "completed" ? outcome.nexusToolVerified : undefined;
   db.prepare(`
-    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?
+    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?, nexus_tool_verified = ?
     WHERE idempotency_key = ? AND state = 'entered'
-  `).run(outcome.state, "reason" in outcome ? outcome.reason : null, new Date().toISOString(), key);
+  `).run(outcome.state, "reason" in outcome ? outcome.reason : null, new Date().toISOString(),
+    nativeEvidence === undefined ? null : Number(nativeEvidence), key);
 }
 
 export interface StoredConversation extends ConversationSessionState {

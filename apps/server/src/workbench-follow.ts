@@ -58,7 +58,8 @@ function result(body: ResumeBody, state: State, reason?: Reason) {
 function followPrompt(body: ResumeBody): string {
   return [
     "This scheduled NexusDock Follow authorizes continuing one specific AgentDock Task step.",
-    "Use the selected NexusDock App to read the official Task and its current checkpoint with these exact identifiers:",
+    "First call the selected NexusDock App's agentdock_context tool. Verify that the result identifies the requested node. Stop if the native App cannot confirm it.",
+    "Then use NexusDock to read the official Task and its current checkpoint with these exact identifiers:",
     `Nexus project: ${body.nexus_project}`,
     `Node ID: ${body.node_id}`,
     `Task ID: ${body.task_id}`,
@@ -78,7 +79,9 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
     if (receipt.state === "entered") {
       return active.has(body.idempotency_key) ? result(body, "in_progress") : result(body, "uncertain", "outcome_unknown");
     }
-    return result(body, receipt.state, "reason" in receipt ? receipt.reason : undefined);
+    const response = result(body, receipt.state, "reason" in receipt ? receipt.reason : undefined);
+    return receipt.state === "completed" && typeof receipt.nexusToolVerified === "boolean"
+      ? { ...response, nexus_tool_verified: receipt.nexusToolVerified } : response;
   }
 
   app.post(followResumePath, {
@@ -119,9 +122,10 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
       scheduledFollow: {
         projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: () => { dispatched = true; },
       },
-    }).then(({ result: turn }) => {
+    }).then(({ result: turn, nexusToolVerified }) => {
       finishWorkbenchFollow(key, turn.status === "finished_successfully" || turn.status === "done"
-        ? { state: "completed" } : { state: "uncertain", reason: "outcome_unknown" });
+        ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
+        : { state: "uncertain", reason: "outcome_unknown" });
     }, () => finishWorkbenchFollow(key, dispatched
       ? { state: "uncertain", reason: "outcome_unknown" }
       : { state: "not_dispatched", reason: "preflight_rejected" }))

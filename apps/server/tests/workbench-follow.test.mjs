@@ -57,18 +57,35 @@ function seed() {
   return conversationId;
 }
 
-function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch }) {
+function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, nativeTool }) {
   const saved = globalThis.fetch;
   const stub = stubBackend(account, { sent, turnFrames: () => [assistantAddFrame(upstreamId, "new-tip", "private-model-response"), "[DONE]"] });
+  let userId;
   globalThis.fetch = async (url, init) => {
     const pathname = new URL(String(url)).pathname;
     if (pathname.endsWith(`/gizmos/${projectId}`)) return Response.json({ id: projectId });
+    if (pathname.endsWith(`/conversation/${upstreamId}`) && userId && nativeTool) {
+      const bridge = "api_tool.call_tool";
+      const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/agentdock_context";
+      const node = (id, parent, role, fields = {}) => ({
+        parent, message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) }, status: "finished_successfully", ...fields },
+      });
+      return Response.json({ conversation_id: upstreamId, gizmo_id: projectId, current_node: "new-tip", mapping: {
+        [userId]: node(userId, "known-tip", "user"),
+        call: node("call", userId, "assistant", { recipient: bridge, metadata: { turn_id: "turn-a", connector_tool_payload: { path: resource } } }),
+        response: node("response", "call", "tool", { metadata: {
+          turn_id: nativeTool === "paired" ? "turn-a" : "different-turn", invoked_resource: { app_name: "nexusdock", resource_uri: resource },
+        } }),
+        "new-tip": node("new-tip", "response", "assistant"),
+      } });
+    }
     if (pathname.endsWith(`/conversation/${upstreamId}`)) return Response.json({
       conversation_id: upstreamId, gizmo_id: wrongMembership ? null : projectId, current_node: "known-tip", mapping: {},
     });
     if (pathname.endsWith("/f/conversation")) {
       await wait?.();
       if (failAfterDispatch) return new Response("private-upstream-error", { status: 500 });
+      userId = JSON.parse(init.body).messages[0].id;
     }
     return stub(url, init);
   };
@@ -169,9 +186,10 @@ test.describe("server / workbench scheduled continuation", () => {
       const busy = { ...differentStep, idempotency_key: "2".repeat(64) };
       assert.deepEqual((await post(app, busy)).json(), reply(busy, "not_dispatched", "active_turn"));
       release();
-      assert.deepEqual(await terminal(app, body), reply(body, "completed"));
-      assert.deepEqual((await post(app, body)).json(), reply(body, "completed"));
-      assert.deepEqual((await status(secondRunner, body)).json(), reply(body, "completed"));
+      const completed = { ...reply(body, "completed"), nexus_tool_verified: false };
+      assert.deepEqual(await terminal(app, body), completed);
+      assert.deepEqual((await post(app, body)).json(), completed);
+      assert.deepEqual((await status(secondRunner, body)).json(), completed);
       assert.deepEqual((await status(app, busy)).json(), reply(busy, "not_dispatched", "active_turn"));
       assert.doesNotMatch(JSON.stringify(store.getWorkbenchFollowReceipt(body.idempotency_key)), /private-model-response|tsk_demo|step_02/);
       const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
@@ -182,6 +200,7 @@ test.describe("server / workbench scheduled continuation", () => {
       assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), false);
       const prompt = turns[0].body.messages[0].content.parts[0];
       assert.match(prompt, /^@nexusdock /);
+      assert.match(prompt, /agentdock_context/);
       for (const value of [body.nexus_project, body.node_id, body.task_id, body.step_id]) assert.ok(prompt.includes(value));
       assert.doesNotMatch(prompt, /local-project-secret|local-memory-secret/);
       assert.equal(store.getConversation(localId).currentNodeId, "new-tip");
@@ -189,6 +208,32 @@ test.describe("server / workbench scheduled continuation", () => {
       release();
       restore();
       await secondRunner.close();
+      await app.close();
+    }
+  });
+
+  test("only an actual same-turn native tool pair sets the durable verification flag", async () => {
+    const app = await buildApp();
+    try {
+      for (const [key, nativeTool, verified] of [["3", "different_turn", false], ["4", "paired", true]]) {
+        seed();
+        const restore = installBackend({ nativeTool });
+        const body = payload(key);
+        try {
+          assert.deepEqual((await post(app, body)).json(), reply(body, "in_progress"));
+          const completed = { ...reply(body, "completed"), nexus_tool_verified: verified };
+          assert.deepEqual(await terminal(app, body), completed);
+          assert.deepEqual((await status(app, body)).json(), completed);
+        } finally {
+          restore();
+        }
+      }
+      const oldBody = payload("5");
+      const { idempotency_key, ...scope } = oldBody;
+      store.enterWorkbenchFollow(idempotency_key, store.fingerprintValue([account, scope]));
+      store.finishWorkbenchFollow(idempotency_key, { state: "completed" });
+      assert.deepEqual((await status(app, oldBody)).json(), reply(oldBody, "completed"));
+    } finally {
       await app.close();
     }
   });

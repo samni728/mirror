@@ -96,6 +96,12 @@ const migrations = [
       );
     `);
   },
+  function workbenchFollowNativeEvidence(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_follow_receipts ADD COLUMN nexus_tool_verified INTEGER
+        CHECK (nexus_tool_verified IN (0, 1));
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

@@ -115,6 +115,7 @@ export async function runChat(
   conversation: StoredConversation;
   result: SendMessageResult;
   storedAssistantMessageId: string;
+  nexusToolVerified?: boolean;
 }> {
   // Do not throwIfAborted() here, before the conversation/messages
   // exist: an already-aborted signal must still leave a real
@@ -323,19 +324,24 @@ export async function runChat(
       events,
     );
     committed = true;
+    let nexusToolVerified = opts.useNexusDock ? false : undefined;
     if (!transient && opts.useNexusDock && result.conversationId && result.messageId) {
       // Persist the completed turn before waiting for the optional proof.
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
       const snapshot = await abortable(client.fetchConversation(result.conversationId, signal), signal).catch(() => null);
       if (snapshot && getSessionRevision() === revision && (!projectId || snapshot.gizmo_id === projectId)) {
         const receipts = workbenchNexusTurnReceipts(snapshot, result.messageId, result.userMessageId);
-        if (receipts.length) updateMessage(assistant.id, result.text || fullText, result.status ?? "done", result.messageId, [...events, ...receipts]);
+        if (receipts.length) {
+          updateMessage(assistant.id, result.text || fullText, result.status ?? "done", result.messageId, [...events, ...receipts]);
+          nexusToolVerified = true;
+        }
       }
     }
     outcome = {
       conversation: transient ? conversation : getConversation(conversation.id)!,
       result,
       storedAssistantMessageId: assistant.id,
+      nexusToolVerified,
     };
     if (projectId) {
       for (const event of events) opts.onEvent?.(event);
