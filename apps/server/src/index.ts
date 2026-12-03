@@ -2,6 +2,8 @@ import { registerInsightRoutes } from "./insights.js";
 import { registerDecoderChallengeRoutes } from "./decoder-challenges.js";
 import { registerConversionRoutes } from "./conversion-routes.js";
 import { registerWorkbenchRoutes } from "./workbench-routes.js";
+import { registerBoardGitHub } from "./project-board-github.js";
+import { registerBoardNexusEvidence } from "./project-board-nexus-evidence.js";
 import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute } from "./workbench-follow.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
@@ -545,6 +547,8 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
 }
 
 registerWorkbenchRoutes(app, accountKey, streamChat);
+registerBoardGitHub(app, accountKey);
+registerBoardNexusEvidence(app, accountKey);
 registerWorkbenchFollowRoute(app, followServiceToken);
 await registerOpenAiRoutes(app);
 await registerAssetContentRoute(app);
@@ -588,6 +592,7 @@ await app.register(fastifyStatic, {
 });
 app.get("/mirror/playground", (_req, reply) => reply.sendFile("index.html"));
 app.get("/mirror/workbench", (_req, reply) => reply.sendFile("index.html"));
+app.get("/mirror/project-board", (_req, reply) => reply.sendFile("index.html"));
 if (workbenchOnly) app.get("/", (_req, reply) => reply.redirect("/mirror/workbench"));
 app.get("/mirror/inject.css", (_req, reply) =>
   reply.type("text/css").send(injectionCss),

@@ -100,7 +100,7 @@ export function mayBootstrapBrowser(method: string, url: string, headers: Record
   // their conversation pages; do not admit project APIs or arbitrary paths.
   const isProjectPage = /^\/g\/g-p-[a-f0-9]{32}(?:-[a-z0-9_-]+)?(?:\/project|\/c\/[a-z0-9:_-]+)?\/?$/i.test(pathname);
   const isBrowserPage = pathname === "/" || pathname === "/mirror/playground" ||
-    pathname === "/mirror/workbench" || pathname === "/settings/usage" ||
+    pathname === "/mirror/workbench" || pathname === "/mirror/project-board" || pathname === "/settings/usage" ||
     /^\/c\/[a-z0-9:_-]+$/i.test(pathname) || isProjectPage;
   return method === "GET" && isBrowserPage &&
     String(headers.accept ?? "").includes("text/html") && headers["sec-fetch-site"] !== "cross-site";

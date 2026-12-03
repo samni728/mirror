@@ -1,0 +1,94 @@
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import {
+  deleteWorkbenchBoardRelation,
+  getWorkbenchBoard,
+  saveWorkbenchBoardRelation,
+  saveWorkbenchBoardTask,
+  updateWorkbenchRepository,
+} from "./store.js";
+
+const prefix = "/api/workbench/board";
+const idParam = z.object({ id: z.string().uuid() });
+const relationParam = idParam.extend({ targetId: z.string().uuid() });
+
+const taskFields = {
+  title: z.string().trim().min(1).max(120),
+  state: z.enum(["planned", "in_progress", "blocked", "review", "completed"]),
+  dueDate: z.string().date().nullable(),
+  threadId: z.string().uuid().nullable(),
+  progress: z.number().int().min(0).max(100),
+};
+const taskCreate = z.object({
+  ...taskFields,
+  state: taskFields.state.default("planned"),
+  dueDate: taskFields.dueDate.default(null),
+  threadId: taskFields.threadId.default(null),
+  progress: taskFields.progress.default(0),
+}).strict();
+const taskPatch = z.object(taskFields).partial().strict()
+  .refine((fields) => Object.keys(fields).length > 0, "Provide a task field to update");
+
+function validRepository(value: string): boolean {
+  if (/^[A-Za-z0-9_-][A-Za-z0-9_.\/-]*$/.test(value)) return true;
+  if (!/^https?:\/\//i.test(value) || /[\s\\]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return Boolean(url.hostname && !url.username && !url.password && !url.search && !url.hash);
+  } catch {
+    return false;
+  }
+}
+
+const repositoryPatch = z.object({
+  repository: z.string().trim().min(1).max(512).refine(validRepository, "Use a repository name or an HTTP(S) URL").nullable(),
+  branch: z.string().trim().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/),
+  localCommit: z.string().trim().regex(/^[a-f0-9]{4,64}$/i).nullable(),
+}).partial().strict().refine((fields) => Object.keys(fields).length > 0, "Provide a repository field to update");
+
+const relationBody = z.object({
+  kind: z.enum(["depends_on", "affects", "related"]),
+  summary: z.string().trim().max(500).default(""),
+}).strict();
+
+export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: () => string): void {
+  app.get(prefix, () => getWorkbenchBoard(accountKey()));
+
+  app.post(`${prefix}/projects/:id/tasks`, { bodyLimit: 4096 }, (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const task = saveWorkbenchBoardTask(accountKey(), { projectId: id, fields: taskCreate.parse(req.body) });
+    if (!task) return reply.code(404).send({ error: "Project not found" });
+    return reply.code(201).send(task);
+  });
+
+  app.patch(`${prefix}/tasks/:id`, { bodyLimit: 4096 }, (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const task = saveWorkbenchBoardTask(accountKey(), { taskId: id, fields: taskPatch.parse(req.body) });
+    if (!task) return reply.code(404).send({ error: "Task not found" });
+    return task;
+  });
+
+  app.patch(`${prefix}/projects/:id`, { bodyLimit: 4096 }, (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    const settings = updateWorkbenchRepository(accountKey(), id, repositoryPatch.parse(req.body));
+    if (!settings) return reply.code(404).send({ error: "Project not found" });
+    return settings;
+  });
+
+  app.put(`${prefix}/projects/:id/relations/:targetId`, { bodyLimit: 4096 }, (req, reply) => {
+    const { id, targetId } = relationParam.parse(req.params);
+    if (id === targetId) return reply.code(400).send({ error: "Select a different target project" });
+    const { kind, summary } = relationBody.parse(req.body);
+    const relation = saveWorkbenchBoardRelation(accountKey(), id, targetId, kind, summary);
+    if (!relation) return reply.code(404).send({ error: "Project not found" });
+    return relation;
+  });
+
+  app.delete(`${prefix}/projects/:id/relations/:targetId`, (req, reply) => {
+    const { id, targetId } = relationParam.parse(req.params);
+    if (!deleteWorkbenchBoardRelation(accountKey(), id, targetId)) {
+      return reply.code(404).send({ error: "Project not found" });
+    }
+    return reply.code(204).send();
+  });
+}

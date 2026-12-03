@@ -348,11 +348,26 @@ export interface WorkbenchProject {
   memory: string;
   upstreamProjectId: string | null;
   requireProjectOnlyMemory: boolean;
+  repository: string | null;
+  branch: string;
+  localCommit: string | null;
 }
 
-type ProjectSettings = Omit<WorkbenchProject, "id" | "upstreamProjectId" | "requireProjectOnlyMemory"> &
+type WorkbenchRepositorySettings = Pick<WorkbenchProject, "repository" | "branch" | "localCommit">;
+export type WorkbenchThreadMode = "chat" | "work";
+interface WorkbenchThreadSummary {
+  id: string;
+  title: string;
+  mode: WorkbenchThreadMode;
+  updatedAt: string;
+  upstreamConversationId: string | null;
+}
+
+type ProjectSettings = Omit<WorkbenchProject, "id" | "upstreamProjectId" | "requireProjectOnlyMemory" | keyof WorkbenchRepositorySettings> &
   Partial<Pick<WorkbenchProject, "upstreamProjectId" | "requireProjectOnlyMemory">>;
-const projectFields = "p.id, p.name, p.folder, p.model, p.instructions, p.memory, p.upstream_project_id AS upstreamProjectId, p.require_project_only_memory AS requireProjectOnlyMemory";
+const projectFields = `p.id, p.name, p.folder, p.model, p.instructions, p.memory,
+  p.upstream_project_id AS upstreamProjectId, p.require_project_only_memory AS requireProjectOnlyMemory,
+  p.repository, p.branch, p.local_commit AS localCommit`;
 type WorkbenchProjectRow = Omit<WorkbenchProject, "requireProjectOnlyMemory"> & { requireProjectOnlyMemory: number };
 
 function mapWorkbenchProject(row: WorkbenchProjectRow): WorkbenchProject {
@@ -384,14 +399,14 @@ export function listWorkbenchProjects(accountId: string) {
   const projects = (db.prepare(`SELECT ${projectFields} FROM workbench_projects p WHERE p.account_id = ? ORDER BY p.name, p.id`)
     .all(accountId) as WorkbenchProjectRow[]).map(mapWorkbenchProject);
   const threads = db.prepare(`
-    SELECT t.project_id AS projectId, t.id, t.title
+    SELECT t.project_id AS projectId, t.id, t.title, t.mode, c.updated_at AS updatedAt, c.upstream_id AS upstreamConversationId
     FROM workbench_threads t JOIN conversations c ON c.id = t.conversation_id
     WHERE c.account_id = ? ORDER BY c.updated_at DESC, c.id
-  `).all(accountId) as Array<{ projectId: string; id: string; title: string }>;
-  const byProject = new Map<string, Array<{ id: string; title: string }>>();
-  for (const { projectId, id, title } of threads) {
+  `).all(accountId) as unknown as Array<{ projectId: string } & WorkbenchThreadSummary>;
+  const byProject = new Map<string, WorkbenchThreadSummary[]>();
+  for (const { projectId, ...thread } of threads) {
     const items = byProject.get(projectId) ?? [];
-    items.push({ id, title });
+    items.push(thread);
     byProject.set(projectId, items);
   }
   return projects.map((project) => ({
@@ -409,7 +424,7 @@ export function createWorkbenchProject(accountId: string, settings: ProjectSetti
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, accountId, settings.name, settings.folder, settings.model, settings.instructions, settings.memory,
     upstreamProjectId, Number(requireProjectOnlyMemory));
-  return { id, ...settings, upstreamProjectId, requireProjectOnlyMemory };
+  return getWorkbenchProject(accountId, id)!;
 }
 
 export function updateWorkbenchProject(accountId: string, project: WorkbenchProject): WorkbenchProject {
@@ -422,15 +437,27 @@ export function updateWorkbenchProject(accountId: string, project: WorkbenchProj
   return project;
 }
 
-export function createWorkbenchThread(accountId: string, projectId: string, title: string) {
+export function createWorkbenchThread(accountId: string, projectId: string, title: string, mode: WorkbenchThreadMode = "chat", taskId?: string) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const project = getWorkbenchProject(accountId, projectId);
+    if (project && taskId) {
+      const task = db.prepare("SELECT state, thread_id AS threadId FROM workbench_board_tasks WHERE id = ? AND project_id = ?")
+        .get(taskId, projectId) as { state: BoardTaskState; threadId: string | null } | undefined;
+      if (!task) throw Object.assign(new Error("Task not found in this project"), { statusCode: 404 });
+      if (task.threadId || task.state === "completed") {
+        throw Object.assign(new Error("This task is completed or already linked to a Thread"), { statusCode: 409 });
+      }
+    }
     const conversation = project && createConversation({ accountId, title, model: project.model });
-    const thread = conversation && { id: randomUUID(), title };
+    const thread = conversation && { id: randomUUID(), title, mode, updatedAt: conversation.updatedAt, upstreamConversationId: null };
     if (conversation && thread) {
-      db.prepare("INSERT INTO workbench_threads (id, conversation_id, project_id, title) VALUES (?, ?, ?, ?)")
-        .run(thread.id, conversation.id, projectId, title);
+      db.prepare("INSERT INTO workbench_threads (id, conversation_id, project_id, title, mode) VALUES (?, ?, ?, ?, ?)")
+        .run(thread.id, conversation.id, projectId, title, mode);
+      if (taskId) {
+        db.prepare("UPDATE workbench_board_tasks SET thread_id = ?, updated_at = ? WHERE id = ?")
+          .run(thread.id, thread.updatedAt, taskId);
+      }
     }
     db.exec("COMMIT");
     return thread;
@@ -442,21 +469,136 @@ export function createWorkbenchThread(accountId: string, projectId: string, titl
 
 export function getWorkbenchThread(accountId: string, id: string) {
   const binding = db.prepare(`
-    SELECT t.project_id AS projectId, t.conversation_id AS conversationId, t.title,
+    SELECT t.project_id AS projectId, t.conversation_id AS conversationId, t.title, t.mode,
       t.verified_project_id AS verifiedProjectId FROM workbench_threads t
     JOIN workbench_projects p ON p.id = t.project_id
     JOIN conversations c ON c.id = t.conversation_id AND c.account_id = p.account_id
     WHERE p.account_id = ? AND t.id = ?
-  `).get(accountId, id) as { projectId: string; conversationId: string; title: string; verifiedProjectId: string | null } | undefined;
+  `).get(accountId, id) as { projectId: string; conversationId: string; title: string; mode: WorkbenchThreadMode; verifiedProjectId: string | null } | undefined;
   if (!binding) return undefined;
   const conversation = getConversation(binding.conversationId)!;
   return {
-    thread: { id, title: binding.title, projectId: binding.projectId },
+    thread: { id, title: binding.title, projectId: binding.projectId, mode: binding.mode, updatedAt: conversation.updatedAt, upstreamConversationId: conversation.conversationId },
     conversationId: binding.conversationId,
     model: conversation.model,
     upstreamConversationId: conversation.conversationId,
     verifiedProjectId: binding.verifiedProjectId,
   };
+}
+
+type BoardTaskState = "planned" | "in_progress" | "blocked" | "review" | "completed";
+type BoardRelationKind = "depends_on" | "affects" | "related";
+
+interface BoardTaskFields {
+  title: string;
+  state: BoardTaskState;
+  dueDate: string | null;
+  threadId: string | null;
+  progress: number;
+}
+
+interface BoardTask extends BoardTaskFields {
+  id: string;
+  projectId: string;
+  updatedAt: string;
+}
+
+interface BoardRelation {
+  sourceId: string;
+  targetId: string;
+  kind: BoardRelationKind;
+  summary: string;
+  updatedAt: string;
+}
+
+const boardTaskFields = `t.id, t.project_id AS projectId, t.title, t.state, t.due_date AS dueDate,
+  t.thread_id AS threadId, t.updated_at AS updatedAt, t.progress`;
+const boardRelationFields = `source_id AS sourceId, target_id AS targetId, kind, summary, updated_at AS updatedAt`;
+
+export function getWorkbenchBoard(accountId: string) {
+  db.exec("BEGIN");
+  try {
+    const projects = listWorkbenchProjects(accountId).map(({ id, name, upstreamProjectId, threads, repository, branch, localCommit }) =>
+      ({ id, name, upstreamProjectId, threads, repository, branch, localCommit }));
+    const tasks = db.prepare(`
+      SELECT ${boardTaskFields} FROM workbench_board_tasks t JOIN workbench_projects p ON p.id = t.project_id
+      WHERE p.account_id = ? ORDER BY t.updated_at DESC, t.id
+    `).all(accountId) as unknown as BoardTask[];
+    const relations = db.prepare(`
+      SELECT ${boardRelationFields} FROM workbench_board_relations
+      JOIN workbench_projects s ON s.id = source_id JOIN workbench_projects t ON t.id = target_id
+      WHERE s.account_id = ? AND t.account_id = ? ORDER BY updated_at DESC, source_id, target_id
+    `).all(accountId, accountId) as unknown as BoardRelation[];
+    db.exec("COMMIT");
+    return { projects, tasks, relations };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function saveWorkbenchBoardTask(
+  accountId: string,
+  change: { projectId: string; fields: BoardTaskFields } | { taskId: string; fields: Partial<BoardTaskFields> },
+): BoardTask | undefined {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const updatedAt = new Date().toISOString();
+    const existing = "taskId" in change ? db.prepare(`
+      SELECT ${boardTaskFields} FROM workbench_board_tasks t JOIN workbench_projects p ON p.id = t.project_id
+      WHERE p.account_id = ? AND t.id = ?
+    `).get(accountId, change.taskId) as BoardTask | undefined : undefined;
+    const task = "projectId" in change
+      ? { id: randomUUID(), projectId: change.projectId, ...change.fields, updatedAt }
+      : existing && { ...existing, ...change.fields, updatedAt };
+    if (!task || !getWorkbenchProject(accountId, task.projectId)) {
+      db.exec("COMMIT");
+      return;
+    }
+    if (task.threadId && getWorkbenchThread(accountId, task.threadId)?.thread.projectId !== task.projectId) {
+      throw Object.assign(new Error("Thread must belong to this project"), { statusCode: 400 });
+    }
+    db.prepare(`
+      INSERT INTO workbench_board_tasks (id, project_id, title, state, due_date, thread_id, updated_at, progress)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title, state = excluded.state, due_date = excluded.due_date,
+        thread_id = excluded.thread_id, updated_at = excluded.updated_at, progress = excluded.progress
+    `).run(task.id, task.projectId, task.title, task.state, task.dueDate, task.threadId, task.updatedAt, task.progress);
+    db.exec("COMMIT");
+    return task;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function updateWorkbenchRepository(accountId: string, projectId: string, patch: Partial<WorkbenchRepositorySettings>) {
+  return db.prepare(`
+    UPDATE workbench_projects SET repository = CASE WHEN ? THEN ? ELSE repository END,
+      branch = COALESCE(?, branch), local_commit = CASE WHEN ? THEN ? ELSE local_commit END
+    WHERE account_id = ? AND id = ? RETURNING id, repository, branch, local_commit AS localCommit
+  `).get(Number(patch.repository !== undefined), patch.repository ?? null, patch.branch ?? null,
+    Number(patch.localCommit !== undefined), patch.localCommit ?? null, accountId, projectId) as
+    (WorkbenchRepositorySettings & { id: string }) | undefined;
+}
+
+export function saveWorkbenchBoardRelation(accountId: string, sourceId: string, targetId: string, kind: BoardRelationKind, summary: string) {
+  return db.prepare(`
+    INSERT INTO workbench_board_relations (source_id, target_id, kind, summary, updated_at)
+    SELECT s.id, t.id, ?, ?, ? FROM workbench_projects s, workbench_projects t
+    WHERE s.id = ? AND t.id = ? AND s.account_id = ? AND t.account_id = ?
+    ON CONFLICT (source_id, target_id) DO UPDATE SET kind = excluded.kind, summary = excluded.summary, updated_at = excluded.updated_at
+    RETURNING ${boardRelationFields}
+  `).get(kind, summary, new Date().toISOString(), sourceId, targetId, accountId, accountId) as BoardRelation | undefined;
+}
+
+export function deleteWorkbenchBoardRelation(accountId: string, sourceId: string, targetId: string): boolean {
+  const result = db.prepare(`
+    DELETE FROM workbench_board_relations WHERE source_id = ? AND target_id = ?
+    AND EXISTS (SELECT 1 FROM workbench_projects WHERE id = source_id AND account_id = ?)
+    AND EXISTS (SELECT 1 FROM workbench_projects WHERE id = target_id AND account_id = ?)
+  `).run(sourceId, targetId, accountId, accountId);
+  return result.changes > 0 || Boolean(getWorkbenchProject(accountId, sourceId) && getWorkbenchProject(accountId, targetId));
 }
 
 export function setWorkbenchVerifiedProject(conversationId: string, projectId: string | null): void {
@@ -886,7 +1028,8 @@ export function restoreVerifiedWorkbenchThreads(
       throw projectConflict("The Workbench Project settings changed. Reload and try again.");
     }
     const find = db.prepare(`
-      SELECT t.id, t.title, t.project_id AS projectId, c.id AS conversationId, c.current_node_id AS head, c.account_id AS accountId
+      SELECT t.id, t.title, t.mode, t.project_id AS projectId, c.id AS conversationId,
+        c.current_node_id AS head, c.account_id AS accountId, c.updated_at AS updatedAt
       FROM workbench_threads t JOIN conversations c ON c.id=t.conversation_id
       JOIN workbench_projects p ON p.id=t.project_id AND p.account_id=c.account_id
       WHERE c.upstream_id=? AND c.is_private=0 AND c.is_branch=0
@@ -897,7 +1040,8 @@ export function restoreVerifiedWorkbenchThreads(
     const moveTranscript = db.prepare("UPDATE openai_transcripts SET account_id=? WHERE conversation_id=? AND account_id='default'");
     const result = evidence.map(({ upstreamConversationId, snapshot }) => {
       const matches = find.all(upstreamConversationId, accountId) as Array<{
-        id: string; title: string; projectId: string; conversationId: string; head: string; accountId: string;
+        id: string; title: string; mode: WorkbenchThreadMode; projectId: string; conversationId: string;
+        head: string; accountId: string; updatedAt: string;
       }>;
       if (matches.length !== 1) throw projectConflict("Choose a conversation with exactly one original Workbench Thread");
       const thread = matches[0];
@@ -909,7 +1053,10 @@ export function restoreVerifiedWorkbenchThreads(
       } else if (thread.projectId !== project.id) {
         throw projectConflict("This conversation already belongs to another Workbench Project");
       }
-      return { id: thread.id, title: thread.title, upstreamConversationId, needsSync: snapshot.current_node !== thread.head };
+      return {
+        id: thread.id, title: thread.title, mode: thread.mode, updatedAt: thread.updatedAt, upstreamConversationId,
+        needsSync: snapshot.current_node !== thread.head,
+      };
     });
     db.exec("COMMIT");
     return result;

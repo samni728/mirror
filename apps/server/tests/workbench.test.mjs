@@ -594,8 +594,8 @@ test("explicitly restoring legacy Threads verifies the entire selection and reta
     const first = await restore();
     assert.equal(first.statusCode, 200, first.body);
     assert.deepEqual(first.json().threads, [
-      { ...legacy[0].thread, upstreamConversationId: ids[0], needsSync: false },
-      { ...legacy[1].thread, upstreamConversationId: ids[1], needsSync: true },
+      { ...legacy[0].thread, updatedAt: store.getConversation(legacy[0].local).updatedAt, upstreamConversationId: ids[0], needsSync: false },
+      { ...legacy[1].thread, updatedAt: store.getConversation(legacy[1].local).updatedAt, upstreamConversationId: ids[1], needsSync: true },
     ]);
     assert.deepEqual((await restore()).json(), first.json());
     assert.ok(store.getWorkbenchThread("default", legacy[2].thread.id));

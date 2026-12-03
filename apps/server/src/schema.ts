@@ -109,6 +109,42 @@ const migrations = [
           OR dispatch_owner LIKE 'preflight:%' OR dispatch_owner LIKE 'sending:%')
     `);
   },
+  function workbenchBoard(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_projects ADD COLUMN repository TEXT;
+      ALTER TABLE workbench_projects ADD COLUMN branch TEXT NOT NULL DEFAULT 'main';
+      ALTER TABLE workbench_projects ADD COLUMN local_commit TEXT;
+      ALTER TABLE workbench_threads ADD COLUMN mode TEXT NOT NULL DEFAULT 'chat' CHECK (mode IN ('chat', 'work'));
+      CREATE TABLE workbench_board_tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('planned', 'in_progress', 'blocked', 'review', 'completed')),
+        due_date TEXT,
+        thread_id TEXT REFERENCES workbench_threads(id) ON DELETE SET NULL,
+        updated_at TEXT NOT NULL,
+        progress INTEGER NOT NULL CHECK (progress BETWEEN 0 AND 100)
+      );
+      CREATE INDEX workbench_board_tasks_project_idx ON workbench_board_tasks(project_id);
+      CREATE INDEX workbench_board_tasks_thread_idx ON workbench_board_tasks(thread_id);
+      CREATE TABLE workbench_board_relations (
+        source_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        target_id TEXT NOT NULL REFERENCES workbench_projects(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('depends_on', 'affects', 'related')),
+        summary TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (source_id, target_id),
+        CHECK (source_id <> target_id)
+      );
+      CREATE INDEX workbench_board_relations_target_idx ON workbench_board_relations(target_id);
+      CREATE TRIGGER workbench_board_detach_moved_thread AFTER UPDATE OF project_id ON workbench_threads
+      WHEN NEW.project_id <> OLD.project_id
+      BEGIN
+        UPDATE workbench_board_tasks SET thread_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE thread_id = NEW.id AND project_id <> NEW.project_id;
+      END;
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

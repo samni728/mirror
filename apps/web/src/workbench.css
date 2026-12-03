@@ -543,7 +543,7 @@
   font-weight: 620;
 }
 
-.wb-field :is(input, textarea) {
+.wb-field :is(input, textarea, select) {
   background: #fff;
   border: 1px solid #ced3c9;
   border-radius: 6px;

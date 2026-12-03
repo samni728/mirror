@@ -14,6 +14,7 @@ import {
 import { resolveWorkbenchFolder, workbenchFoldersEnabled, workbenchPrompt } from "./workbench-context.js";
 import { readNexusDockStatus, workbenchNexusEnabled } from "./workbench-nexus.js";
 import { readWorkbenchNexusReceipts, workbenchNexusPrompt } from "./workbench-native.js";
+import { registerWorkbenchBoardRoutes } from "./workbench-board.js";
 import { nativeConversationId, nativeProjectId, projectConflict } from "./workbench-project.js";
 
 const settings = z.object({
@@ -35,7 +36,11 @@ const settingsPatch = z.object({
   requireProjectOnlyMemory: settings.shape.requireProjectOnlyMemory.removeDefault().optional(),
 }).strict();
 const idParam = z.object({ id: z.string().uuid() });
-const threadBody = z.object({ title: z.string().trim().min(1).max(120) }).strict();
+const threadBody = z.object({
+  title: z.string().trim().min(1).max(120),
+  mode: z.enum(["chat", "work"]).default("chat"),
+  taskId: z.string().uuid().optional(),
+}).strict();
 const restoreBody = z.object({
   conversationIds: z.array(z.string().trim().uuid()).min(1).max(8)
     .refine((ids) => new Set(ids).size === ids.length, "Provide each Conversation ID once"),
@@ -54,7 +59,7 @@ function threadDetail(binding: NonNullable<ReturnType<typeof getWorkbenchThread>
   const nativePath = upstreamConversationId && nativeConversationId.test(upstreamConversationId)
     ? `${inProject ? `/g/${projectId}` : ""}/c/${upstreamConversationId}` : undefined;
   return {
-    thread, upstreamConversationId, model,
+    thread, upstreamConversationId, model, mode: thread.mode,
     upstreamProjectId: projectId,
     upstreamProjectMembership: projectId ? inProject ? "verified" : "unverified" : "unbound",
     nativeProjectUrl: projectId ? `${base}/g/${projectId}/project` : undefined,
@@ -73,6 +78,7 @@ export function registerWorkbenchRoutes(
 ): void {
   const prefix = "/api/workbench";
   const dedicated = process.env.MIRROR_WORKBENCH_ONLY === "1";
+  registerWorkbenchBoardRoutes(app, accountKey);
   app.get(`${prefix}/projects`, () => ({
     projects: listWorkbenchProjects(accountKey()),
     folderEnabled: workbenchFoldersEnabled(),
@@ -139,8 +145,8 @@ export function registerWorkbenchRoutes(
 
   app.post(`${prefix}/projects/:id/threads`, (req, reply) => {
     const { id } = idParam.parse(req.params);
-    const { title } = threadBody.parse(req.body);
-    const thread = createWorkbenchThread(accountKey(), id, title);
+    const { title, mode, taskId } = threadBody.parse(req.body);
+    const thread = createWorkbenchThread(accountKey(), id, title, mode, taskId);
     if (!thread) return reply.code(404).send({ error: "Project not found" });
     return reply.code(201).send(thread);
   });

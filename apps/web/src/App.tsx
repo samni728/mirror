@@ -116,6 +116,7 @@ function Header() {
           Playground
         </a>
         <a href="/mirror/workbench">项目工作台</a>
+        <a href="/mirror/project-board">项目总览</a>
         <a href="/v1/models" target="_blank" rel="noreferrer">
           Models
         </a>

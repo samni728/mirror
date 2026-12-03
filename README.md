@@ -41,6 +41,16 @@ The conversion API exposes LoaF, PngSpeak, gptgif, and gptgif v4 under `/api/con
 
 ## Project workbench
 
+Open `/mirror/project-board` for the Mirror-native dashboard. The links in Mirror controls, Playground, and Workbench use the same origin. Create a project in Workbench, add dated tasks and directed project relationships in the dashboard, and open a task's existing Thread or start a Work Thread. The database records the task-to-Thread link in the same transaction as creation. The agenda shows today, the local calendar week and month, or all tasks. Completed and current progress values come from the tasks stored in Mirror.
+
+Chat is the default. Work is Mirror's task-oriented Thread mode and uses the existing ChatGPT Web chat transport. Mirror does not dispatch the separate asynchronous ChatGPT Work protocol or infer plan or Codex billing from that choice. Project, account, and verified upstream conversation rules are shared across both Mirror modes.
+
+Repository settings store the repository, target branch and an observed local commit. Use **核对 GitHub** to read the real remote SHA. For public repositories Mirror reads the HTTPS Git ref without credentials. For selected private repositories an operator can separately set `MIRROR_BOARD_GITHUB_REPOSITORIES` (comma-separated `owner/repo` allowlist) and `MIRROR_BOARD_GITHUB_TOKEN` (read-only credential). An unverified or inaccessible branch stays unknown. The dashboard does not push an update when checking a branch.
+
+An operator can also supply `MIRROR_BOARD_GITHUB_EVIDENCE_FILE`, a JSON array of `{ repository, branch, sha, observedAt }` records. When the public ref is unavailable, Mirror shows that approved observation with its original time.
+
+To include verified NexusDock observations, `MIRROR_BOARD_NEXUS_EVIDENCE_FILE` can point to an operator-owned JSON array of `{ accountId, projectId, tasks }`. Each projected task contains `id`, `title`, `status`, `completedSteps`, `totalSteps`, `review`, and `observedAt`. Observations retain their original timestamp. The dashboard can serve this view on a proxy origin without enabling local folder reads, privileged MCP credentials, or automatic dispatch.
+
 Open `/mirror/workbench` or follow the **项目工作台** link in the Playground. Set up the ChatGPT connection in the Playground. Create a project, choose its default model, and create a Thread. Each Thread keeps its own Mirror conversation and can be reopened from the sidebar or its URL. Changes to the default model apply to new Threads. The local SQLite database holds the project, Thread binding, and conversation history.
 
 Project memory and instructions are editable in project settings. To use a local folder, run on a dedicated private origin in workbench-only mode and set `MIRROR_WORKBENCH_ROOT` to an absolute directory owned by a trusted operator. Bind a project to an existing subdirectory by its relative path. The workbench reads the optional UTF-8 `AGENTS.md` and `MEMORY.md` files (up to 16 KiB each) when you select **发送项目上下文** for a turn. This sends the selected context as part of the user message to the configured ChatGPT account. Earlier context can still be present in the upstream conversation. Folder contents and project memory are for trusted project participants.

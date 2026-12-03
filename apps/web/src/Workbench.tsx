@@ -4,6 +4,7 @@ import { readWorkbenchStream } from "./workbench-stream.js";
 interface ThreadSummary {
   id: string;
   title: string;
+  mode?: "chat" | "work";
 }
 
 interface RestoredThread extends ThreadSummary {
@@ -55,7 +56,7 @@ interface NexusStatus {
 
 type EditorState =
   | { kind: "project"; project?: Project }
-  | { kind: "thread"; project: Project };
+  | { kind: "thread"; project: Project; mode?: "chat" | "work"; taskId?: string };
 
 const API = "/api/workbench";
 const nativeProjectId = /^g-p-[a-f0-9]{32}$/;
@@ -97,10 +98,16 @@ function projectPath(id: string): string {
   return `/projects/${encodeURIComponent(id)}`;
 }
 
-function replaceThreadInUrl(id: string | null) {
+function replaceThreadInUrl(id: string | null, projectId: string) {
   const url = new URL(window.location.href);
-  if (id) url.searchParams.set("thread", id);
-  else url.searchParams.delete("thread");
+  if (id) {
+    url.searchParams.set("thread", id);
+    url.searchParams.delete("project");
+  } else {
+    url.searchParams.delete("thread");
+    url.searchParams.set("project", projectId);
+  }
+  for (const key of ["new", "task", "mode"]) url.searchParams.delete(key);
   window.history.replaceState(window.history.state, "", url);
 }
 
@@ -275,6 +282,7 @@ function ProjectEditor({
   }));
   const [memoryMode, setMemoryMode] = useState(project?.upstreamMemoryMode);
   const [title, setTitle] = useState("");
+  const [mode, setMode] = useState(editor.kind === "thread" ? editor.mode ?? "chat" : "chat");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -306,7 +314,7 @@ function ProjectEditor({
       if (editor.kind === "thread") {
         const created = await request<ThreadSummary>(
           projectPath(editor.project.id) + "/threads",
-          jsonRequest("POST", { title: title.trim() }),
+          jsonRequest("POST", { title: title.trim(), mode, ...(editor.taskId ? { taskId: editor.taskId } : {}) }),
         );
         onThread(editor.project.id, created);
       } else {
@@ -348,12 +356,20 @@ function ProjectEditor({
           <h2 id="wb-dialog-title">{heading}</h2>
           <button type="button" className="wb-icon-button" aria-label="关闭" onClick={onClose} disabled={pending}>×</button>
         </div>
-        {editor.kind === "thread" ? (
+        {editor.kind === "thread" ? (<>
           <label className="wb-field">
             Thread 标题
             <input autoFocus required maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} />
           </label>
-        ) : (
+          <label className="wb-field">
+            模式
+            <select value={mode} onChange={(event) => setMode(event.target.value === "work" ? "work" : "chat")} disabled={Boolean(editor.taskId)}>
+              <option value="chat">Chat</option>
+              <option value="work">Work · Mirror 任务</option>
+            </select>
+            {mode === "work" && <small>使用 Mirror 的任务工作区，消息通过现有 ChatGPT Web 会话发送。</small>}
+          </label>
+        </>) : (
           <div className="wb-project-fields">
             <div className="wb-fields-row">
               <label className="wb-field">
@@ -435,6 +451,7 @@ function ThreadPanel({
   const nativeUrl = nativeChatLink(detail);
   const projectUrl = nativeProjectLink(detail);
   const path = threadPath(summary.id);
+  const work = (detail?.thread.mode ?? summary.mode) === "work";
 
   useEffect(() => () => activeOperation.current?.controller.abort(), []);
 
@@ -534,8 +551,8 @@ function ThreadPanel({
         {detail && detail.messages.length === 0 && !pendingTurn && !loadError && (
           <div className="wb-history-state">
             <div className="wb-thread-illustration" aria-hidden="true"><i /><i /><i /></div>
-            <h2>开始这个 Thread</h2>
-            <p>发送一条消息，或随这条消息一并发送项目上下文。</p>
+            <h2>{work ? "开始这项工作" : "开始这个 Thread"}</h2>
+            <p>{work ? "从项目总览打开任务进程，再用这个 Thread 跟进。" : "发送一条消息，或随这条消息一并发送项目上下文。"}</p>
           </div>
         )}
         <div className="wb-messages">
@@ -582,6 +599,7 @@ function ThreadPanel({
           </div>
         </form>
         <div className="wb-compose-meta">
+          {work && <a href={`/mirror/project-board?project=${encodeURIComponent(project.id)}`}>Work · 查看任务进程</a>}
           <span>模型 {detail?.model ?? project.model ?? "auto"}</span>
           {includeContext && <span id="wb-context-note">项目提示词、记忆和已绑定的上下文文件会随本次消息发送给 ChatGPT，并可能留在会话记录里。</span>}
           {sending && <span role="status">正在接收回复…</span>}
@@ -631,6 +649,7 @@ function Message({ role, content, status, nativeReceipts }: Omit<ThreadMessage, 
 }
 
 export default function Workbench() {
+  const [intent] = useState(() => new URLSearchParams(window.location.search));
   const [projects, setProjects] = useState<Project[]>([]);
   const [folderEnabled, setFolderEnabled] = useState(false);
   const [nexusEnabled, setNexusEnabled] = useState(false);
@@ -638,7 +657,7 @@ export default function Workbench() {
   const [legacyThreadRestoreEnabled, setLegacyThreadRestoreEnabled] = useState(false);
   const [showNexusStatus, setShowNexusStatus] = useState(false);
   const [selectedThread, setSelectedThread] = useState(() => new URLSearchParams(window.location.search).get("thread"));
-  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [selectedProject, setSelectedProject] = useState<string | null>(() => intent.get("project"));
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [restoreProject, setRestoreProject] = useState<Project | null>(null);
   const [mobileNav, setMobileNav] = useState(false);
@@ -646,6 +665,7 @@ export default function Workbench() {
   const [loadError, setLoadError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
+  const appliedIntent = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -675,10 +695,20 @@ export default function Workbench() {
   const summary = threadProject?.threads.find((thread) => thread.id === selectedThread);
   const missingThread = Boolean(selectedThread && !summary && !loading && !loadError);
 
+  useEffect(() => {
+    if (loading || loadError || appliedIntent.current) return;
+    appliedIntent.current = true;
+    const requested = projects.find((item) => item.id === intent.get("project"));
+    const next = intent.get("new");
+    if (next === "project") setEditor({ kind: "project" });
+    if (next === "1" && requested) setEditor({ kind: "thread", project: requested,
+      mode: intent.get("mode") === "work" ? "work" : "chat", taskId: intent.get("task") ?? undefined });
+  }, [loading, loadError, projects, intent]);
+
   function choose(projectId: string, threadId: string | null) {
     setSelectedProject(projectId);
     setSelectedThread(threadId);
-    replaceThreadInUrl(threadId);
+    replaceThreadInUrl(threadId, projectId);
     setMobileNav(false);
   }
 
@@ -692,6 +722,7 @@ export default function Workbench() {
           <span className="wb-app-name">项目工作台</span>
         </div>
         <nav className="wb-top-links" aria-label="Mirror">
+          <a href="/mirror/project-board">项目总览</a>
           {nexusEnabled && <button type="button" className="wb-button" onClick={() => setShowNexusStatus(true)}>查询 NexusDock</button>}
           <a href="/mirror/playground">Playground</a>
           <a href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">ChatGPT <span aria-hidden="true">↗</span></a>
@@ -726,6 +757,7 @@ export default function Workbench() {
                   >
                     <span className="wb-thread-dot" aria-hidden="true" />
                     <span className="wb-nav-title">{thread.title}</span>
+                    {thread.mode === "work" && <small>Work</small>}
                   </button>
                 ))}
               </section>

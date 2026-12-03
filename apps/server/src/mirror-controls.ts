@@ -52,6 +52,9 @@ function buildWidget(){
   root.innerHTML='<button type="button" class="mirror-row"><span class="mirror-dot"></span><span>Mirror controls</span></button>'
     +'<div class="mirror-panel"><strong>Mirror controls</strong><p>Connect with a sessionToken. <a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">Get it from ChatGPT</a>. The credential stays encrypted on this server and is never inserted into ChatGPT page scripts.</p><label>sessionToken</label><textarea autocomplete="off" spellcheck="false" placeholder="Paste sessionToken"></textarea><div class="mirror-actions"><button class="mirror-save">Save &amp; reload</button><a class="mirror-play" href="/mirror/playground" target="_blank" rel="noopener noreferrer">API tester</a><a class="mirror-docs" href="/mirror/api-docs" target="_blank" rel="noopener noreferrer">API docs</a></div><div class="mirror-status"></div><div class="mirror-egress">Egress: checking…</div></div>';
   var decoder=document.createElement('button');
+  var board=document.createElement('a');
+  board.href='/mirror/project-board';board.className='mirror-board';board.textContent='Project board';
+  root.querySelector('.mirror-actions').appendChild(board);
   decoder.type='button';decoder.className='mirror-docs';decoder.textContent='Decoder challenges';
   decoder.onclick=function(){root.querySelector('.mirror-panel').classList.remove('open');window.dispatchEvent(new Event('mirror:decoder-open'));};
   root.querySelector('.mirror-actions').appendChild(decoder);
@@ -73,6 +76,7 @@ function applyLanguage(root){
   root.dataset.lang=lang;
   var zh=lang==='zh',title=zh?'Mirror 控制台':'Mirror controls';
   root.querySelector('.mirror-row span:last-child').textContent=title;
+  root.querySelector('.mirror-board').textContent=zh?'项目总览':'Project board';
   root.querySelector('.mirror-panel strong').textContent=title;
   root.querySelector('.mirror-panel p').innerHTML=zh
     ?'使用 Session Token 连接。<a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">查看 ChatGPT 会话页面</a>。凭据仅在服务器上加密保存。'
