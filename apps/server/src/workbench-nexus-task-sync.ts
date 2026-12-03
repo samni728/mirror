@@ -349,10 +349,19 @@ const scheduleErrors: Record<BoardScheduleHold, string> = {
   receipt_review: "请先核对上一次调度回执",
 };
 
+function taskFollowConflict(config: TaskSyncConfig, task: LiveNexusTask) {
+  const { hold: reason } = assessBoardFollowTask({ ...task, available: connectionReady(config) && isFresh(task) }, Date.now(), true);
+  if (reason) return { error: "该任务的实时状态或执行步骤需重新核实", reason };
+}
+
 export function registerLiveNexusBoard(
   app: FastifyInstance, accountKey: () => string, scheduleHold: (accountId: string) => BoardScheduleHold | undefined,
 ): void {
   const throttles = new Map<string, number>();
+  function scheduleConflict(accountId: string) {
+    const reason = scheduleHold(accountId);
+    if (reason) return { error: scheduleErrors[reason], reason };
+  }
   app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, (request, reply) => {
     const selection = taskFollowSelection.parse(request.body);
     const accountId = accountKey();
@@ -360,8 +369,8 @@ export function registerLiveNexusBoard(
     reply.header("Cache-Control", "no-store");
     if (!config) return reply.code(409).send({ error: "NexusDock 实时连接待授权" });
     if (selection.enabled) {
-      const reason = scheduleHold(accountId);
-      if (reason) return reply.code(409).send({ error: scheduleErrors[reason], reason });
+      const conflict = scheduleConflict(accountId);
+      if (conflict) return reply.code(409).send(conflict);
     }
     const configured = matchingTargets(config);
     const targets: LiveNexusTaskStorageScope[] = [];
@@ -370,8 +379,8 @@ export function registerLiveNexusBoard(
       const task = target && getStoredLiveNexusTask(accountId, target);
       if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
       if (selection.enabled) {
-        const { hold } = assessBoardFollowTask({ ...task, available: connectionReady(config) && isFresh(task) }, Date.now(), true);
-        if (hold) return reply.code(409).send({ error: "该任务的实时状态或执行步骤需重新核实", reason: hold });
+        const conflict = taskFollowConflict(config, task);
+        if (conflict) return reply.code(409).send(conflict);
       }
       targets.push(target);
     }
@@ -396,14 +405,14 @@ export function registerLiveNexusBoard(
     const scoped = projectLive(accountId, id);
     const target = scoped?.targets.find((entry) => entry.taskId === taskId);
     const previous = target && getStoredLiveNexusTask(accountId, target);
-    if (!target || !previous) return reply.code(404).send({ error: "Official task not found" });
-    if (enabled && (!scoped?.config || !connectionReady(scoped.config) || !previous.officialProjectVerified ||
-        !isFresh(previous) || previous.status === "completed" || previous.status === "cancelled")) {
-      return reply.code(409).send({ error: "A current, project-verified task is needed to enable Follow" });
+    if (!target || !previous || !scoped?.config) return reply.code(404).send({ error: "Official task not found" });
+    if (enabled) {
+      const conflict = scheduleConflict(accountId) ?? taskFollowConflict(scoped.config, previous);
+      if (conflict) return reply.code(409).send(conflict);
     }
     const saved = setLiveNexusTaskFollow(accountId, target, enabled);
     if (!saved) return reply.code(409).send({ error: "Official task evidence changed" });
-    return { ...saved, available: isFresh(saved) };
+    return { ...saved, available: connectionReady(scoped.config) && isFresh(saved) };
   });
 
   app.post(`${route}/refresh`, { bodyLimit: 1024 }, async (request, reply) => {

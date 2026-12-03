@@ -232,13 +232,16 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     }
     if (!input) return;
     const batch = input.idempotency_key;
-    const expected = selected.map((task) => claimKey(settings.accountId, task));
+    // The claim deduplicates an official checkpoint across local projects.
+    // The pending dispatch still needs the originally authorized project on both systems.
+    const dispatchScope = (task: Selected) => `${task.projectId}/${task.nexusProject}/${claimKey(settings.accountId, task)}`;
+    const expected = new Set(selected.map(dispatchScope));
     const stillEnabled = () => {
-      if (closed || accountKey() !== settings.accountId ||
+      if (closed || accountKey() !== settings.accountId || holdReason(settings.accountId) ||
         !db.prepare("SELECT 1 FROM mirror_follow_batches WHERE id=? AND state IN ('queued','in_progress')").get(batch)) return false;
-      const current = new Set(selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), Date.now(), (task) => !expected.includes(claimKey(settings.accountId, task)), settings.intervalSeconds * 1_000)
-        .map((task) => claimKey(settings.accountId, task)));
-      return expected.every((claim) => current.has(claim));
+      const current = selectBoardFollowTasks(listLiveNexusTasks(settings.accountId), Date.now(),
+        (task) => !expected.has(dispatchScope(task)), settings.intervalSeconds * 1_000);
+      return current.length === expected.size;
     };
     const result = runFollow(input, { stillEnabled, onFinish: (result, receipts) => save(batch, result, receipts) });
     save(batch, result);

@@ -118,7 +118,9 @@ test.describe("Mirror board follow scheduling", () => {
     }
     process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = path.join(data, "nexus.json");
     process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE = path.join(data, "follow.json");
-    await writeFile(process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE, JSON.stringify({ url, token: "fixture-token", accountId: account, targets }), { mode: 0o600 });
+    const saveTargets = (entries) => writeFile(process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE,
+      JSON.stringify({ url, token: "fixture-token", accountId: account, targets: entries }), { mode: 0o600 });
+    await saveTargets(targets);
     await writeFile(process.env.MIRROR_BOARD_FOLLOW_CONFIG_FILE, JSON.stringify({ accountId: account, projectId: upstreamProjectId, conversationId: conversation, intervalSeconds: 60 }), { mode: 0o600 });
 
     const app = Fastify();
@@ -128,16 +130,29 @@ test.describe("Mirror board follow scheduling", () => {
       const response = { state: "in_progress", receipt_id: body.idempotency_key, project_id: body.project_id, conversation_id: body.conversation_id };
       if (body.status_only) return durableResult ?? { ...response, state: "uncertain", reason: "outcome_unknown" };
       assert.equal(options.stillEnabled(), true);
-      sends.push({ body, finish: options.onFinish, response });
+      sends.push({ body, finish: options.onFinish, stillEnabled: options.stillEnabled, response });
       return response;
     }, () => account);
     try {
       await app.ready();
       t.mock.timers.tick(10_000);
       assert.equal(sends.length, 1);
-      const [{ body, finish, response }] = sends;
+      const [{ body, finish, stillEnabled, response }] = sends;
       assert.equal(body.conversation_id, conversation);
       assert.deepEqual(body.tasks.map(({ task_id }) => task_id), targets.map(({ taskId }) => taskId));
+      const other = store.createWorkbenchProject(account, { name: "Reassigned", model: "auto", instructions: "", memory: "", folder: "" });
+      const moved = { ...targets[0], projectId: other.id, nexusProject: "other-project" };
+      const movedScope = { ...moved, endpointFingerprint: store.fingerprintValue(url) };
+      assert(store.storeLiveNexusTask(account, movedScope, {
+        title: moved.taskId, status: "active", phase: "execute", stepId: "observe", stepStatus: "in_progress",
+        checkpointVersion: observedAt, checkpointAt: new Date(now - 61_000).toISOString(), officialProjectVerified: true,
+        completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started", observedAt, updatedAt: observedAt,
+      }, "version-1"));
+      assert.equal(store.setLiveNexusTaskFollow(account, movedScope, true).enabled, true);
+      await saveTargets([moved, targets[1]]);
+      assert.equal(stillEnabled(), false, "the queued turn must not follow the same checkpoint under a changed project");
+      await saveTargets(targets);
+      assert.equal(stillEnabled(), true);
       finish({ ...response, state: "uncertain", reason: "outcome_unknown" });
       const recheck = () => app.inject({ method: "POST", url: "/api/workbench/board/follow-status/recheck",
         payload: { batchId: body.idempotency_key } });

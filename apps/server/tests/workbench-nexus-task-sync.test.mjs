@@ -185,11 +185,14 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       const blocked = await setSelection(true, [targetRef]);
       assert.equal(blocked.statusCode, 409);
       assert.equal(blocked.json().reason, "coordination_unverified");
+      const blockedSingle = await update(true);
+      assert.equal(blockedSingle.statusCode, 409);
+      assert.equal(blockedSingle.json().reason, blocked.json().reason);
       assert.equal((await get()).tasks[0].enabled, false);
       schedulerHold = undefined;
       assert.equal((await setSelection(true, [targetRef])).statusCode, 204);
       schedulerHold = "receipt_review";
-      assert.equal((await setSelection(false, [targetRef])).statusCode, 204);
+      assert.equal((await update(false)).json().enabled, false);
       schedulerHold = undefined;
       assert.equal((await setSelection(true, [targetRef])).statusCode, 204);
       writeConfig({ ...config, url: "https://different.nexus.example/mcp" });
@@ -202,6 +205,26 @@ test.describe("server / live Workbench Nexus task evidence", () => {
     } finally {
       schedulerHold = undefined;
       currentAccount = account;
+      restore();
+    }
+  });
+
+  test("one task and a batch both refuse an official checkpoint awaiting approval", async () => {
+    const stored = (await get()).tasks[0];
+    const restore = installMcp(() => official({ approval_required: true, updated_at: "2026-12-03T10:30:03Z" }));
+    const stop = live.startNexusTaskSync(() => account);
+    try {
+      await waitFor(({ tasks }) => tasks[0]?.requiresApproval === true);
+      const reply = await update(true);
+      assert.equal(reply.statusCode, 409);
+      assert.equal(reply.json().reason, "approval_required");
+      const batch = await app.inject({ method: "PATCH", url: "/api/workbench/board/official/follow",
+        payload: { enabled: true, tasks: [{ projectId: project.id, taskId: target.taskId }] } });
+      assert.equal(batch.statusCode, 409);
+      assert.equal(batch.json().reason, "approval_required");
+      assert.equal((await get()).tasks[0].enabled, stored.enabled);
+    } finally {
+      stop();
       restore();
     }
   });
