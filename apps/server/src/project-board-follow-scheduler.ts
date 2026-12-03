@@ -7,7 +7,8 @@ import { z } from "zod";
 import { findVerifiedWorkbenchThread, fingerprintValue, getSession } from "./store.js";
 import { listLiveNexusTasks } from "./workbench-nexus-task-sync.js";
 import type { NativeReceipt } from "./workbench-native.js";
-import type { FollowResult, OfficialTaskReference, ScheduledFollowInput, WorkbenchFollowRunner } from "./workbench-follow.js";
+import { hasFollowProofForEachTask, readScheduledFollowProofs, recheckScheduledFollow, type FollowResult, type OfficialTaskReference,
+  type ScheduledFollowInput, type WorkbenchFollowRunner } from "./workbench-follow.js";
 import { nativeProjectId } from "./workbench-project.js";
 
 const settingsSchema = z.object({
@@ -64,7 +65,12 @@ function claimKey(accountId: string, task: Selected): string {
 }
 
 interface BatchRow {
-  id: string; request_json: string; state: string; updated_at: number;
+  id: string; request_json: string; state: string;
+}
+
+function resolvesUncertainBatch(input: ScheduledFollowInput, result: FollowResult, proofs: NativeReceipt[]): boolean {
+  return (result.state === "completed" && hasFollowProofForEachTask(input, proofs)) ||
+    (result.state === "not_dispatched" && (result.reason === "active_turn" || result.reason === "preflight_rejected"));
 }
 
 function openLedger(dataDir: string): DatabaseSync {
@@ -91,6 +97,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
   const settings = loadSettings();
   const dataDir = process.env.MIRROR_DATA_DIR?.trim();
   const db = settings && dataDir && path.isAbsolute(dataDir) ? openLedger(dataDir) : undefined;
+  const rechecks = new Map<string, Promise<{ state: string; verified: boolean }>>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
 
@@ -108,8 +115,20 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     if (!db || closed) return;
     db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare(`UPDATE mirror_follow_batches SET state=?, reason=?, native_verified=?, updated_at=? WHERE id=?`)
-        .run(result.state, result.reason ?? null, typeof result.nexus_tool_verified === "boolean" ? Number(result.nexus_tool_verified) : null, Date.now(), batch);
+      const current = db.prepare("SELECT state, request_json FROM mirror_follow_batches WHERE id=?").get(batch) as
+        Pick<BatchRow, "state" | "request_json"> | undefined;
+      if (current?.state === "uncertain" && !resolvesUncertainBatch(JSON.parse(current.request_json), result, proofs)) {
+        db.exec("COMMIT");
+        return;
+      }
+      const update = db.prepare(`UPDATE mirror_follow_batches SET state=?, reason=?, native_verified=COALESCE(?, native_verified),
+        updated_at=? WHERE id=? AND (state NOT IN ('completed','not_dispatched') OR state=?)`)
+        .run(result.state, result.reason ?? null, typeof result.nexus_tool_verified === "boolean" ? Number(result.nexus_tool_verified) : null,
+          Date.now(), batch, result.state);
+      if (update.changes === 0) {
+        db.exec("COMMIT");
+        return;
+      }
       for (const receipt of proofs) {
         if (receipt.tool !== "task_manage" || !receipt.taskId || !receipt.nodeId) continue;
         const member = db.prepare(`SELECT id, receipts_json FROM mirror_follow_members
@@ -127,23 +146,30 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     }
   }
 
+  function readBatchStatus(batch: BatchRow, input: ScheduledFollowInput): string {
+    if (batch.state === "not_dispatched") return batch.state;
+    const result = runFollow({ ...input, status_only: true });
+    const proofs = result.state === "completed" ? readScheduledFollowProofs(input) : [];
+    if (batch.state === "uncertain" && !resolvesUncertainBatch(input, result, proofs)) return batch.state;
+    if (batch.state === "completed" && result.state !== "completed") return batch.state;
+    if (result.reason === "no_receipt" || result.state === "preflight_resumable") {
+      save(batch.id, { ...result, state: "not_dispatched", reason: "preflight_rejected" });
+      return "not_dispatched";
+    }
+    save(batch.id, result, proofs);
+    return result.state;
+  }
+
   function tick() {
     if (closed || !db || !settings || accountKey() !== settings.accountId || getSession()?.accountId !== settings.accountId) return;
-    const ongoing = db.prepare(`SELECT id, request_json, state, updated_at FROM mirror_follow_batches
+    const ongoing = db.prepare(`SELECT id, request_json, state FROM mirror_follow_batches
       WHERE account_id=? AND state IN ('queued','in_progress','preflight_resumable','uncertain') ORDER BY created_at LIMIT 1`)
       .get(settings.accountId) as BatchRow | undefined;
     const now = Date.now();
     if (ongoing) {
-      if (ongoing.state === "uncertain") return;
       const input = JSON.parse(ongoing.request_json) as ScheduledFollowInput;
-      // A queued batch with no provider receipt may have been interrupted immediately before submission.
-      // Never resend a potentially accepted turn solely because a process restarted.
-      const result = runFollow({ ...input, status_only: true });
-      if (result.reason === "no_receipt" || result.state === "preflight_resumable") {
-        save(ongoing.id, { ...result, state: "not_dispatched", reason: "preflight_rejected" });
-      } else {
-        save(ongoing.id, result);
-      }
+      // Only read durable status. An uncertain batch keeps its hold until a matching terminal receipt exists.
+      readBatchStatus(ongoing, input);
       return;
     }
     if (holdReason(settings.accountId)) return;
@@ -184,23 +210,63 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     save(batch, result);
   }
 
+  app.post("/api/workbench/board/follow-status/recheck", { bodyLimit: 1024 }, async (request, reply) => {
+    const { batchId } = z.object({ batchId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(request.body);
+    const account = accountKey();
+    reply.header("Cache-Control", "no-store");
+    if (!db || closed || !settings || settings.accountId !== account || getSession()?.accountId !== account) {
+      return reply.code(404).send({ error: "找不到该调度回合" });
+    }
+    const batch = db.prepare(`SELECT id, request_json, state FROM mirror_follow_batches
+      WHERE account_id=? AND id=?`).get(account, batchId) as BatchRow | undefined;
+    if (!batch) return reply.code(404).send({ error: "找不到该调度回合" });
+    const input = JSON.parse(batch.request_json) as ScheduledFollowInput;
+    if (input.idempotency_key !== batchId) return reply.code(409).send({ error: "调度回执归属待核实" });
+    let check = rechecks.get(batchId);
+    if (!check) {
+      check = (async () => {
+        let state = readBatchStatus(batch, input);
+        const verified = (state === "uncertain" || state === "completed") && await recheckScheduledFollow(input);
+        if (verified) state = readBatchStatus({ ...batch, state }, input);
+        return { state, verified };
+      })().finally(() => rechecks.delete(batchId));
+      rechecks.set(batchId, check);
+    }
+    try {
+      const result = await check;
+      if (accountKey() !== account || getSession()?.accountId !== account) return reply.code(409).send({ error: "账户已切换" });
+      return result;
+    } catch {
+      return reply.code(409).send({ error: "暂时无法读取共享 Thread 的回执" });
+    }
+  });
+
   app.get("/api/workbench/board/follow-status", (_req, reply) => {
     const account = accountKey();
     reply.header("Cache-Control", "no-store");
     if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
     const rows = db.prepare(`SELECT m.local_project_id AS projectId, m.node_id AS nodeId, m.task_id AS taskId,
+      b.native_project_id AS nativeProjectId, b.conversation_id AS upstreamConversationId,
       m.step_id AS stepId, m.receipts_json AS receiptsJson, b.id AS batchId, b.state, b.reason, b.updated_at AS updatedAt
       FROM mirror_follow_members m JOIN mirror_follow_batches b ON b.id=m.batch_id
       WHERE b.account_id=? ORDER BY b.created_at DESC LIMIT 160`).all(account) as Array<{
         projectId: string; nodeId: string; taskId: string; stepId: string; receiptsJson: string;
         batchId: string; state: string; reason: string | null; updatedAt: number;
+        nativeProjectId: string; upstreamConversationId: string;
       }>;
     const seen = new Set<string>();
-    const tasks = rows.flatMap(({ receiptsJson, ...row }) => {
+    const links = new Map<string, string | null>();
+    const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
+    const tasks = rows.flatMap(({ receiptsJson, nativeProjectId, upstreamConversationId, ...row }) => {
       const key = `${row.projectId}/${row.nodeId}/${row.taskId}`;
       if (seen.has(key)) return [];
       seen.add(key);
-      return [{ ...row, updatedAt: new Date(row.updatedAt).toISOString(), receipts: JSON.parse(receiptsJson) as NativeReceipt[] }];
+      if (!links.has(row.batchId)) {
+        const verified = findVerifiedWorkbenchThread(account, nativeProjectId, upstreamConversationId);
+        links.set(row.batchId, verified ? `${base}/g/${encodeURIComponent(nativeProjectId)}/c/${encodeURIComponent(upstreamConversationId)}` : null);
+      }
+      return [{ ...row, coordinationPath: links.get(row.batchId), updatedAt: new Date(row.updatedAt).toISOString(),
+        receipts: JSON.parse(receiptsJson) as NativeReceipt[] }];
     });
     const hold = holdReason(account);
     return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks,

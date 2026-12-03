@@ -179,14 +179,22 @@ test.describe("server / native workbench board", () => {
         PRAGMA user_version = 6;
         CREATE TABLE workbench_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE workbench_threads (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL);
+        CREATE TABLE workbench_follow_receipts (
+          idempotency_key TEXT PRIMARY KEY, scope_hash TEXT NOT NULL, state TEXT NOT NULL,
+          reason TEXT, updated_at TEXT NOT NULL, nexus_tool_verified INTEGER, dispatch_owner TEXT
+        );
         INSERT INTO workbench_projects VALUES ('p', 'Legacy project');
         INSERT INTO workbench_threads VALUES ('t', 'p', 'Legacy Thread');
+        INSERT INTO workbench_follow_receipts VALUES ('legacy', 'scope', 'uncertain', 'outcome_unknown', '2026-12-03', NULL, NULL);
       `);
       migrateDatabase(db);
       const project = db.prepare("SELECT name, repository, branch, local_commit AS localCommit FROM workbench_projects").get();
       const thread = db.prepare("SELECT title, mode FROM workbench_threads").get();
       assert.deepEqual({ ...project }, { name: "Legacy project", repository: null, branch: "main", localCommit: null });
       assert.deepEqual({ ...thread }, { title: "Legacy Thread", mode: "chat" });
+      const legacy = db.prepare(`SELECT state, upstream_user_id AS userMessageId, nexus_proofs_json AS proofs
+        FROM workbench_follow_receipts WHERE idempotency_key='legacy'`).get();
+      assert.deepEqual({ ...legacy }, { state: "uncertain", userMessageId: null, proofs: "[]" });
       assert.equal(db.prepare("SELECT count(*) AS n FROM workbench_board_tasks").get().n, 0);
     } finally {
       db.close();

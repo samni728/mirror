@@ -113,7 +113,7 @@ export interface SendMessageOptions {
   onDelta?: (text: string, full: string) => void;
   onEvent?: (event: NormalizedConversationEvent) => void;
   /** Invoked immediately before the request that can create an upstream turn. */
-  onDispatch?: () => void;
+  onDispatch?: (userMessageId: string) => void;
   signal?: AbortSignal;
 }
 
@@ -785,7 +785,7 @@ export class ChatGptBackendClient {
     };
 
     opts.signal?.throwIfAborted();
-    opts.onDispatch?.();
+    opts.onDispatch?.(userMessageId);
     const res = await this.request("POST", "/f/conversation", {
       body,
       signal: opts.signal,

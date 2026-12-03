@@ -143,6 +143,31 @@ export function workbenchNexusTurnReceipts(
   return [];
 }
 
+export function recoverWorkbenchNexusTurnReceipts(snapshot: Record<string, unknown>, userId: string): NativeReceipt[] {
+  const mapping = record(snapshot.mapping);
+  if (!mapping || typeof snapshot.current_node !== "string") return [];
+  const visited = new Set<string>();
+  let cursor = snapshot.current_node;
+  let replyId = cursor;
+  while (cursor && !visited.has(cursor) && Object.hasOwn(mapping, cursor)) {
+    visited.add(cursor);
+    const node = record(mapping[cursor]);
+    const message = record(node?.message);
+    const parent = typeof node?.parent === "string" ? node.parent : "";
+    if (record(message?.author)?.role === "user") {
+      if (message?.id === userId) {
+        const reply = record(record(mapping[replyId])?.message);
+        if (record(reply?.author)?.role !== "assistant" || reply?.status !== "finished_successfully" ||
+          reply.recipient !== "all" || reply.end_turn !== true || record(reply.content)?.content_type !== "text") return [];
+        return readWorkbenchNexusReceipts(workbenchNexusTurnReceipts(snapshot, replyId, userId));
+      }
+      replyId = parent;
+    }
+    cursor = parent;
+  }
+  return [];
+}
+
 export function readWorkbenchNexusReceipts(events: NormalizedConversationEvent[]): NativeReceipt[] {
   return events.flatMap((event) => {
     if (event.kind !== "tool" || !isNativeReceiptTool(event.name) || event.status !== receiptStatus) return [];

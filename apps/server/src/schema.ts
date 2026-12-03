@@ -185,6 +185,12 @@ const migrations = [
     db.exec(`ALTER TABLE workbench_projects ADD COLUMN default_thread_mode TEXT NOT NULL DEFAULT 'chat'
       CHECK (default_thread_mode IN ('chat', 'work'));`);
   },
+  function workbenchFollowRecovery(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_follow_receipts ADD COLUMN upstream_user_id TEXT;
+      ALTER TABLE workbench_follow_receipts ADD COLUMN nexus_proofs_json TEXT NOT NULL DEFAULT '[]';
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

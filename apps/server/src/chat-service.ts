@@ -76,7 +76,7 @@ export interface RunChatOptions {
   /** A project-context envelope for this turn. Store only the user's prompt. */
   upstreamPrompt?: string;
   useNexusDock?: boolean;
-  scheduledFollow?: { projectId: string; upstreamId: string; onDispatch: () => void };
+  scheduledFollow?: { projectId: string; upstreamId: string; onDispatch: (userMessageId: string) => void };
   model?: string;
   gizmoId?: string | null;
   timezone?: string;
@@ -289,10 +289,10 @@ export async function runChat(
       historyAndTrainingDisabled: conversation.private,
       turnstileToken: opts.turnstileToken ?? consumeSessionTurnstileToken(),
       signal: controller.signal,
-      onDispatch: follow && (() => {
+      onDispatch: follow && ((userMessageId) => {
         assertSessionRevision(revision);
         assertFollowScope();
-        follow.onDispatch();
+        follow.onDispatch(userMessageId);
         messages ??= startMessages();
       }),
       onDelta: (delta, full) => {
@@ -408,6 +408,27 @@ export async function inspectWorkbenchNativeProject(id: string, accountId: strin
   const mode = await abortable(readNativeProject(new ChatGptBackendClient(credentials), id, signal), signal);
   assertSessionRevision(revision);
   return mode;
+}
+
+export async function readScheduledFollowConversation(accountId: string, projectId: string, upstreamId: string) {
+  const localId = findVerifiedWorkbenchThread(accountId, projectId, upstreamId);
+  if (!localId || getSession()?.accountId !== accountId) throw projectConflict("The shared Thread is not verified");
+  const revision = getSessionRevision();
+  const signal = AbortSignal.timeout(20_000);
+  const credentials = await abortable(getValidCredentials(), signal);
+  assertSessionRevision(revision);
+  const client = new ChatGptBackendClient(credentials);
+  if (!credentials.workspaceId) {
+    await abortable(client.fetchMe(signal), signal);
+    if (!client.confirmAccountOwner(accountId)) throw projectConflict("The ChatGPT account changed");
+  }
+  const snapshot = await abortable(client.fetchConversation(upstreamId, signal), signal);
+  assertSessionRevision(revision);
+  if (getSession()?.accountId !== accountId || findVerifiedWorkbenchThread(accountId, projectId, upstreamId) !== localId) {
+    throw projectConflict("The shared Thread changed");
+  }
+  assertProjectMembership(snapshot, projectId, upstreamId);
+  return snapshot;
 }
 
 export async function restoreWorkbenchThreads(projectId: string, accountId: string, conversationIds: string[]) {

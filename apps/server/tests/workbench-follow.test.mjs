@@ -21,6 +21,7 @@ process.env.MIRROR_API_KEY = apiKey;
 
 const store = await import("../dist/store.js");
 const { buildApp } = await import("../dist/index.js");
+const { readScheduledFollowProofs, recheckScheduledFollow } = await import("../dist/workbench-follow.js");
 const payload = (key = "a", overrides = {}) => ({
   idempotency_key: key.repeat(64), project_id: projectId, conversation_id: upstreamId,
   nexus_project: "nexusdock", node_id: "node_fixture", task_id: "tsk_demo", step_id: "step_02", ...overrides,
@@ -96,6 +97,62 @@ function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, n
 test.after(() => rmSync(dir, { recursive: true, force: true }));
 
 test.describe("server / workbench scheduled continuation", () => {
+  test("an interrupted shared turn is recovered from the verified Thread only after every task has its own tool reply", async () => {
+    const localId = seed();
+    const key = "9e".repeat(32);
+    const userId = "11111111-2222-4333-8444-555555555559";
+    const tasks = [payload().task_id, "tsk_next"].map((task_id) => ({
+      nexus_project: "nexusdock", node_id: "node_fixture", task_id, step_id: "step_02",
+    }));
+    const scope = { project_id: projectId, conversation_id: upstreamId, tasks };
+    const body = { ...scope, idempotency_key: key, status_only: true };
+    const scopeHash = store.fingerprintValue([account, scope]);
+    assert(store.enterWorkbenchFollow(key, scopeHash, "recovery-owner"));
+    assert(store.markWorkbenchFollowDispatch(key, "recovery-owner", account, userId));
+    store.finishWorkbenchFollow(key, { state: "uncertain", reason: "outcome_unknown" }, "recovery-owner");
+    const bridge = "api_tool.call_tool";
+    const resource = "/asdk_app_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/link_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/task_manage";
+    const sent = [];
+    const saved = globalThis.fetch;
+    const fallback = stubBackend(account, { sent });
+    let includeSecond = false;
+    let reads = 0;
+    globalThis.fetch = async (url, init) => {
+      if (!new URL(String(url)).pathname.endsWith(`/conversation/${upstreamId}`)) return fallback(url, init);
+      reads++;
+      assert.equal(init?.method ?? "GET", "GET");
+      const node = (id, parent, role, fields = {}) => ({
+        parent, message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) }, status: "finished_successfully", ...fields },
+      });
+      const mapping = { [userId]: node(userId, "known-tip", "user") };
+      let parent = userId;
+      for (const [index, task] of (includeSecond ? tasks : tasks.slice(0, 1)).entries()) {
+        const call = `call-${index}`, result = `result-${index}`;
+        mapping[call] = node(call, parent, "assistant", { recipient: bridge, metadata: {
+          turn_id: "same-turn", connector_tool_payload: { path: resource, args: { ...task, action: "get" } },
+        } });
+        mapping[result] = node(result, call, "tool", { metadata: { turn_id: "same-turn",
+          invoked_resource: { app_name: "nexusdock", resource_uri: resource } } });
+        parent = result;
+      }
+      mapping.reply = node("reply", parent, "assistant", { recipient: "all", end_turn: true, content: { content_type: "text", parts: ["done"] } });
+      return Response.json({ conversation_id: upstreamId, gizmo_id: projectId, current_node: "reply", mapping });
+    };
+    try {
+      assert.equal(await recheckScheduledFollow(body), false);
+      assert.equal(store.getWorkbenchFollowReceipt(key).state, "uncertain");
+      includeSecond = true;
+      assert.equal(await recheckScheduledFollow(body), true);
+      assert.equal(store.getWorkbenchFollowReceipt(key).state, "completed");
+      assert.deepEqual(readScheduledFollowProofs(body).map(({ taskId, resultId }) => ({ taskId, resultId })),
+        [{ taskId: "tsk_demo", resultId: "result-0" }, { taskId: "tsk_next", resultId: "result-1" }]);
+      assert.equal(await recheckScheduledFollow(body), true);
+      assert.equal(reads, 2);
+      assert.equal(sent.some(({ pathname }) => pathname.endsWith("/f/conversation")), false);
+      assert.equal(store.getConversation(localId).currentNodeId, "known-tip");
+    } finally { globalThis.fetch = saved; }
+  });
+
   test("the dedicated bearer is scoped to a private exact route and the endpoint defaults off", async () => {
     delete process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE;
     process.env.MIRROR_WORKBENCH_ONLY = "1";
@@ -190,6 +247,9 @@ test.describe("server / workbench scheduled continuation", () => {
       assert.deepEqual((await status(app, body)).json(), reply(body, "not_dispatched", "no_receipt"));
       assert.deepEqual((await post(app, body)).json(), reply(body, "in_progress"));
       await dispatched;
+      const { idempotency_key, ...scope } = body;
+      const fenced = store.readWorkbenchFollowRecovery(idempotency_key, store.fingerprintValue([account, scope]));
+      assert.match(fenced?.userMessageId ?? "", /^[a-f0-9-]{36}$/);
       assert.deepEqual((await post(app, body)).json(), reply(body, "in_progress"));
       assert.deepEqual((await status(secondRunner, body)).json(), reply(body, "uncertain", "outcome_unknown"));
       assert.deepEqual((await post(secondRunner, body)).json(), reply(body, "uncertain", "outcome_unknown"));
@@ -207,6 +267,7 @@ test.describe("server / workbench scheduled continuation", () => {
       const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
       assert.equal(turns.length, 1);
       assert.equal(turns[0].body.conversation_id, upstreamId);
+      assert.equal(turns[0].body.messages[0].id, fenced.userMessageId);
       assert.equal(turns[0].body.conversation_mode.gizmo_id, projectId);
       assert.equal(turns[0].body.parent_message_id, "known-tip");
       assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), false);

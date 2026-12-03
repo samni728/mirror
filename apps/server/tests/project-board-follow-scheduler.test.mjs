@@ -8,7 +8,7 @@ import Fastify from "fastify";
 const data = await mkdtemp(path.join(tmpdir(), "mirror-board-follow-"));
 process.env.MIRROR_DATA_DIR = data;
 const { selectBoardFollowTasks, registerBoardFollowScheduler } = await import("../dist/project-board-follow-scheduler.js");
-const { readWorkbenchNexusReceipts, workbenchNexusReceipts } = await import("../dist/workbench-native.js");
+const { readWorkbenchNexusReceipts, workbenchNexusReceipts, recoverWorkbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
 const store = await import("../dist/store.js");
 
 test.describe("Mirror board follow scheduling", () => {
@@ -64,7 +64,32 @@ test.describe("Mirror board follow scheduling", () => {
     ]);
   });
 
-  test("records one two-task batch, exposes separate receipts, and does not repeat the checkpoint", async (t) => {
+  test("recovers only the completed turn with the recorded upstream user message ID", () => {
+    const done = "finished_successfully";
+    const link = "link_" + "a".repeat(32);
+    const app = "asdk_app_" + "b".repeat(32);
+    const nodes = (suffix, parent) => {
+      const entry = (id, ancestor, message) => [id + suffix, { parent: ancestor, message: { id: id + suffix, status: done, ...message } }];
+      const turn_id = "turn-" + suffix;
+      return [
+        entry("user", parent, { author: { role: "user" } }),
+        entry("call", "user" + suffix, { author: { role: "assistant" }, recipient: "api_tool.call_tool", metadata: { turn_id },
+          content: { content_type: "code", text: JSON.stringify({ path: `/nexusdock/${link}/task_manage`,
+            args: { node_id: "node", task_id: "task-" + suffix, action: "get" } }) } }),
+        entry("result", "call" + suffix, { author: { role: "tool", name: "api_tool.call_tool" },
+          metadata: { turn_id, invoked_resource: { app_name: "nexusdock", resource_uri: `/${app}/${link}/task_manage` } } }),
+        entry("reply", "result" + suffix, { author: { role: "assistant" }, recipient: "all", end_turn: true,
+          content: { content_type: "text", parts: ["done"] } }),
+      ];
+    };
+    const snapshot = { current_node: "reply2", mapping: Object.fromEntries([...nodes("1", null), ...nodes("2", "reply1")]) };
+    const receipts = recoverWorkbenchNexusTurnReceipts(snapshot, "user1");
+    assert.deepEqual(receipts.map(({ taskId, resultId }) => ({ taskId, resultId })), [{ taskId: "task-1", resultId: "result1" }]);
+    assert.deepEqual(recoverWorkbenchNexusTurnReceipts(snapshot, "wrong"), []);
+    assert.deepEqual(recoverWorkbenchNexusTurnReceipts({ ...snapshot, current_node: "result1" }, "user1"), []);
+  });
+
+  test("recovers separate durable task receipts after an uncertain two-task batch without another dispatch", async (t) => {
     const now = Date.parse("2026-12-03T12:00:00Z");
     t.mock.timers.enable({ apis: ["setInterval", "Date"], now });
     const account = "owner-scheduler-fixture";
@@ -98,10 +123,11 @@ test.describe("Mirror board follow scheduling", () => {
 
     const app = Fastify();
     const sends = [];
+    let durableResult;
     registerBoardFollowScheduler(app, (body, options) => {
-      assert.equal(body.status_only, false);
-      assert.equal(options.stillEnabled(), true);
       const response = { state: "in_progress", receipt_id: body.idempotency_key, project_id: body.project_id, conversation_id: body.conversation_id };
+      if (body.status_only) return durableResult ?? { ...response, state: "uncertain", reason: "outcome_unknown" };
+      assert.equal(options.stillEnabled(), true);
       sends.push({ body, finish: options.onFinish, response });
       return response;
     }, () => account);
@@ -112,9 +138,19 @@ test.describe("Mirror board follow scheduling", () => {
       const [{ body, finish, response }] = sends;
       assert.equal(body.conversation_id, conversation);
       assert.deepEqual(body.tasks.map(({ task_id }) => task_id), targets.map(({ taskId }) => taskId));
-      finish({ ...response, state: "completed", nexus_tool_verified: true }, targets.map(({ taskId, nodeId }, index) => ({
+      finish({ ...response, state: "uncertain", reason: "outcome_unknown" });
+      const recheck = () => app.inject({ method: "POST", url: "/api/workbench/board/follow-status/recheck",
+        payload: { batchId: body.idempotency_key } });
+      assert.deepEqual((await recheck()).json(), { state: "uncertain", verified: false });
+      assert.equal((await app.inject({ url: "/api/workbench/board/follow-status" })).json().holdReason, "receipt_review");
+      const { idempotency_key, status_only, ...scope } = body;
+      const scopeHash = store.fingerprintValue([account, scope]);
+      assert(store.enterWorkbenchFollow(idempotency_key, scopeHash));
+      store.finishWorkbenchFollow(idempotency_key, { state: "completed", nexusToolVerified: true }, undefined, targets.map(({ taskId, nodeId }, index) => ({
         tool: "task_manage", taskId, nodeId, action: "get", callId: `call-${index}`, resultId: `result-${index}`,
       })));
+      durableResult = { ...response, state: "completed", nexus_tool_verified: true };
+      assert.deepEqual((await recheck()).json(), { state: "completed", verified: true });
       t.mock.timers.tick(61_000);
       assert.equal(sends.length, 1);
       const result = await app.inject({ url: "/api/workbench/board/follow-status" });

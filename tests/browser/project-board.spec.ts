@@ -112,9 +112,15 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
     threadId: "task-thread", status: "active", stepId: "release", phase: "execute", review: "not_started",
     available: true, enabled: true, officialProjectVerified: true, totalSteps: 2, completedSteps: 1 };
   const receipt = { projectId: onHold.projectId, nodeId: onHold.nodeId, taskId: onHold.taskId, stepId: onHold.stepId,
-    batchId: "batch", state: "uncertain", reason: "outcome_unknown", updatedAt: at, receipts: [] };
+    batchId: "batch", state: "uncertain", reason: "outcome_unknown", updatedAt: at, receipts: [],
+    coordinationPath: "https://chatgpt.com/g/g-p-example/c/existing-chat" };
+  const rechecked: unknown[] = [];
   await page.route("**/api/workbench/board**", async (route) => {
     const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/follow-status/recheck")) {
+      rechecked.push(route.request().postDataJSON());
+      return route.fulfill({ json: { state: "uncertain", verified: false } });
+    }
     if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, tasks: [
       receipt, { ...receipt, taskId: "accepted" },
     ] } });
@@ -126,7 +132,7 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
     return route.fulfill({ json: { projects: [{ id: "project-a", name: "网站", threads: [
       { id: "task-thread", title: "既有开发对话" },
     ] }], tasks: [], relations: [], coordination: {
-      threadId: "shared-thread", nativePath: "https://chatgpt.com/g/g-p-example/c/existing-chat",
+      threadId: "shared-thread", nativePath: "https://chatgpt.com/g/g-p-example/c/newer-chat",
     } } });
   });
   await page.goto("/mirror/project-board");
@@ -138,6 +144,9 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
   await expect(page.getByText("需要核对调度回执", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "查看调度对话", exact: true })).toHaveAttribute("href", "https://chatgpt.com/g/g-p-example/c/existing-chat");
   await expect(page.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=task-thread");
+  await page.getByRole("button", { name: "核对回执 核对发布回执" }).click();
+  await expect(page.getByText("仍待核对，可打开原调度对话查看", { exact: true })).toBeVisible();
+  expect(rechecked).toEqual([{ batchId: "batch" }]);
 });
 
 test("explains why a fresh official task cannot be handed off without a verified shared Thread", async ({ page }) => {

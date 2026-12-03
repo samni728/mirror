@@ -1,5 +1,6 @@
 import { migrateDatabase } from "./schema.js";
-import { readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts, type WorkbenchNexusMessageNode } from "./workbench-native.js";
+import { readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts,
+  type NativeReceipt, type WorkbenchNexusMessageNode } from "./workbench-native.js";
 import { projectConflict } from "./workbench-project.js";
 import { resolveDataDirectory } from "./storage-config.js";
 import {
@@ -984,14 +985,14 @@ export function releaseWorkbenchFollowPreflight(key: string, scopeHash: string, 
   `).run(new Date().toISOString(), key, scopeHash, expiredBefore).changes === 1;
 }
 
-export function markWorkbenchFollowDispatch(key: string, owner: string, accountId: string): boolean {
+export function markWorkbenchFollowDispatch(key: string, owner: string, accountId: string, userMessageId?: string): boolean {
   db.exec("BEGIN IMMEDIATE");
   try {
     // Another process can replace the verified session without changing this process's revision counter.
     const claimed = getSession()?.accountId === accountId && db.prepare(`
-      UPDATE workbench_follow_receipts SET dispatch_owner = ?, updated_at = ?
+      UPDATE workbench_follow_receipts SET dispatch_owner = ?, updated_at = ?, upstream_user_id = ?
       WHERE idempotency_key = ? AND state = 'entered' AND dispatch_owner = ?
-    `).run(`sending:${owner}`, new Date().toISOString(), key, `preflight:${owner}`).changes === 1;
+    `).run(`sending:${owner}`, new Date().toISOString(), userMessageId ?? null, key, `preflight:${owner}`).changes === 1;
     db.exec("COMMIT");
     return claimed;
   } catch (error) {
@@ -1000,15 +1001,37 @@ export function markWorkbenchFollowDispatch(key: string, owner: string, accountI
   }
 }
 
-export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome, owner?: string): void {
+export function finishWorkbenchFollow(key: string, outcome: WorkbenchFollowOutcome, owner?: string, proofs: NativeReceipt[] = []): void {
   const nativeEvidence = outcome.state === "completed" ? outcome.nexusToolVerified : undefined;
   db.prepare(`
-    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?, nexus_tool_verified = ?, dispatch_owner = NULL
+    UPDATE workbench_follow_receipts SET state = ?, reason = ?, updated_at = ?, nexus_tool_verified = ?,
+      nexus_proofs_json = ?, dispatch_owner = NULL
     WHERE idempotency_key = ? AND state = 'entered'
       AND ((? IS NULL AND dispatch_owner IS NULL) OR dispatch_owner IN (?, ?))
   `).run(outcome.state, "reason" in outcome ? outcome.reason : null, new Date().toISOString(),
-    nativeEvidence === undefined ? null : Number(nativeEvidence), key, owner ?? null,
+    nativeEvidence === undefined ? null : Number(nativeEvidence), JSON.stringify(proofs), key, owner ?? null,
     owner ? `preflight:${owner}` : null, owner ? `sending:${owner}` : null);
+}
+
+export function readWorkbenchFollowRecovery(key: string, scopeHash: string): { userMessageId: string | null; proofs: NativeReceipt[] } | undefined {
+  const saved = db.prepare(`SELECT upstream_user_id AS userMessageId, nexus_proofs_json AS proofsJson
+    FROM workbench_follow_receipts WHERE idempotency_key = ? AND scope_hash = ?`).get(key, scopeHash) as
+    { userMessageId: string | null; proofsJson: string } | undefined;
+  if (!saved) return;
+  let proofs: NativeReceipt[] = [];
+  try {
+    const parsed: unknown = JSON.parse(saved.proofsJson);
+    if (Array.isArray(parsed)) proofs = parsed;
+  } catch { /* An unreadable proof does not verify a task. */ }
+  return { userMessageId: saved.userMessageId, proofs };
+}
+
+export function recoverWorkbenchFollowReceipt(key: string, scopeHash: string, userMessageId: string, proofs: NativeReceipt[]): boolean {
+  return db.prepare(`UPDATE workbench_follow_receipts SET state = 'completed', reason = NULL, updated_at = ?,
+    nexus_tool_verified = 1, nexus_proofs_json = ?, dispatch_owner = NULL
+    WHERE idempotency_key = ? AND scope_hash = ? AND upstream_user_id = ?
+      AND (state IN ('completed', 'uncertain') OR (state = 'entered' AND dispatch_owner LIKE 'sending:%'))`)
+    .run(new Date().toISOString(), JSON.stringify(proofs), key, scopeHash, userMessageId).changes === 1;
 }
 
 export interface StoredConversation extends ConversationSessionState {

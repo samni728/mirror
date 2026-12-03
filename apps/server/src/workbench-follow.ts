@@ -2,13 +2,14 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { runChat, workbenchConversationBusy } from "./chat-service.js";
+import { readScheduledFollowConversation, runChat, workbenchConversationBusy } from "./chat-service.js";
 import { bearerToken, configuredApiKeys, tokenMatches } from "./security.js";
 import {
   enterWorkbenchFollow, findVerifiedWorkbenchThread, fingerprintValue, finishWorkbenchFollow, getSession,
-  getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
+  getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, readWorkbenchFollowRecovery, recoverWorkbenchFollowReceipt,
+  releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
 } from "./store.js";
-import { workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
+import { recoverWorkbenchNexusTurnReceipts, workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
 import { nativeProjectId, projectConflict } from "./workbench-project.js";
 
 export const followResumePath = "/api/workbench/follows/resume";
@@ -73,6 +74,58 @@ function officialTaskKey(task: OfficialTaskReference): string {
   return `${task.node_id}/${task.task_id}`;
 }
 
+function canonicalFollowScope(body: ResumeBody) {
+  const { idempotency_key: _key, status_only: _status, ...scope } = body;
+  return "tasks" in scope
+    ? { ...scope, tasks: [...scope.tasks].sort((a, b) => officialTaskKey(a).localeCompare(officialTaskKey(b), "en")) }
+    : scope;
+}
+
+function scopedFollowProofs(body: ResumeBody, proofs: NativeReceipt[]): NativeReceipt[] {
+  const targets = new Map(("tasks" in body ? body.tasks : [body]).map((task) => [officialTaskKey(task), 0]));
+  const seen = new Set<string>();
+  return proofs.filter((proof) => {
+    if (proof?.tool !== "task_manage" || typeof proof.callId !== "string" || typeof proof.resultId !== "string" ||
+      !proof.callId || !proof.resultId || seen.has(proof.resultId)) return false;
+    const key = `${proof.nodeId}/${proof.taskId}`;
+    const count = targets.get(key);
+    if (count === undefined || count >= 20) return false;
+    targets.set(key, count + 1);
+    seen.add(proof.resultId);
+    return true;
+  });
+}
+
+export function readScheduledFollowProofs(body: ScheduledFollowInput): NativeReceipt[] {
+  const account = getSession()?.accountId;
+  if (!account) return [];
+  const scopeHash = fingerprintValue([account, canonicalFollowScope(body)]);
+  const stored = readWorkbenchFollowRecovery(body.idempotency_key, scopeHash);
+  return scopedFollowProofs(body, stored?.proofs ?? []);
+}
+
+export function hasFollowProofForEachTask(body: ScheduledFollowInput, proofs: NativeReceipt[]): boolean {
+  const verified = new Set(proofs.map((proof) => `${proof.nodeId}/${proof.taskId}`));
+  return body.tasks.every((task) => verified.has(officialTaskKey(task)));
+}
+
+export async function recheckScheduledFollow(body: ScheduledFollowInput): Promise<boolean> {
+  const account = getSession()?.accountId;
+  if (!account) return false;
+  const key = body.idempotency_key;
+  const scopeHash = fingerprintValue([account, canonicalFollowScope(body)]);
+  const state = getWorkbenchFollowReceipt(key);
+  if (!state || state.scopeHash !== scopeHash || state.state === "not_dispatched" ||
+    (state.state === "entered" && state.dispatchPhase !== "sending")) return false;
+  const stored = readWorkbenchFollowRecovery(key, scopeHash);
+  if (state.state === "completed" && hasFollowProofForEachTask(body, scopedFollowProofs(body, stored?.proofs ?? []))) return true;
+  if (!stored?.userMessageId) return false;
+  const snapshot = await readScheduledFollowConversation(account, body.project_id, body.conversation_id);
+  const found = scopedFollowProofs(body, recoverWorkbenchNexusTurnReceipts(snapshot, stored.userMessageId));
+  if (!hasFollowProofForEachTask(body, found)) return false;
+  return recoverWorkbenchFollowReceipt(key, scopeHash, stored.userMessageId, scopedFollowProofs(body, [...stored.proofs, ...found]));
+}
+
 function followPrompt(body: OfficialTaskReference): string {
   return [
     "This scheduled NexusDock Follow authorizes continuing one specific AgentDock Task step.",
@@ -123,12 +176,10 @@ function createWorkbenchFollowRunner(logError: () => void) {
   }
 
   return function runFollow(body: ResumeBody, options?: RunOptions): FollowResult {
-    const { idempotency_key: key, status_only: statusOnly, ...scope } = body;
+    const { idempotency_key: key, status_only: statusOnly } = body;
     const accountId = getSession()?.accountId;
     if (!accountId) return result(body, "not_dispatched", "scope_mismatch");
-    const canonicalScope = "tasks" in scope
-      ? { ...scope, tasks: [...scope.tasks].sort((a, b) => officialTaskKey(a).localeCompare(officialTaskKey(b), "en")) }
-      : scope;
+    const canonicalScope = canonicalFollowScope(body);
     const scopeHash = fingerprintValue([accountId, canonicalScope]);
     const prior = getWorkbenchFollowReceipt(key);
     if (statusOnly) {
@@ -159,18 +210,19 @@ function createWorkbenchFollowRunner(logError: () => void) {
     void runChat({
       conversationId, prompt, upstreamPrompt: workbenchNexusPrompt(prompt, true), useNexusDock: true,
       scheduledFollow: {
-        projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: () => {
-          if ((options?.stillEnabled && !options.stillEnabled()) || !markWorkbenchFollowDispatch(key, owner, accountId)) {
+        projectId: body.project_id, upstreamId: body.conversation_id, onDispatch: (userMessageId) => {
+          if ((options?.stillEnabled && !options.stillEnabled()) || !markWorkbenchFollowDispatch(key, owner, accountId, userMessageId)) {
             throw projectConflict("The Follow authorization changed before sending");
           }
           dispatched = true;
         },
       },
     }).then(({ result: turn, nexusToolVerified, nexusToolReceipts }) => {
+      const proofs = scopedFollowProofs(body, nexusToolReceipts ?? []);
       finishWorkbenchFollow(key, turn.status === "finished_successfully" || turn.status === "done"
         ? { state: "completed", nexusToolVerified: nexusToolVerified === true }
-        : { state: "uncertain", reason: "outcome_unknown" }, owner);
-      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), nexusToolReceipts ?? []);
+        : { state: "uncertain", reason: "outcome_unknown" }, owner, proofs);
+      options?.onFinish?.(readResult(body, scopeHash, getWorkbenchFollowReceipt(key)), proofs);
     }, () => {
       finishWorkbenchFollow(key, dispatched ? { state: "uncertain", reason: "outcome_unknown" }
         : { state: "not_dispatched", reason: "preflight_rejected" }, owner);

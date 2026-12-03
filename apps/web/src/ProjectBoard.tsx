@@ -37,7 +37,7 @@ type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussio
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
-  updatedAt: string; receipts: ScheduledReceipt[];
+  updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type BriefItem = { id: string; projectId: string; title: string; status: string; dueDate?: string | null; threadId?: string | null;
@@ -355,9 +355,15 @@ function officialState(task: OfficialTask): BoardRow["state"] {
 }
 
 const receiptStates: Record<string, string> = {
-  queued: "已排队", in_progress: "回合进行中", completed: "已收到回执",
+  queued: "已排队", in_progress: "回合进行中",
   uncertain: "回执待核实", not_dispatched: "本轮未调度", preflight_resumable: "发送前暂停",
 };
+
+function receiptLabel(receipt: FollowTask): string {
+  if (receipt.state !== "completed") return receiptStates[receipt.state] ?? "回执待核实";
+  if (!receipt.receipts.length) return "回合结束 · 任务回执待核对";
+  return receipt.receipts.every((item) => item.action === "get") ? "已收到任务查询回执" : "已收到 NexusDock 工具回执";
+}
 
 const boardFilters: Record<BoardFilter, string> = {
   all: "全部", attention: "待我处理", discussion: "今天聊过待跟进", approval: "待授权",
@@ -403,7 +409,9 @@ function followExplanation(task: OfficialTask, schedule?: FollowSnapshot, author
 }
 
 function needsReceiptReview(row: BoardRow): boolean {
-  return row.follow?.state === "uncertain" && row.state !== "completed" && row.state !== "cancelled";
+  const follow = row.follow;
+  return Boolean(follow && (follow.state === "uncertain" || (follow.state === "completed" && !follow.receipts.length)) &&
+    row.state !== "completed" && row.state !== "cancelled");
 }
 
 function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnapshot): boolean {
@@ -462,6 +470,8 @@ export default function ProjectBoard() {
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [savingFollow, setSavingFollow] = useState(false);
   const [followError, setFollowError] = useState("");
+  const [checkingReceipt, setCheckingReceipt] = useState<string>();
+  const [receiptNotice, setReceiptNotice] = useState<{ batchId: string; message: string }>();
   const project = snapshot?.projects.find((item) => item.id === selected);
   const today = new Date();
   const tasks = snapshot?.tasks ?? [];
@@ -511,6 +521,23 @@ export default function ProjectBoard() {
       setFollowError(failure instanceof Error ? failure.message : "设置没有保存");
     } finally {
       setSavingFollow(false);
+    }
+  }
+
+  async function recheckReceipt(batchId: string) {
+    if (checkingReceipt) return;
+    setCheckingReceipt(batchId);
+    setReceiptNotice(undefined);
+    try {
+      const current = await boardRequest<{ state: string; verified: boolean }>("/follow-status/recheck", change("POST", { batchId }));
+      const message = current.verified ? "已核实同一回合的任务回执" :
+        current.state === "not_dispatched" ? "已核实本轮未调度" : "仍待核对，可打开原调度对话查看";
+      setReceiptNotice({ batchId, message });
+      reload();
+    } catch (failure) {
+      setReceiptNotice({ batchId, message: failure instanceof Error ? failure.message : "暂时无法核对回执" });
+    } finally {
+      setCheckingReceipt(undefined);
     }
   }
 
@@ -620,6 +647,7 @@ export default function ProjectBoard() {
             <ul className="pb-task-list">{visible.map((row) => {
               const task = row.official;
               const receipt = row.follow;
+              const receiptPath = receipt?.coordinationPath === undefined ? snapshot.coordination?.nativePath : receipt.coordinationPath;
               const showFollow = task && (task.status === "active" || task.enabled);
               const explanation = showFollow ? followExplanation(task, follow, authorization) : undefined;
               const explanationId = explanation ? `follow-reason-${row.projectId}-${row.id}` : undefined;
@@ -632,8 +660,12 @@ export default function ProjectBoard() {
                 <div className="pb-actions">
                   {row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
-                  {needsReceiptReview(row) && snapshot.coordination && <a href={snapshot.coordination.nativePath}
+                  {needsReceiptReview(row) && receiptPath && <a href={receiptPath}
                     target={embedded ? "_top" : undefined}>查看调度对话</a>}
+                  {receipt && needsReceiptReview(row) && <button type="button" aria-label={`核对回执 ${row.title}`}
+                    disabled={Boolean(checkingReceipt)} onClick={() => void recheckReceipt(receipt.batchId)}>
+                    {checkingReceipt === receipt.batchId ? "正在核对…" : "核对回执"}
+                  </button>}
                   {showFollow && <label>
                     <input type="checkbox" aria-label={`自动跟进 ${task.title}`} checked={task.enabled} disabled={savingFollow || !canChange(task)}
                       aria-describedby={explanationId}
@@ -642,7 +674,9 @@ export default function ProjectBoard() {
                 </div>
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {task?.observedAt && !task.available && <small className="pb-task-evidence">上次核实 · {new Date(task.observedAt).toLocaleString()}</small>}
-                {task && <details className="pb-task-evidence"><summary>{receipt ? receiptStates[receipt.state] ?? "回执待核实" : "调度记录"}</summary>
+                {receipt && receiptNotice?.batchId === receipt.batchId &&
+                  <small className="pb-task-evidence" role="status">{receiptNotice.message}</small>}
+                {task && <details className="pb-task-evidence"><summary>{receipt ? receiptLabel(receipt) : "调度记录"}</summary>
                   <small>Task ID <code>{task.taskId}</code>{task.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
                   {receipt && <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>}
                   {receipt?.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
