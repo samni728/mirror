@@ -25,6 +25,8 @@ export function workbenchNexusPrompt(prompt: string, selected: boolean): string 
 
 type NativeReceiptTool = "agentdock_context" | "task_manage";
 
+export const followReportedOutcomes = ["running", "waiting_approval", "awaiting_review", "blocked", "executor_unknown", "no_change"] as const;
+
 function isNativeReceiptTool(name: unknown): name is NativeReceiptTool {
   return name === "agentdock_context" || name === "task_manage";
 }
@@ -37,6 +39,7 @@ export interface NativeReceipt {
   nodeId?: string;
   action?: string;
   readOnlyTurn?: true;
+  report?: { outcome: (typeof followReportedOutcomes)[number]; nexusProject: string };
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -223,9 +226,9 @@ export function isVerifiedReadOnlyNexusTurn(
   return false;
 }
 
-export function recoverWorkbenchNexusTurnReceipts(snapshot: Record<string, unknown>, userId: string): NativeReceipt[] {
+export function recoverWorkbenchNexusTurn(snapshot: Record<string, unknown>, userId: string): { receipts: NativeReceipt[]; text: string } | undefined {
   const mapping = record(snapshot.mapping);
-  if (!mapping || typeof snapshot.current_node !== "string") return [];
+  if (!mapping || typeof snapshot.current_node !== "string") return;
   const visited = new Set<string>();
   let cursor = snapshot.current_node;
   let replyId = cursor;
@@ -237,15 +240,17 @@ export function recoverWorkbenchNexusTurnReceipts(snapshot: Record<string, unkno
     if (record(message?.author)?.role === "user") {
       if (message?.id === userId) {
         const reply = record(record(mapping[replyId])?.message);
+        const content = record(reply?.content);
         if (record(reply?.author)?.role !== "assistant" || reply?.status !== "finished_successfully" ||
-          reply.recipient !== "all" || reply.end_turn !== true || record(reply.content)?.content_type !== "text") return [];
-        return readWorkbenchNexusReceipts(workbenchNexusTurnReceipts(snapshot, replyId, userId));
+          reply.recipient !== "all" || reply.end_turn !== true || content?.content_type !== "text") return;
+        const parts = content.parts;
+        const text = Array.isArray(parts) && parts.every((part) => typeof part === "string") ? parts.join("\n") : "";
+        return { receipts: readWorkbenchNexusReceipts(workbenchNexusTurnReceipts(snapshot, replyId, userId)), text };
       }
       replyId = parent;
     }
     cursor = parent;
   }
-  return [];
 }
 
 export function readWorkbenchNexusReceipts(events: NormalizedConversationEvent[]): NativeReceipt[] {

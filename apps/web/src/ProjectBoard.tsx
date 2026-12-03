@@ -45,6 +45,7 @@ type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null; retryable?: boolean;
+  reportedOutcome?: keyof typeof agentOutcomeLabels;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
@@ -54,6 +55,8 @@ type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; i
 type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefReport | null };
 
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
+const agentOutcomeLabels = { running: "执行器仍在运行", waiting_approval: "等待授权", awaiting_review: "等待验收",
+  blocked: "遇到阻塞", executor_unknown: "需要核实执行器", no_change: "已检查断点" };
 const relationNames: Record<RelationKind, string> = { depends_on: "依赖", affects: "影响", related: "相关" };
 const periods: Record<Period, string> = { day: "今日", week: "本周", month: "本月", all: "全部" };
 const evidenceStates: Record<string, string> = { synced: "已同步", ahead: "有提交待推送", behind: "本地版本落后", diverged: "提交已分叉", unverified: "状态未核实", remote_only: "已核实远端，缺本地提交", different: "远端与登记版本不同" };
@@ -567,6 +570,12 @@ function needsReceiptReview(row: BoardRow): boolean {
     row.state !== "completed" && row.state !== "cancelled");
 }
 
+function needsReportedHandoff(row: BoardRow): boolean {
+  const outcome = row.follow?.reportedOutcome;
+  return Boolean(outcome && outcome !== "running" && outcome !== "no_change" &&
+    row.state !== "completed" && row.state !== "cancelled");
+}
+
 function approvalLabel(reason?: string): string | undefined {
   if (reason === "device_access") return "设备待授权";
   if (reason === "connection") return "连接待授权";
@@ -578,7 +587,8 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnap
   if (filter === "unassigned") return Boolean(row.unassigned && row.state !== "completed" && row.state !== "cancelled");
   const waitingApproval = row.official?.requiresApproval || row.unassigned?.requiresApproval || row.official?.connectionAuthorization;
   if (filter === "approval") return Boolean(waitingApproval && row.state !== "completed" && row.state !== "cancelled");
-  if (filter === "attention") return !waitingApproval && (row.state === "review" || row.state === "blocked" || needsReceiptReview(row));
+  if (filter === "attention") return !waitingApproval && (row.state === "review" || row.state === "blocked" ||
+    needsReceiptReview(row) || needsReportedHandoff(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
   if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, schedule));
   if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
@@ -903,6 +913,7 @@ export default function ProjectBoard() {
                 {matchesFilter(row, "approval", follow) &&
                   <span className="pb-state pb-review">{approvalLabel(task?.connectionAuthorization) ?? "待授权"}</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
+                {receipt?.reportedOutcome && <span className="pb-state">Agent 回报 · {agentOutcomeLabels[receipt.reportedOutcome]}</span>}
                 <div className="pb-actions">
                   {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id} disabled={!snapshot.projects.length}
                     onClick={() => setAssigningTask(assigningTask === row.id ? undefined : row.id)}>归入项目</button>) :
@@ -911,7 +922,7 @@ export default function ProjectBoard() {
                       ? <button type="button" aria-expanded={linkingTask === localTaskId}
                           onClick={() => setLinkingTask(linkingTask === localTaskId ? undefined : localTaskId)}>关联原对话</button>
                       : <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
-                  {needsReceiptReview(row) && receiptPath && <a href={receiptPath}
+                  {(needsReceiptReview(row) || needsReportedHandoff(row)) && receiptPath && <a href={receiptPath}
                     target={embedded ? "_top" : undefined}>查看调度对话</a>}
                   {receipt && needsReceiptReview(row) && <button type="button" aria-label={`核对回执 ${row.title}`}
                     disabled={Boolean(checkingReceipt)} onClick={() => void recheckReceipt(receipt.batchId)}>

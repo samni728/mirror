@@ -77,12 +77,16 @@ test.describe("server / Mirror board automatic follow integration", () => {
     }]));
     const calls = [];
     const sent = [];
-    const provider = stubBackend(account, { turnFrames: (_body, iteration) => [
-      assistantAddFrame(upstreamId, `tip-${iteration}`, "The model reports both tasks complete"), "[DONE]",
-    ] });
     const wire = ({ nodeId, taskId, nexusProject }) => ({
       nexus_project: nexusProject, node_id: nodeId, task_id: taskId, step_id: stepId,
     });
+    const report = JSON.stringify({ tasks: [
+      { ...wire(first), outcome: "running" }, { ...wire(second), outcome: "executor_unknown" },
+      { ...wire(unselected), outcome: "waiting_approval" },
+    ] });
+    const provider = stubBackend(account, { turnFrames: (_body, iteration) => [
+      assistantAddFrame(upstreamId, `tip-${iteration}`, iteration === 1 ? `\`\`\`json\n${report}\n\`\`\`` : report), "[DONE]",
+    ] });
     t.mock.method(globalThis, "fetch", async (url, init) => {
       if (String(url) === issuer) {
         assert.equal(init.headers.get("authorization"), "Bearer fixture-nexus-access");
@@ -173,11 +177,14 @@ test.describe("server / Mirror board automatic follow integration", () => {
       assert.match(prompt, /^@nexusdock /);
       assert.match(prompt, /session_observe/);
       assert.match(prompt, /missing session/);
+      assert.match(prompt, /Return only JSON/);
       assert.deepEqual(JSON.parse(prompt.split("\n").find((line) => line.startsWith("[{"))), selected.map(wire));
       assert.doesNotMatch(prompt, /local-project-(instructions|memory)/);
       const readReceipts = ({ tasks }) => Object.fromEntries(tasks.map(({ taskId, receipts }) =>
         [taskId, receipts.map(({ resultId }) => resultId)]));
       assert.deepEqual(readReceipts(readback), { [first.taskId]: ["result-1-0"], [second.taskId]: ["result-1-1"] });
+      const outcomes = ({ tasks }) => Object.fromEntries(tasks.map(({ taskId, reportedOutcome }) => [taskId, reportedOutcome]));
+      assert.deepEqual(outcomes(readback), { [first.taskId]: "running", [second.taskId]: "executor_unknown" });
       assert.equal(new Set(readback.tasks.map(({ batchId }) => batchId)).size, 1);
       assert.ok(readback.tasks.every(({ coordinationPath }) => coordinationPath === `/g/${upstreamProjectId}/c/${upstreamId}`));
       assert.ok(readback.tasks.every(({ reason }) => reason === "verified_read_only"));
@@ -187,6 +194,7 @@ test.describe("server / Mirror board automatic follow integration", () => {
       await app.close();
       app = await buildApp();
       assert.ok((await readFollow()).tasks.every(({ reason }) => reason === "verified_read_only"));
+      assert.deepEqual(outcomes(await readFollow()), outcomes(readback));
       t.mock.timers.tick(60_000);
       const next = await waitFor(readFollow, ({ tasks }) => tasks.length === 2 &&
         tasks.every(({ state, batchId }) => state === "completed" && batchId !== readback.tasks[0].batchId));
@@ -194,6 +202,7 @@ test.describe("server / Mirror board automatic follow integration", () => {
       assert.equal(sent[1].conversation_id, upstreamId);
       assert.equal(sent[1].parent_message_id, "tip-1");
       assert.deepEqual(readReceipts(next), { [first.taskId]: ["result-2-0"], [second.taskId]: ["result-2-1"] });
+      assert.deepEqual(outcomes(next), { [first.taskId]: "running", [second.taskId]: undefined });
       assert.ok(next.tasks.every(({ reason }) => reason === null));
 
       const beforeCheckpointRefresh = calls.length;
@@ -219,6 +228,7 @@ test.describe("server / Mirror board automatic follow integration", () => {
       await app.close();
       app = await buildApp();
       assert.deepEqual(readReceipts(await readFollow()), readReceipts(next));
+      assert.ok((await readFollow()).tasks.every(({ reportedOutcome }) => reportedOutcome === undefined));
       const restoredOfficial = new Map((await readOfficial()).tasks.map((task) => [task.taskId, task]));
       assert.equal(restoredOfficial.get(first.taskId).status, "completed");
       assert.equal(restoredOfficial.get(second.taskId).phase, "review");

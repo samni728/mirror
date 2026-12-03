@@ -9,7 +9,7 @@ import {
   getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, readWorkbenchFollowRecovery, recoverWorkbenchFollowReceipt,
   releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
 } from "./store.js";
-import { recoverWorkbenchNexusTurnReceipts, workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
+import { followReportedOutcomes, recoverWorkbenchNexusTurn, workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
 import { nativeProjectId, projectConflict } from "./workbench-project.js";
 
 export const followResumePath = "/api/workbench/follows/resume";
@@ -59,6 +59,7 @@ export type ScheduledFollowInput = z.infer<typeof sharedFollow>;
 export type OfficialTaskReference = z.infer<typeof taskReference>;
 type Reason = "scope_mismatch" | "key_scope_mismatch" | "no_receipt" | "active_turn" | "preflight_rejected" | "outcome_unknown" | "verified_read_only";
 type State = "completed" | "in_progress" | "uncertain" | "not_dispatched" | "preflight_resumable";
+const followReport = z.object({ tasks: z.array(taskReference.extend({ outcome: z.enum(followReportedOutcomes) })).max(6) }).strict();
 
 function result(body: ResumeBody, state: State, reason?: Reason) {
   return {
@@ -93,6 +94,30 @@ function scopedFollowProofs(body: ResumeBody, proofs: NativeReceipt[]): NativeRe
     targets.set(key, count + 1);
     seen.add(proof.resultId);
     return true;
+  });
+}
+
+function attachFollowReport(tasks: OfficialTaskReference[], text: string, proofs: NativeReceipt[]): NativeReceipt[] {
+  if (!text || text.length > 8_192 || !proofs.length) return proofs;
+  const trimmed = text.trim();
+  const json = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed)?.[1] ?? trimmed;
+  let value: unknown;
+  try { value = JSON.parse(json); }
+  catch { return proofs; }
+  const report = followReport.safeParse(value);
+  if (!report.success) return proofs;
+  const scope = new Map(tasks.map((task) => [officialTaskKey(task), task]));
+  const outcomes = new Map<string, NativeReceipt["report"]>();
+  for (const item of report.data.tasks) {
+    const key = officialTaskKey(item);
+    const task = scope.get(key);
+    if (!task || item.nexus_project !== task.nexus_project || item.step_id !== task.step_id) continue;
+    if (outcomes.has(key)) outcomes.set(key, undefined);
+    else outcomes.set(key, { outcome: item.outcome, nexusProject: item.nexus_project });
+  }
+  return proofs.map((proof) => {
+    const scopedReport = outcomes.get(`${proof.nodeId}/${proof.taskId}`);
+    return scopedReport && proof.action === "get" ? { ...proof, report: scopedReport } : proof;
   });
 }
 
@@ -149,9 +174,10 @@ export async function recheckScheduledFollow(body: ScheduledFollowInput): Promis
   if (state.state === "completed" && hasFollowProofForEachTask(body, scopedFollowProofs(body, stored?.proofs ?? []))) return true;
   if (!stored?.userMessageId) return false;
   const snapshot = await readScheduledFollowConversation(account, body.project_id, body.conversation_id);
-  const found = scopedFollowProofs(body, recoverWorkbenchNexusTurnReceipts(snapshot, stored.userMessageId));
+  const recovered = recoverWorkbenchNexusTurn(snapshot, stored.userMessageId);
+  const found = attachFollowReport(body.tasks, recovered?.text ?? "", scopedFollowProofs(body, recovered?.receipts ?? []));
   if (!hasFollowProofForEachTask(body, found)) return false;
-  return recoverWorkbenchFollowReceipt(key, scopeHash, stored.userMessageId, scopedFollowProofs(body, [...stored.proofs, ...found]));
+  return recoverWorkbenchFollowReceipt(key, scopeHash, stored.userMessageId, scopedFollowProofs(body, [...found, ...stored.proofs]));
 }
 
 const executorCheck = "Before continuing a listed step, verify its original executor or Workflow run through NexusDock. For a recorded command session, call session_observe with action=status and its exact session_id and node_id. A missing session after restart, an unlinked executor, or an unreadable state is unknown. If the executor is running, the step has an active owner, or the status is unknown, report the state and leave the step unchanged. Continue only when NexusDock confirms a terminal executor or confirms no active executor, and the step is still authorized.";
@@ -181,7 +207,8 @@ function sharedFollowPrompt(tasks: OfficialTaskReference[]): string {
     executorCheck,
     "Dispatch each approved step through NexusDock in its own authorized AgentDock project workspace. Let that workspace load its project files, instructions, and memory. Keep raw file contents, instructions, and memory out of this shared coordination chat.",
     "Continue only the listed pending step. If it is unavailable, has changed, is blocked, or needs approval or Final Review, leave it at its current checkpoint and report the reason for that task.",
-    "Record progress on each official Task through NexusDock. Return the task ID, status, checkpoint, and evidence reference. If scoped execution is unavailable, report it for that task. Leave official acceptance to Final Review.",
+    "Record progress on each official Task through NexusDock. Leave official acceptance to Final Review.",
+    `Return only JSON with a tasks array. Include one object per listed Task with the same nexus_project, node_id, task_id and step_id, plus outcome. Allowed outcomes: ${followReportedOutcomes.join(", ")}. Use executor_unknown if the executor cannot be verified, and no_change if you only verified the checkpoint.`,
   ].join("\n");
 }
 
@@ -252,7 +279,8 @@ function createWorkbenchFollowRunner(logError: () => void) {
       },
     }).then(({ result: turn, nexusToolVerified, nexusToolReceipts, nexusReadOnlyTurn }) => {
       const complete = turn.status === "finished_successfully" || turn.status === "done";
-      const proofs = scopedFollowProofs(body, nexusToolReceipts ?? []);
+      const matched = scopedFollowProofs(body, nexusToolReceipts ?? []);
+      const proofs = complete && "tasks" in body ? attachFollowReport(body.tasks, turn.text, matched) : matched;
       const readOnly = complete && "tasks" in body && nexusReadOnlyTurn &&
         proofs.length === nexusToolReceipts?.filter(({ tool }) => tool === "task_manage").length && hasFollowProofForEachTask(body, proofs);
       const persisted = readOnly ? proofs.map((proof) => ({ ...proof, readOnlyTurn: true as const })) : proofs;

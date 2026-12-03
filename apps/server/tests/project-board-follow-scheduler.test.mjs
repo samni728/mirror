@@ -9,7 +9,7 @@ const data = await mkdtemp(path.join(tmpdir(), "mirror-board-follow-"));
 process.env.MIRROR_DATA_DIR = data;
 const { selectBoardFollowTasks, registerBoardFollowScheduler } = await import("../dist/project-board-follow-scheduler.js");
 const { isVerifiedReadOnlyNexusTurn, readWorkbenchNexusReceipts, workbenchNexusReceipts, workbenchNexusTurnReceipts,
-  recoverWorkbenchNexusTurnReceipts } = await import("../dist/workbench-native.js");
+  recoverWorkbenchNexusTurn } = await import("../dist/workbench-native.js");
 const store = await import("../dist/store.js");
 
 test.describe("Mirror board follow scheduling", () => {
@@ -84,10 +84,11 @@ test.describe("Mirror board follow scheduling", () => {
       ];
     };
     const snapshot = { current_node: "reply2", mapping: Object.fromEntries([...nodes("1", null), ...nodes("2", "reply1")]) };
-    const receipts = recoverWorkbenchNexusTurnReceipts(snapshot, "user1");
+    const { receipts, text } = recoverWorkbenchNexusTurn(snapshot, "user1");
     assert.deepEqual(receipts.map(({ taskId, resultId }) => ({ taskId, resultId })), [{ taskId: "task-1", resultId: "result1" }]);
-    assert.deepEqual(recoverWorkbenchNexusTurnReceipts(snapshot, "wrong"), []);
-    assert.deepEqual(recoverWorkbenchNexusTurnReceipts({ ...snapshot, current_node: "result1" }, "user1"), []);
+    assert.equal(text, "done");
+    assert.equal(recoverWorkbenchNexusTurn(snapshot, "wrong"), undefined);
+    assert.equal(recoverWorkbenchNexusTurn({ ...snapshot, current_node: "result1" }, "user1"), undefined);
   });
 
   test("requires the entire native turn to consist of paired reads before it can be repeated", () => {

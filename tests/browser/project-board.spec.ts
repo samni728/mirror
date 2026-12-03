@@ -165,6 +165,35 @@ test("puts a task with an unverified dispatch receipt into the human queue and p
   expect(rechecked).toEqual([{ batchId: "batch" }]);
 });
 
+test("shows a current Agent handoff report without changing the official task progress", async ({ page }) => {
+  const at = "2026-12-03T18:00:00Z";
+  const task = { projectId: "project-a", nodeId: "node-a", taskId: "paused", title: "核实执行器",
+    status: "active", phase: "execute", stepId: "release", review: "not_started", available: true, enabled: true,
+    officialProjectVerified: true, totalSteps: 2, completedSteps: 1 };
+  const receipt = { projectId: task.projectId, nodeId: task.nodeId, taskId: task.taskId, stepId: task.stepId,
+    batchId: "batch", state: "completed", reason: "verified_read_only", updatedAt: at,
+    receipts: [{ callId: "call", resultId: "result", action: "get" }],
+    coordinationPath: "https://chatgpt.com/g/g-p-example/c/shared-task-chat" };
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: true, tasks: [
+      { ...receipt, reportedOutcome: "executor_unknown" }, { ...receipt, taskId: "working", reportedOutcome: "running" },
+    ] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [task, { ...task, taskId: "working", title: "仍在运行" }] } });
+    return route.fulfill({ json: { projects: [{ id: "project-a", name: "网站", threads: [] }], tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  await expect(page.getByText("Agent 回报 · 执行器仍在运行", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "待我处理 1" }).click();
+  const row = page.getByRole("region", { name: "任务列表" }).getByRole("listitem").filter({ hasText: "核实执行器" });
+  await expect(row.getByText("Agent 回报 · 需要核实执行器", { exact: true })).toBeVisible();
+  await expect(row.getByText("进行中", { exact: true })).toBeVisible();
+  await expect(row.getByText("50%", { exact: true })).toBeVisible();
+  await expect(row.getByRole("link", { name: "查看调度对话" })).toHaveAttribute("href", receipt.coordinationPath);
+  await expect(row.getByRole("button", { name: /核对回执/ })).toHaveCount(0);
+  await expect(page.getByText("仍在运行", { exact: true })).toHaveCount(0);
+});
+
 test("explains why a fresh official task cannot be handed off without a verified shared Thread", async ({ page }) => {
   await page.route("**/api/workbench/board**", async (route) => {
     const path = new URL(route.request().url()).pathname;

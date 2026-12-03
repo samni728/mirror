@@ -285,18 +285,19 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
     const rows = db.prepare(`SELECT m.local_project_id AS projectId, m.node_id AS nodeId, m.task_id AS taskId,
       b.native_project_id AS nativeProjectId, b.conversation_id AS upstreamConversationId,
-      m.step_id AS stepId, m.receipts_json AS receiptsJson, b.id AS batchId, b.state, b.reason, b.updated_at AS updatedAt, b.request_json AS requestJson
+      m.step_id AS stepId, m.version AS checkpointVersion, m.receipts_json AS receiptsJson, b.id AS batchId, b.state, b.reason, b.updated_at AS updatedAt, b.request_json AS requestJson
       FROM mirror_follow_members m JOIN mirror_follow_batches b ON b.id=m.batch_id
       WHERE b.account_id=? ORDER BY b.created_at DESC LIMIT 160`).all(account) as Array<{
-        projectId: string; nodeId: string; taskId: string; stepId: string; receiptsJson: string;
+        projectId: string; nodeId: string; taskId: string; stepId: string; checkpointVersion: string; receiptsJson: string;
         batchId: string; state: string; reason: string | null; updatedAt: number;
         nativeProjectId: string; upstreamConversationId: string; requestJson: string;
       }>;
     const seen = new Set<string>();
     const links = new Map<string, string | null>();
     const retryableBatches = new Map<string, boolean>();
+    const currentCheckpoints = new Map(listLiveNexusTasks(account).map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
     const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
-    const tasks = rows.flatMap(({ receiptsJson, nativeProjectId, upstreamConversationId, requestJson, ...row }) => {
+    const tasks = rows.flatMap(({ receiptsJson, nativeProjectId, upstreamConversationId, requestJson, checkpointVersion, ...row }) => {
       const key = `${row.projectId}/${row.nodeId}/${row.taskId}`;
       if (seen.has(key)) return [];
       seen.add(key);
@@ -307,8 +308,13 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
       if (row.state === "not_dispatched" && !retryableBatches.has(row.batchId)) {
         retryableBatches.set(row.batchId, canRetryBatch({ id: row.batchId, state: row.state, request_json: requestJson }));
       }
+      const proofs = JSON.parse(receiptsJson) as NativeReceipt[];
+      const current = currentCheckpoints.get(key);
+      const reportedOutcome = row.state === "completed" && current?.status === "active" && current.stepId === row.stepId &&
+        current.checkpointVersion === checkpointVersion ? proofs.find(({ report }) => report?.nexusProject === current.nexusProject)?.report?.outcome : undefined;
       return [{ ...row, coordinationPath: links.get(row.batchId), updatedAt: new Date(row.updatedAt).toISOString(),
-        receipts: JSON.parse(receiptsJson) as NativeReceipt[], ...(retryableBatches.get(row.batchId) && { retryable: true }) }];
+        receipts: proofs.map(({ report: _reported, ...proof }) => proof), ...(reportedOutcome && { reportedOutcome }),
+        ...(retryableBatches.get(row.batchId) && { retryable: true }) }];
     });
     const hold = holdReason(account);
     return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks,
