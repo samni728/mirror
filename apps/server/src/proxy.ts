@@ -1,6 +1,7 @@
 import { EARLY_PATCH } from "./browser-patch.js";
 export { injectionCss, injectionJs } from "./mirror-controls.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import type { SessionCredentials } from "@mirror/protocol";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
@@ -230,7 +231,8 @@ async function mirrorAuthSession(reply: FastifyReply): Promise<void> {
  * multi-workspace calls (conversations, models) don't silently fall back
  * to a default/limited view.
  */
-async function resolveAccountId(credentials: { accessToken: string; deviceId: string }): Promise<string | null> {
+async function resolveAccountId(credentials: SessionCredentials): Promise<string | null> {
+  if (credentials.workspaceId) return credentials.workspaceId;
   const session = getSession();
   if (session?.accountId) return session.accountId;
   try {

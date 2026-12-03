@@ -22,7 +22,8 @@ function jwtWithExp(secondsFromNow, claims = {}) {
   const payload = Buffer.from(
     JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) + secondsFromNow }),
   ).toString("base64url");
-  return `header.${payload}.signature`;
+  const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+  return `${header}.${payload}.signature`;
 }
 
 function useSession(accountId, { withAccountId = true } = {}) {
@@ -277,6 +278,32 @@ test("a client-supplied chatgpt-account-id header is never overridden by the res
       await proxyChatGpt(req, makeReply().reply);
     },
   ));
+
+test("a verified workspace is forwarded using its upstream ID", async () => {
+  const owner = { ownerId: "user-verified-owner", workspaceId: "07aff353-8025-4fa5-a1af-c02346b97931" };
+  store.saveVerifiedSession("verified-workspace-session", owner, "stable-workspace-device");
+  store.updateMintedToken(jwtWithExp(3600, {
+    "https://api.openai.com/auth": {
+      chatgpt_user_id: "user-verified-login",
+      chatgpt_account_user_id: owner.ownerId,
+      chatgpt_account_id: owner.workspaceId,
+    },
+  }), Date.now() + 3600_000, null);
+  let forwardedWorkspace;
+  await withFetch(fetchRouter([
+    [/\/backend-api\/me$/, () => Response.json({ id: "user-verified-login" })],
+    [/\/backend-api\/models$/, (_url, init) => {
+      forwardedWorkspace = init.headers.get("chatgpt-account-id");
+      return Response.json({ models: [] });
+    }],
+  ]), async () => {
+    const { reply, writes } = makeReply();
+    await proxyChatGpt(makeReq(), reply);
+    assert.equal(forwardedWorkspace, owner.workspaceId);
+    assert.deepEqual(JSON.parse(writes.join("")), { models: [] });
+    assert.equal(store.getSession().accountId, `workspace:${owner.workspaceId}:${owner.ownerId}`);
+  });
+});
 
 // --- error handling -----------------------------------------------------------
 
