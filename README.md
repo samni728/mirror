@@ -51,6 +51,8 @@ Native Project files, instructions, and memory are managed in ChatGPT. The Workb
 
 For scheduled continuation from NexusDock, a workbench-only server can read a dedicated bearer from the `0600` regular file at `MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE` on startup. `POST /api/workbench/follows/resume` admits one existing, verified Project Thread for the active account and responds with an `in_progress` receipt while the model turn runs. Send the same scope and `status_only: true` to read the result. A model turn marked `completed` can still require AgentDock Final Review. An optional `nexus_tool_verified` flag records whether Mirror found a paired native `agentdock_context` call and response for that turn. An `uncertain` receipt may follow an upstream error or interrupted runner and prevents another send with that key. The scheduler sends its fixed Task-step request without Mirror’s folder, instructions, or memory context.
 
+Scheduled continuation requires an existing verified local account bound to the Thread. When ChatGPT returns only a profile user ID, Mirror may revalidate that existing owner from the workspace claims in the same credential accepted by ChatGPT. Legacy Threads with only a default local owner remain ineligible for scheduled continuation.
+
 For example, from a source checkout on Node.js 24:
 
 ```sh

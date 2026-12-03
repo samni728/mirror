@@ -201,7 +201,7 @@ export async function runChat(
     const client = new ChatGptBackendClient(creds);
     const profile = client.fetchMe(controller.signal);
     await abortable(follow ? profile : profile.catch(() => undefined), controller.signal);
-    if (follow && client.accountId !== conversation.accountId) throw projectConflict("The ChatGPT account changed");
+    if (follow && !client.confirmAccountOwner(conversation.accountId)) throw projectConflict("The ChatGPT account changed");
     controller.signal.throwIfAborted();
 
     if (projectId && project) {

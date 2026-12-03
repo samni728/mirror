@@ -16,6 +16,11 @@ export async function readNativeProject(client: ChatGptBackendClient, id: string
   const outer = record(raw.gizmo);
   const project = record(outer?.gizmo) ?? outer ?? raw;
   if (project.id !== id) throw projectConflict("ChatGPT did not verify the selected Project");
+  if (Object.hasOwn(project, "memory_scope")) {
+    if (project.memory_scope === "global") return "default";
+    if (project.memory_scope === "project_v2") return "project_only";
+    return "unknown";
+  }
   const mode = project.memory_mode;
   return mode === "default" || mode === "project_only" ? mode : "unknown";
 }

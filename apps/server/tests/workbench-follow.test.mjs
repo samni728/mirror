@@ -158,6 +158,17 @@ test.describe("server / workbench scheduled continuation", () => {
       store.setWorkbenchVerifiedProject(localId, null);
       assert.deepEqual((await post(app, unverified)).json(), reply(unverified, "not_dispatched", "scope_mismatch"));
       assert.deepEqual(store.listMessages(localId), []);
+      const legacyProject = store.createWorkbenchProject("default", {
+        name: "Unclaimed", model: "model-a", folder: "", instructions: "", memory: "", upstreamProjectId: projectId,
+      });
+      const legacyThread = store.createWorkbenchThread("default", legacyProject.id, "Unclaimed");
+      const legacyId = store.getWorkbenchThread("default", legacyThread.id).conversationId;
+      store.updateConversation({ ...store.getConversation(legacyId), conversationId: upstreamId, currentNodeId: "legacy" });
+      store.setWorkbenchVerifiedProject(legacyId, projectId);
+      store.saveVerifiedSession("unscoped-test-session", undefined, "test-device");
+      assert.deepEqual((await post(app, unverified)).json(), reply(unverified, "not_dispatched", "scope_mismatch"));
+      assert.equal(store.getWorkbenchThread("default", legacyThread.id).conversationId, legacyId);
+      assert.deepEqual(store.listMessages(legacyId), []);
     } finally {
       await app.close();
     }

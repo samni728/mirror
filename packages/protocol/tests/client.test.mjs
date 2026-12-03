@@ -52,6 +52,47 @@ test("fetchMe leaves accountId unset when neither account nor orgs identify one"
     },
   ));
 
+test("a verified user claim can confirm only its existing workspace owner and routes with the workspace ID", async () => {
+  const principal = "user-fixture";
+  const workspace = "b648de05-955c-47be-b158-7ca525fff9e1";
+  const owner = "user-workspace-member";
+  const tokenPart = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const token = (claims) => `${tokenPart({ alg: "RS256" })}.${tokenPart({ "https://api.openai.com/auth": claims })}.fixture`;
+  const claims = { chatgpt_user_id: principal, chatgpt_account_id: workspace, chatgpt_account_user_id: owner };
+  let profile = { id: principal };
+  const headers = [];
+  await withFetch(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/me")) return Response.json(profile);
+    headers.push(init.headers);
+    return Response.json({});
+  }, async () => {
+    const client = new ChatGptBackendClient({ ...fakeCreds(), accessToken: token(claims) });
+    await client.fetchMe();
+    assert.equal(client.accountId, null, "a claim alone must never become a new session ownership key");
+    assert.equal(client.confirmAccountOwner(principal), false);
+    assert.equal(client.confirmAccountOwner("user-other-workspace"), false);
+    assert.equal(client.confirmAccountOwner(owner), true);
+    await client.fetchConversation("test-chat");
+    assert.equal(headers.at(-1)["chatgpt-account-id"], workspace);
+
+    profile = { id: "user-other" };
+    await client.fetchMe();
+    assert.equal(client.confirmAccountOwner(owner), false);
+    await client.fetchConversation("test-chat");
+    assert.equal(headers.at(-1)["chatgpt-account-id"], undefined);
+
+    profile = { id: principal, account: { account_user_id: "other-explicit-account" } };
+    await client.fetchMe();
+    assert.equal(client.confirmAccountOwner(owner), false);
+    assert.equal(client.confirmAccountOwner("other-explicit-account"), true);
+
+    const incomplete = new ChatGptBackendClient({ ...fakeCreds(), accessToken: token({ ...claims, chatgpt_account_id: undefined }) });
+    profile = { id: principal };
+    await incomplete.fetchMe();
+    assert.equal(incomplete.confirmAccountOwner(owner), false);
+  });
+});
+
 // --- getJson / postJson error branches (via fetchModels etc) ------------------------
 
 test("a GET call throws BackendApiError with the parsed body on a non-ok response", () =>

@@ -41,6 +41,22 @@ function safeJson(text: string): unknown {
   }
 }
 
+function workspaceOwnerForAuthenticatedUser(accessToken: string, meId: unknown) {
+  if (typeof meId !== "string" || !/^user-[A-Za-z0-9_-]{1,200}$/.test(meId)) return;
+  const parts = accessToken.split(".");
+  if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return;
+  const header = safeJson(Buffer.from(parts[0], "base64url").toString("utf8"));
+  const payload = safeJson(Buffer.from(parts[1], "base64url").toString("utf8"));
+  if (!isObject(header) || typeof header.alg !== "string" || header.alg.toLowerCase() === "none" || !isObject(payload)) return;
+  const auth = payload["https://api.openai.com/auth"];
+  if (!isObject(auth) || (auth.chatgpt_user_id ?? auth.user_id) !== meId) return;
+  const ownerId = auth.chatgpt_account_user_id;
+  const workspaceId = auth.chatgpt_account_id;
+  if (typeof ownerId !== "string" || ownerId === meId || !/^user-[A-Za-z0-9_-]{1,240}$/.test(ownerId) ||
+    typeof workspaceId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(workspaceId)) return;
+  return { ownerId, workspaceId };
+}
+
 function modeFor(
   gizmoId: string | null | undefined,
   gizmoPayload?: Record<string, unknown> | null,
@@ -120,6 +136,8 @@ function assetDownload(json: Record<string, unknown>): AssetDownload {
 
 export class ChatGptBackendClient {
   public accountId: string | null = null;
+  private tokenWorkspaceOwner?: ReturnType<typeof workspaceOwnerForAuthenticatedUser>;
+  private scopedWorkspaceId?: string;
   public turnstileSolver?: ((challenge: TurnstileChallenge) => Promise<string | null> | string | null) | null;
 
   constructor(private readonly creds: SessionCredentials) {}
@@ -141,6 +159,7 @@ export class ChatGptBackendClient {
       "user-agent": USER_AGENT,
       "x-openai-target-path": `/backend-api${path}`,
       "x-openai-target-route": `/backend-api${path}`,
+      ...(this.scopedWorkspaceId ? { "chatgpt-account-id": this.scopedWorkspaceId } : {}),
       ...extra,
     };
   }
@@ -210,6 +229,9 @@ export class ChatGptBackendClient {
   }
 
   async fetchMe(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    this.accountId = null;
+    this.tokenWorkspaceOwner = undefined;
+    this.scopedWorkspaceId = undefined;
     const json = await this.getJson("/me", signal);
     const account = isObject(json.account) ? json.account : null;
     const orgs = isObject(json.orgs) && Array.isArray(json.orgs.data)
@@ -224,7 +246,20 @@ export class ChatGptBackendClient {
     ) {
       this.accountId = orgs[0].id;
     }
+    if (!this.accountId) {
+      // ChatGPT authenticated this same credential and returned the matching user.
+      this.tokenWorkspaceOwner = workspaceOwnerForAuthenticatedUser(this.creds.accessToken, json.id);
+    }
     return json;
+  }
+
+  /** Verify an existing local owner before making a workspace-scoped request. */
+  confirmAccountOwner(existingOwnerId: string): boolean {
+    this.scopedWorkspaceId = undefined;
+    if (this.accountId) return this.accountId === existingOwnerId;
+    if (this.tokenWorkspaceOwner?.ownerId !== existingOwnerId) return false;
+    this.scopedWorkspaceId = this.tokenWorkspaceOwner.workspaceId;
+    return true;
   }
 
   async fetchModels(signal?: AbortSignal): Promise<Record<string, unknown>> {

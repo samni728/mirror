@@ -407,9 +407,10 @@ test("a required project-only memory policy fails closed on default and unknown 
   const backend = stubBackend(account, { sent });
   const savedFetch = globalThis.fetch;
   let mode;
+  let scope;
   globalThis.fetch = async (url, init) => {
     if (new URL(String(url)).pathname.endsWith(`/gizmos/${projectId}`)) {
-      return Response.json({ gizmo: { gizmo: { id: projectId, memory_mode: mode } } });
+      return Response.json({ gizmo: { gizmo: { id: projectId, memory_mode: mode, memory_scope: scope } } });
     }
     return backend(url, init);
   };
@@ -418,12 +419,21 @@ test("a required project-only memory policy fails closed on default and unknown 
     assert.equal(created.statusCode, 201);
     const { id } = (await request("POST", `/projects/${created.json().id}/threads`, { title: "Isolated" })).json();
     const chat = () => request("POST", `/threads/${id}/chat`, { prompt: "Keep inside Project" });
+    const status = async () => (await request("GET", `/projects/${created.json().id}/native`)).json().upstreamMemoryMode;
     assert.match((await chat()).body, /has not confirmed project-only memory/);
-    mode = "default";
+    scope = "global";
+    mode = "project_only";
+    assert.equal(await status(), "default");
+    assert.match((await chat()).body, /has not confirmed project-only memory/);
+    scope = "future_mode";
+    assert.equal(await status(), "unknown");
     assert.match((await chat()).body, /has not confirmed project-only memory/);
     assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), false);
-    mode = "project_only";
-    assert.equal((await request("GET", `/projects/${created.json().id}/native`)).json().upstreamMemoryMode, mode);
+    scope = undefined;
+    assert.equal(await status(), mode);
+    scope = "project_v2";
+    mode = "default";
+    assert.equal(await status(), "project_only");
     assert.match((await chat()).body, /did not allocate an empty Project conversation/);
     assert.equal(sent.some(({ pathname }) => pathname.endsWith("/conversation/init")), true);
     assert.equal(sent.some(({ pathname }) => pathname.endsWith("/f/conversation")), false);
