@@ -1,10 +1,11 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assessBoardFollowTask, type BoardScheduleHold } from "./board-follow-readiness.js";
 import {
-  fingerprintValue, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
+  fingerprintValue, getSession, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
 import { parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask } from "./workbench-nexus.js";
@@ -32,35 +33,109 @@ const configSchema = z.object({
 ));
 
 type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string; localTaskId?: string };
-type TaskSyncConfig = { url: URL; accountId: string; credential: { kind: "static" | "oauth"; value: string }; targets: TaskTarget[] };
+type TaskSyncConfig = { url: URL; accountId: string; credential: { kind: "static" | "oauth"; value: string };
+  targets: TaskTarget[]; configurationFingerprint: string; deviceClientId?: string };
 
-function loadConfig(accountId: string): TaskSyncConfig | undefined {
-  const file = process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
-  if (!file || accountId === "default") return;
+function readPrivateJson(file: string, limit: number) {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || stat.size > configLimit) return;
-    const bytes = Buffer.alloc(configLimit + 1);
+    if (!stat.isFile() || (stat.mode & 0o7777) !== 0o600 || stat.size > limit) return;
+    const bytes = Buffer.alloc(limit + 1);
     const count = readSync(fd, bytes, 0, bytes.length, 0);
-    if (count > configLimit) return;
-    const parsed = configSchema.safeParse(JSON.parse(bytes.toString("utf8", 0, count)));
-    if (!parsed.success || parsed.data.accountId !== accountId) return;
-    const { token, oauthSessionFile } = parsed.data;
-    const credential: TaskSyncConfig["credential"] | undefined = token ? { kind: "static", value: token }
-      : oauthSessionFile ? { kind: "oauth", value: oauthSessionFile } : undefined;
-    if (!credential) return;
-    const url = credential.kind === "static" ? parseNexusConnection(parsed.data.url, credential.value)?.url : parseNexusEndpoint(parsed.data.url);
-    if (!url || (credential.kind === "oauth" && url.pathname !== "/mcp")) return;
-    const endpointFingerprint = fingerprintValue(credential.kind === "static" ? url.href : [url.href, credential.value]);
-    return { url, credential, accountId, targets: parsed.data.targets.map((target) =>
-      ({ ...target, nexusProject: target.nexusProject ?? "", endpointFingerprint })) };
+    if (count > limit) return;
+    return JSON.parse(bytes.toString("utf8", 0, count)) as unknown;
   } catch {
     return;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+function readTaskConfig(accountId: string, file: string): TaskSyncConfig | undefined {
+  const parsed = configSchema.safeParse(readPrivateJson(file, configLimit));
+  if (!parsed.success || parsed.data.accountId !== accountId) return;
+  const { token, oauthSessionFile } = parsed.data;
+  const credential: TaskSyncConfig["credential"] | undefined = token ? { kind: "static", value: token }
+    : oauthSessionFile ? { kind: "oauth", value: oauthSessionFile } : undefined;
+  if (!credential) return;
+  const url = credential.kind === "static" ? parseNexusConnection(parsed.data.url, credential.value)?.url : parseNexusEndpoint(parsed.data.url);
+  if (!url || (credential.kind === "oauth" && url.pathname !== "/mcp")) return;
+  const endpointFingerprint = fingerprintValue(credential.kind === "static" ? url.href : [url.href, credential.value]);
+  return { url, credential, accountId, configurationFingerprint: fingerprintValue(parsed.data), targets: parsed.data.targets.map((target) =>
+    ({ ...target, nexusProject: target.nexusProject ?? "", endpointFingerprint })) };
+}
+
+export function nexusEnrollmentSessionBinding(): string | undefined {
+  const session = getSession();
+  if (!session) return;
+  return fingerprintValue([session.deviceId, session.assetLinkGeneration ?? session.savedAt]);
+}
+
+const deviceGrant = z.object({
+  configurationFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  sessionBinding: z.string().regex(/^[a-f0-9]{64}$/),
+  clientId: z.string().regex(/^[A-Za-z0-9._~-]{1,256}$/),
+  grantId: z.string().uuid(),
+}).strict();
+
+function stagedTaskConfig(accountId: string) {
+  const active = process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
+  const enrollment = process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE;
+  if (!active || !enrollment || !path.isAbsolute(active) || !active.endsWith(".json") ||
+    path.dirname(enrollment) !== path.dirname(active) || getSession()?.accountId !== accountId) return;
+  try {
+    if ((statSync(path.dirname(active)).mode & 0o022) || lstatSync(active, { throwIfNoEntry: false })) return;
+  } catch { return; }
+  const base = active.slice(0, -".json".length);
+  const config = readTaskConfig(accountId, `${base}.awaiting-device.json`);
+  const sessionBinding = nexusEnrollmentSessionBinding();
+  if (!config || !sessionBinding || config.credential.kind !== "oauth" ||
+    config.credential.value !== path.join(path.dirname(active), "oauth-session.json") ||
+    !config.targets.length || config.targets.some(({ nexusProject }) => nexusProject)) return;
+  return { config, sessionBinding, consentFile: `${base}.device-grant.json` };
+}
+
+export function prepareStagedTaskGrant(approval: { accountId: string; sessionBinding: string; clientId: string; resource: URL },
+  oauthFile: string): (() => boolean) | undefined {
+  const staged = stagedTaskConfig(approval.accountId);
+  if (!staged || staged.sessionBinding !== approval.sessionBinding ||
+    staged.config.url.href !== approval.resource.href || staged.config.credential.value !== oauthFile ||
+    matchingTargets(staged.config).length !== staged.config.targets.length) return;
+  return () => {
+    const current = stagedTaskConfig(approval.accountId);
+    if (!current || current.sessionBinding !== staged.sessionBinding || current.consentFile !== staged.consentFile ||
+      current.config.configurationFingerprint !== staged.config.configurationFingerprint) return false;
+    const receipt = { configurationFingerprint: current.config.configurationFingerprint,
+      sessionBinding: current.sessionBinding, clientId: approval.clientId, grantId: randomUUID() };
+    const temporary = `${current.consentFile}.${receipt.grantId}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(receipt) + "\n", { flag: "wx", mode: 0o600, flush: true });
+      renameSync(temporary, current.consentFile);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  };
+}
+
+function loadConfig(accountId: string): TaskSyncConfig | undefined {
+  const file = process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
+  if (!file || accountId === "default") return;
+  const active = readTaskConfig(accountId, file);
+  if (active) return active;
+  const staged = stagedTaskConfig(accountId);
+  if (!staged) return;
+  const receipt = deviceGrant.safeParse(readPrivateJson(staged.consentFile, 4096));
+  if (!receipt.success || receipt.data.configurationFingerprint !== staged.config.configurationFingerprint ||
+    receipt.data.sessionBinding !== staged.sessionBinding) return;
+  const { clientId, grantId } = receipt.data;
+  return { ...staged.config, deviceClientId: clientId, targets: staged.config.targets.map((target) => ({
+    ...target, endpointFingerprint: fingerprintValue([target.endpointFingerprint, clientId, grantId]),
+  })) };
 }
 
 const taskPhase = z.enum(["plan", "planning", "execute", "review", "final_review", "closeout", "complete", "completed", "done"]);
@@ -136,14 +211,24 @@ function isFresh(task: LiveNexusTask): boolean {
 }
 
 function connectionReady(config: TaskSyncConfig): boolean {
-  return config.credential.kind === "static" || nexusOAuthReadiness(config.credential.value, config.url, config.accountId) === "ready";
+  return config.credential.kind === "static" ||
+    nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId) === "ready";
 }
 
 export function nexusBoardAuthorization(accountId: string) {
   if (accountId === "default") return "account_unverified";
   const config = loadConfig(accountId);
-  if (!config) return "not_configured";
-  return config.credential.kind === "static" ? "configured" : nexusOAuthReadiness(config.credential.value, config.url, config.accountId);
+  if (!config) return stagedTaskConfig(accountId) ? "device_authorization_required" : "not_configured";
+  if (config.credential.kind === "static") return "configured";
+  const state = nexusOAuthReadiness(config.credential.value, config.url, config.accountId, config.deviceClientId);
+  if (config.deviceClientId && state === "ready") {
+    const targets = matchingTargets(config);
+    if (targets.length !== config.targets.length || targets.some((target) => {
+      const task = getStoredLiveNexusTask(accountId, target);
+      return !task || !isFresh(task);
+    })) return "verifying_device_access";
+  }
+  return state;
 }
 
 function readObservations(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[]): LiveNexusTask[] {
@@ -179,7 +264,8 @@ function targetIsCurrent(config: TaskSyncConfig, target: LiveNexusTaskStorageSco
   const current = loadConfig(config.accountId);
   return Boolean(current && current.url.href === config.url.href &&
     current.credential.kind === config.credential.kind && current.credential.value === config.credential.value && current.targets.some((entry) =>
-    entry.projectId === target.projectId && entry.nodeId === target.nodeId && entry.taskId === target.taskId && entry.nexusProject === target.nexusProject));
+      entry.projectId === target.projectId && entry.nodeId === target.nodeId && entry.taskId === target.taskId &&
+      entry.nexusProject === target.nexusProject && entry.endpointFingerprint === target.endpointFingerprint));
 }
 
 function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope, accountKey: () => string, signal?: AbortSignal) {
@@ -191,7 +277,7 @@ function refreshTarget(config: TaskSyncConfig, target: LiveNexusTaskStorageScope
     let evidence: LiveNexusTaskEvidence | undefined;
     try {
       const connection = config.credential.kind === "oauth"
-        ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId)
+        ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId, config.deviceClientId)
         : { url: config.url, token: config.credential.value };
       if (!targetIsCurrent(config, target, accountKey)) return;
       evidence = projectEvidence(await readOfficialNexusTask(connection, target.nodeId, target.taskId, signal), target);

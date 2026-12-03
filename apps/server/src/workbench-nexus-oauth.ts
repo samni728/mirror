@@ -178,9 +178,10 @@ export async function readNexusOAuthConnection(filename: string, url: URL, accou
   return active;
 }
 
-export function nexusOAuthReadiness(filename: string, url: URL, accountId: string): "ready" | "pending" | "authorization_required" {
+export function nexusOAuthReadiness(filename: string, url: URL, accountId: string, expectedClientId?: string): "ready" | "pending" | "authorization_required" {
   try {
     const state = readSession(filename, url, accountId);
+    if (expectedClientId !== undefined && state.clientId !== expectedClientId) return "authorization_required";
     if (existsSync(rotationMarker(filename, state.refreshToken))) {
       return pending.has(JSON.stringify([filename, url.href, accountId])) ? "pending" : "authorization_required";
     }

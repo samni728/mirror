@@ -7,6 +7,9 @@ import { tokenMatches } from "./security.js";
 import { fingerprintValue, getSession } from "./store.js";
 import { redeemNexusDeviceAccess } from "./workbench-nexus.js";
 import { enrollNexusOAuthSession, readNexusOAuthConnection } from "./workbench-nexus-oauth.js";
+import { nexusEnrollmentSessionBinding, prepareStagedTaskGrant } from "./workbench-nexus-task-sync.js";
+
+export { nexusEnrollmentSessionBinding };
 
 export const nexusEnrollmentCallbackPath = "/api/workbench/nexus-oauth/callback";
 export const nexusDeviceAccessPath = "/mirror/nexus-device-access";
@@ -21,12 +24,6 @@ const enrollment = z.object({
 const callback = z.object({ code: oauthValue, state: stateValue }).passthrough();
 const deviceAccessStage = z.object({ key: stateValue, expiresAt: z.number().int().positive() }).strict();
 const deviceAccessInput = z.object({ key: stateValue, authorizationUrl: z.string().max(2048) }).strict();
-
-export function nexusEnrollmentSessionBinding(): string | undefined {
-  const session = getSession();
-  if (!session) return;
-  return fingerprintValue([session.deviceId, session.assetLinkGeneration ?? session.savedAt]);
-}
 
 function readPrivateEnrollmentFile(filename: string): unknown {
   let fd: number | undefined;
@@ -108,7 +105,10 @@ form.addEventListener("submit", async (event) => {
       button.disabled = response.status !== 400;
       return;
     }
-    feedback.textContent = "Mirror 已收到设备权限。可以返回项目总览。";
+    const result = await response.json();
+    feedback.textContent = result.taskSync === "pending" ? "Mirror 已收到设备授权，正在核实指定任务。可以返回项目总览。" :
+      result.taskSync === "unverified" ? "NexusDock 已接受授权，Mirror 的任务同步仍待核实。" :
+      "Mirror 已收到设备权限。可以返回项目总览。";
   } catch {
     feedback.textContent = "本次请求的结果未知，请在 NexusDock 中查看连接状态。";
   }
@@ -144,9 +144,14 @@ function registerDeviceAccess(app: FastifyInstance, filename: string | undefined
     }
     try {
       const { approved, oauthFile } = stage;
+      const recordTaskGrant = prepareStagedTaskGrant(approved, oauthFile);
       const connection = await readNexusOAuthConnection(oauthFile, approved.resource, approved.accountId, approved.clientId);
       if (!stillEnrolled(approved)) throw new Error("Changed Mirror session");
       await redeemNexusDeviceAccess(connection, link.href);
+      if (recordTaskGrant) {
+        const recorded = stillEnrolled(approved) && recordTaskGrant();
+        return reply.send({ ok: true, taskSync: recorded ? "pending" : "unverified" });
+      }
       return reply.send({ ok: true });
     } catch {
       return reply.code(409).send({ error: "未确认设备权限，请在 NexusDock 中核对连接状态。" });

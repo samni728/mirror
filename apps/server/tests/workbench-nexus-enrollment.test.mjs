@@ -152,4 +152,107 @@ test.describe("server / NexusDock OAuth enrollment callback", () => {
     assert.deepEqual(store.listMessages(localId).map(({ content }) => content), ["Saved task instructions"]);
     assert.equal(store.bindVerifiedLegacyWorkspace(owner, binding, [upstreamId]), accountId);
   });
+
+  test("an accepted device grant starts the exact staged read-only task sync across a restart", async (t) => {
+    const store = await import("../dist/store.js");
+    const sync = await import("../dist/workbench-nexus-task-sync.js");
+    const root = mkdtempSync(join(dir, "staged-task-sync-"));
+    const requestFile = join(root, "oauth-request.json");
+    const oauthFile = join(root, "oauth-session.json");
+    const active = join(root, "task-sync.json");
+    const staged = join(root, "task-sync.awaiting-device.json");
+    const previous = { MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: process.env.MIRROR_BOARD_NEXUS_ENROLLMENT_FILE,
+      MIRROR_BOARD_NEXUS_CONFIG_FILE: process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE };
+    Object.assign(process.env, { MIRROR_BOARD_NEXUS_ENROLLMENT_FILE: requestFile, MIRROR_BOARD_NEXUS_CONFIG_FILE: active });
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+    const accountId = "workspace:task-proof:owner";
+    const nodeId = "node_mac_fixture";
+    const taskId = "tsk_1234567890abcdef";
+    const clientId = "staged-read-fixture";
+    const origin = "https://mirror.example:8802";
+    const scopeUrl = "https://nexus.example/mcp";
+    const nonce = "x".repeat(43);
+    const link = "https://nexus.example/authorize#nxl_" + "l".repeat(43);
+    store.saveVerifiedSession("scoped-handoff-session", accountId, "approved-device");
+    const project = store.createWorkbenchProject(accountId, { name: "Staged project", folder: "", model: "auto", instructions: "", memory: "" });
+    const config = { url: scopeUrl, oauthSessionFile: oauthFile, accountId, targets: [{ projectId: project.id, nodeId, taskId }] };
+    const write = (file, data) => writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    const oauth = { url: scopeUrl, accountId, clientId, accessToken: "staged-access", refreshToken: "staged-refresh", expiresAt: Date.now() + 3600_000 };
+    write(staged, config);
+    write(oauthFile, oauth);
+    write(requestFile, { issuer: "https://nexus.example", clientId, state: "s".repeat(48), verifier: "k".repeat(48),
+      redirectUri: origin + nexusEnrollmentCallbackPath, accountId,
+      sessionBinding: nexusEnrollmentSessionBinding(), expiresAt: Date.now() - 1000 });
+    write(join(root, "oauth-device-access.json"), { key: nonce, expiresAt: Date.now() + 60_000 });
+    const calls = [];
+    let permitted = false;
+    t.mock.method(globalThis, "fetch", async (target, options) => {
+      assert.equal(String(target), scopeUrl);
+      assert.equal(options.headers.get("authorization"), "Bearer staged-access");
+      const rpc = JSON.parse(options.body);
+      if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } });
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      calls.push(rpc.params);
+      if (rpc.params.name === "authorize_connection") {
+        return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent: { ok: true } } });
+      }
+      if (!permitted) return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { isError: true, structuredContent: { code: "MCP_SCOPE_DENIED" } } });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { structuredContent: { action: "get", task: {
+        id: taskId, status: "active", phase: "execute", title: "Read without dispatch",
+        steps: [{ id: "work", status: "in_progress", phase: "execute" }], updated_at: new Date().toISOString(),
+      } } } });
+    });
+    let stop = sync.startNexusTaskSync(() => accountId);
+    const awaitCondition = async (test) => {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        if (test()) return;
+        await new Promise((ok) => setTimeout(ok, 5));
+      }
+      assert.fail("Expected staged read state was not recorded");
+    };
+    const app = Fastify();
+    registerNexusEnrollmentCallback(app);
+    try {
+      assert.deepEqual(calls, []);
+      assert.equal(sync.nexusBoardAuthorization(accountId), "device_authorization_required");
+      const approved = await app.inject({ method: "POST", url: "/mirror/nexus-device-access",
+        headers: { host: "mirror.example:8802", origin }, payload: { key: nonce, authorizationUrl: link } });
+      assert.deepEqual(approved.json(), { ok: true, taskSync: "pending" });
+      assert.equal(sync.nexusBoardAuthorization(accountId), "verifying_device_access");
+      assert.deepEqual(calls, [{ name: "authorize_connection", arguments: { authorization_url: link } }]);
+      stop();
+      stop = sync.startNexusTaskSync(() => accountId);
+      await awaitCondition(() => calls.length === 2);
+      assert.equal(sync.nexusBoardAuthorization(accountId), "verifying_device_access");
+      assert.deepEqual(sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects), []);
+      stop();
+      permitted = true;
+      const foreign = sync.startNexusTaskSync(() => "workspace:different:owner");
+      assert.equal(calls.length, 2);
+      foreign();
+      stop = sync.startNexusTaskSync(() => accountId);
+      await awaitCondition(() => sync.nexusBoardAuthorization(accountId) === "ready");
+      const [observed] = sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects);
+      assert.deepEqual(calls.slice(1), Array.from({ length: 2 }, () => ({
+        name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId },
+      })));
+      assert.equal(observed.taskId, taskId);
+      assert.equal(observed.available, true);
+      assert.equal(observed.officialProjectVerified, false);
+      assert.deepEqual(sync.listLiveNexusTasks(accountId), []);
+      write(staged, { ...config, targets: [{ ...config.targets[0], taskId: "tsk_1111111111111111" }] });
+      assert.equal(sync.nexusBoardAuthorization(accountId), "device_authorization_required");
+      assert.deepEqual(sync.readLiveBoardTasks(accountId, store.getWorkbenchBoard(accountId).projects), []);
+    } finally {
+      stop();
+      await app.close();
+    }
+  });
 });

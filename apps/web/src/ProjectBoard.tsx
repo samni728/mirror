@@ -31,7 +31,8 @@ type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; thre
   available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
 type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
 type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
-type NexusAuthorization = "account_unverified" | "not_configured" | "pending" | "authorization_required" | "configured" | "ready";
+type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" |
+  "pending" | "authorization_required" | "configured" | "ready";
 type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
 type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review";
 type BoardRow = { id: string; projectId: string | null; title: string; state: TaskState | "unknown" | "cancelled";
@@ -510,6 +511,8 @@ const boardFilters: Record<BoardFilter, string> = {
 const authorizationLabels: Partial<Record<NexusAuthorization, string>> = {
   account_unverified: "实时连接待授权 · 当前工作区尚未绑定",
   not_configured: "实时连接待授权 · NexusDock 连接尚未设置",
+  device_authorization_required: "实时连接待授权 · 等待指定设备的任务读取权限",
+  verifying_device_access: "设备授权已提交 · 正在核实指定设备的正式任务",
   authorization_required: "自动跟进已暂停 · NexusDock 需要重新授权",
   pending: "自动跟进等待 NexusDock 凭据更新",
 };
