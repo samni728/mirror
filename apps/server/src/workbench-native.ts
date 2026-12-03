@@ -3,6 +3,7 @@ import type { NormalizedConversationEvent } from "@mirror/protocol";
 const toolBridge = "api_tool.call_tool";
 const receiptStatus = "workbench_nexus_verified";
 const nexusReceiptResource = /^\/(nexusdock|asdk_app_[a-f0-9]{32})\/(link_[a-f0-9]{32}\/(agentdock_context|task_manage))$/i;
+const nexusSessionObservation = /^\/(nexusdock|asdk_app_[a-f0-9]{32})\/(link_[a-f0-9]{32}\/session_observe)$/i;
 const chatGptLink = /(?:https?:)?\/\/(?:www\.)?chatgpt\.com(?::\d+)?\/[^\s<>()\[\]"']*/gi;
 const nativeAppPath = /^\/apps\/(?:nexusdock|asdk_app_[a-f0-9]{32})(?:\/|$)/i;
 
@@ -144,6 +145,29 @@ export function workbenchNexusTurnReceipts(
   return [];
 }
 
+function isPairedSessionObservation(call: Record<string, unknown>, response: unknown, taskNodes: ReadonlySet<string>): boolean {
+  const callMetadata = record(call.metadata);
+  const content = record(call.content);
+  const structured = toolPayload(callMetadata?.connector_tool_payload);
+  const textual = content?.content_type === "code" ? toolPayload(content.text) : undefined;
+  const path = structured?.path ?? textual?.path;
+  const requested = typeof path === "string" ? nexusSessionObservation.exec(path.toLowerCase()) : null;
+  const args = record(structured?.args ?? textual?.args);
+  const node = officialReference(args?.node_id);
+  if (!requested || !node || !taskNodes.has(node) || args?.action !== "status" ||
+      typeof args.session_id !== "string" || !/^session-[a-f0-9]{24}$/.test(args.session_id)) return false;
+
+  const reply = record(record(response)?.message);
+  const author = record(reply?.author);
+  const metadata = record(reply?.metadata);
+  const resource = record(metadata?.invoked_resource);
+  const returned = typeof resource?.resource_uri === "string" ? nexusSessionObservation.exec(resource.resource_uri.toLowerCase()) : null;
+  return author?.role === "tool" && author.name === toolBridge && resource?.app_name === "nexusdock" &&
+    typeof callMetadata?.turn_id === "string" && callMetadata.turn_id.length > 0 && callMetadata.turn_id === metadata?.turn_id &&
+    Boolean(returned?.[1].startsWith("asdk_app_") && returned[2] === requested[2] &&
+      (requested[1] === "nexusdock" || requested[1] === returned[1]));
+}
+
 export function isVerifiedReadOnlyNexusTurn(
   snapshot: Record<string, unknown>, replyId: string, userId: string | null, receipts: NativeReceipt[],
 ): boolean {
@@ -163,6 +187,7 @@ export function isVerifiedReadOnlyNexusTurn(
   }
   const calls = new Set(receipts.map(({ callId }) => callId));
   const results = new Set(receipts.map(({ resultId }) => resultId));
+  const taskNodes = new Set(receipts.flatMap(({ tool, nodeId, taskId }) => tool === "task_manage" && nodeId && taskId ? [nodeId] : []));
   const visited = new Set<string>();
   let cursor = userId;
   while (!visited.has(cursor) && Object.hasOwn(mapping, cursor)) {
@@ -186,7 +211,11 @@ export function isVerifiedReadOnlyNexusTurn(
     } else if (role === "tool") {
       if (!results.delete(cursor)) return false;
     } else if (role === "assistant" && message.recipient === toolBridge) {
-      if (!calls.delete(cursor)) return false;
+      if (!calls.delete(cursor)) {
+        const next = children[0];
+        if (!isPairedSessionObservation(message, mapping[next], taskNodes)) return false;
+        results.add(next);
+      }
     } else if (role !== "assistant" || message.recipient !== "all" ||
         (content !== "text" && content !== "thoughts" && content !== "reasoning_recap")) return false;
     cursor = children[0];

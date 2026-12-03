@@ -108,6 +108,24 @@ test.describe("Mirror board follow scheduling", () => {
     const verified = (value) => isVerifiedReadOnlyNexusTurn(value, "reply", "user",
       readWorkbenchNexusReceipts(workbenchNexusTurnReceipts(value, "reply", "user")));
     assert.equal(verified(snapshot), true);
+    const withObservation = structuredClone(snapshot);
+    const observationResource = resource.replace("task_manage", "session_observe");
+    withObservation.mapping.result.children = ["observe"];
+    withObservation.mapping.observe = entry("observe", "result", ["observed"], "assistant", { recipient: bridge,
+      metadata: { turn_id: "same", connector_tool_payload: { path: observationResource,
+        args: { node_id: "node", action: "status", session_id: "session-1234567890abcdef12345678" } } } });
+    withObservation.mapping.observed = entry("observed", "observe", ["reply"], "tool", { metadata: { turn_id: "same",
+      invoked_resource: { app_name: "nexusdock", resource_uri: observationResource } } });
+    withObservation.mapping.reply.parent = "observed";
+    assert.equal(verified(withObservation), true);
+    for (const patch of [{ node_id: "other-node" }, { action: "list" }, { session_id: undefined }]) {
+      const foreign = structuredClone(withObservation);
+      Object.assign(foreign.mapping.observe.message.metadata.connector_tool_payload.args, patch);
+      assert.equal(verified(foreign), false);
+    }
+    const mismatchedObservation = structuredClone(withObservation);
+    mismatchedObservation.mapping.observed.message.metadata.turn_id = "other-turn";
+    assert.equal(verified(mismatchedObservation), false);
     const sideBranch = structuredClone(snapshot);
     sideBranch.mapping.other = entry("other", "user", [], "assistant", { recipient: "other_tool" });
     assert.equal(verified(sideBranch), false);

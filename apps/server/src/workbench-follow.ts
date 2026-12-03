@@ -154,6 +154,8 @@ export async function recheckScheduledFollow(body: ScheduledFollowInput): Promis
   return recoverWorkbenchFollowReceipt(key, scopeHash, stored.userMessageId, scopedFollowProofs(body, [...stored.proofs, ...found]));
 }
 
+const executorCheck = "Before continuing a listed step, verify its original executor or Workflow run through NexusDock. For a recorded command session, call session_observe with action=status and its exact session_id and node_id. A missing session after restart, an unlinked executor, or an unreadable state is unknown. If the executor is running, the step has an active owner, or the status is unknown, report the state and leave the step unchanged. Continue only when NexusDock confirms a terminal executor or confirms no active executor, and the step is still authorized.";
+
 function followPrompt(body: OfficialTaskReference): string {
   return [
     "This scheduled NexusDock Follow authorizes continuing one specific AgentDock Task step.",
@@ -165,6 +167,7 @@ function followPrompt(body: OfficialTaskReference): string {
     `Step ID: ${body.step_id}`,
     "Verify all four identifiers and confirm this is the current authorized step before taking action.",
     "If the official record is unavailable, conflicts, has changed, or is already complete, report the condition and stop.",
+    executorCheck,
     "Continue only this step and within its existing authorizations. Do not start other steps, change scope, approve a review, deploy, or bypass approvals.",
     "If the step needs review, deployment, or an approval, leave it for a human. Leave the result in AgentDock for the normal Final Review.",
   ].join("\n");
@@ -175,7 +178,7 @@ function sharedFollowPrompt(tasks: OfficialTaskReference[]): string {
     "This NexusDock Follow contains several separately authorized AgentDock Task checkpoints in one turn.",
     "Call the selected NexusDock App's agentdock_context tool once. For each entry, use NexusDock to verify its listed node, the official Task, its project, and its current pending Step before acting.",
     JSON.stringify(tasks),
-    "For each checkpoint, first verify the original executor or Workflow run through NexusDock. If it is still running, an active owner holds the step, or its execution status cannot be verified, record that result and do not launch or resume work. Only continue when NexusDock confirms it is stopped or has no running executor and the step is still authorized.",
+    executorCheck,
     "Dispatch each approved step through NexusDock in its own authorized AgentDock project workspace. Let that workspace load its project files, instructions, and memory. Keep raw file contents, instructions, and memory out of this shared coordination chat.",
     "Continue only the listed pending step. If it is unavailable, has changed, is blocked, or needs approval or Final Review, leave it at its current checkpoint and report the reason for that task.",
     "Record progress on each official Task through NexusDock. Return the task ID, status, checkpoint, and evidence reference. If scoped execution is unavailable, report it for that task. Leave official acceptance to Final Review.",

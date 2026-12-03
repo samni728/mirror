@@ -127,6 +127,17 @@ test.describe("server / Mirror board automatic follow integration", () => {
             } });
             parent = resultId;
           }
+          const observation = resource.replace("task_manage", "session_observe");
+          const observeId = `observe-${iteration}`;
+          const observedId = `observed-${iteration}`;
+          add(observeId, parent, "assistant", { recipient: bridge, metadata: {
+            turn_id: `shared-turn-${iteration}`, connector_tool_payload: { path: observation,
+              args: { action: "status", node_id: selected[0].nodeId, session_id: "session-1234567890abcdef12345678" } },
+          } });
+          add(observedId, observeId, "tool", { metadata: {
+            turn_id: `shared-turn-${iteration}`, invoked_resource: { app_name: "nexusdock", resource_uri: observation },
+          } });
+          parent = observedId;
           add(`tip-${iteration}`, parent, "assistant", { end_turn: true, content: { content_type: "text", parts: ["done"] } });
         }
         return Response.json({ conversation_id: upstreamId, gizmo_id: upstreamProjectId,
@@ -160,6 +171,8 @@ test.describe("server / Mirror board automatic follow integration", () => {
       assert.equal(turn.conversation_mode?.gizmo_id, upstreamProjectId);
       const prompt = turn.messages[0].content.parts[0];
       assert.match(prompt, /^@nexusdock /);
+      assert.match(prompt, /session_observe/);
+      assert.match(prompt, /missing session/);
       assert.deepEqual(JSON.parse(prompt.split("\n").find((line) => line.startsWith("[{"))), selected.map(wire));
       assert.doesNotMatch(prompt, /local-project-(instructions|memory)/);
       const readReceipts = ({ tasks }) => Object.fromEntries(tasks.map(({ taskId, receipts }) =>

@@ -274,6 +274,8 @@ test.describe("server / workbench scheduled continuation", () => {
       const prompt = turns[0].body.messages[0].content.parts[0];
       assert.match(prompt, /^@nexusdock /);
       assert.match(prompt, /agentdock_context/);
+      assert.match(prompt, /session_observe/);
+      assert.match(prompt, /missing session/);
       for (const value of [body.nexus_project, body.node_id, body.task_id, body.step_id]) assert.ok(prompt.includes(value));
       assert.doesNotMatch(prompt, /local-project-secret|local-memory-secret/);
       assert.equal(store.getConversation(localId).currentNodeId, "new-tip");
