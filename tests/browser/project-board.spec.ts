@@ -1,6 +1,42 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("browser / Mirror project board", () => {
+test("shows today's chats and yesterday's unfinished threads in the brief time zone on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 750 });
+  await page.clock.setFixedTime(new Date("2026-12-04T08:15:00Z"));
+  const todayId = "12345678-1234-4123-8123-123456789001";
+  const projectId = "project-home";
+  await page.route("**/api/workbench/board**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/daily-brief")) return route.fulfill({
+      json: { configured: true, timeZone: "America/Los_Angeles", brief: null, time: "09:30" },
+    });
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [
+      { id: todayId, title: "同一条原对话", updatedAt: "2026-12-04T08:04:00Z", nativePath: "/c/" + todayId },
+    ] } });
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [] } });
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    return route.fulfill({ json: { projects: [{ id: projectId, name: "发布项目", threads: [
+      { id: "today", title: "今日发布对话", upstreamConversationId: todayId, lastUserMessageAt: "2026-12-04T08:03:00Z" },
+      { id: "yesterday", title: "昨天的验收对话", lastUserMessageAt: "2026-12-04T06:00:00Z" },
+      { id: "closed", title: "昨天已经关闭", lastUserMessageAt: "2026-12-04T06:00:00Z" },
+    ] }], relations: [], tasks: [
+      { id: "open", projectId, threadId: "yesterday", title: "发布确认", state: "review", progress: 100 },
+      { id: "closed-task", projectId, threadId: "closed", title: "完成发布", state: "completed", progress: 100 },
+    ] } });
+  });
+  await page.goto("/mirror/project-board");
+  const today = page.getByRole("region", { name: "今天的对话" });
+  const yesterday = page.getByRole("region", { name: "昨天待续" });
+  await expect(today.getByRole("link", { name: "今日发布对话" })).toHaveAttribute("href", "/mirror/workbench?thread=today");
+  await expect(today.getByText("同一条原对话")).toHaveCount(0);
+  await expect(yesterday.getByRole("link", { name: "昨天的验收对话" })).toHaveAttribute("href", "/mirror/workbench?thread=yesterday");
+  await expect(yesterday.getByText("待验收")).toBeVisible();
+  await expect(yesterday.getByText("昨天已经关闭")).toHaveCount(0);
+  await expect(page.getByText("09:30 工作简报")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
 test("shows conversations and chooses the project mode in the new conversation form", async ({ page }) => {
   const alpha = { id: "alpha", name: "Alpha", defaultThreadMode: "work", upstreamProjectId: null,
     threads: [{ id: "saved", title: "既有对话", mode: "work" }], repository: null, branch: "main", localCommit: null };

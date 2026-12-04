@@ -44,7 +44,8 @@ export const nativeProjectBoardJs = String.raw`
   let main = null;
   let panel = null;
   let frame = null;
-  let open = false;
+  let open = location.pathname === '/' && new URLSearchParams(location.search).get('view') !== 'chat';
+  entry.setAttribute('aria-expanded', String(open));
   let pending = false;
   const suppressed = new Map();
   const centerSize = new ResizeObserver(scheduleRender);
@@ -157,7 +158,8 @@ export const nativeProjectBoardJs = String.raw`
   }
 
   entry.addEventListener('click', () => {
-    if (open && entry.hasAttribute('data-mirror-compact-entry')) {
+    if (open && entry.hasAttribute('data-mirror-compact-entry') &&
+        frame?.contentDocument?.location.pathname === '/mirror/project-board') {
       closeBoard(true);
       return;
     }

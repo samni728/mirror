@@ -2,6 +2,36 @@ import { expect, test } from "@playwright/test";
 import { injectionCss, injectionJs } from "../../apps/server/dist/mirror-controls.js";
 
 test.describe("browser / native ChatGPT project board", () => {
+  test("uses the board as the root view and keeps the original ChatGPT home reachable", async ({ page }) => {
+    await page.route((url) => url.pathname === "/", (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: `
+      <!doctype html><html><body style="margin:0">
+        <aside id="app-shell-sidebar" style="position:fixed;inset:0 auto 0 0;width:180px">
+          <nav data-app-navigation-rail><div data-appearance><button data-sidebar-destination="home">ChatGPT</button></div></nav>
+        </aside>
+        <main data-app-shell-main-surface style="margin-inline-start:180px">
+          <div data-app-shell-main-content-layout style="height:660px"><textarea aria-label="ChatGPT 输入"></textarea></div>
+        </main>
+      </body></html>` }));
+    await page.route("**/api/workbench/board", (route) => route.fulfill({ json: { projects: [], tasks: [], relations: [] } }));
+    await page.goto("/");
+    await page.addStyleTag({ content: injectionCss });
+    await page.addScriptTag({ content: injectionJs });
+    const frame = page.frameLocator('iframe[title="项目进度"]');
+    const entry = page.getByRole("button", { name: "项目进度" });
+    await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
+    await expect(entry).toHaveAttribute("aria-expanded", "true");
+    await page.getByRole("button", { name: "ChatGPT" }).click();
+    await expect(entry).toHaveAttribute("aria-expanded", "false");
+    await page.getByRole("textbox", { name: "ChatGPT 输入" }).fill("保留这条草稿");
+    await entry.click();
+    await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
+    await expect(page).toHaveURL(/\/$/);
+    await page.goto("/?view=chat");
+    await page.addScriptTag({ content: injectionJs });
+    await expect(page.getByRole("button", { name: "项目进度" })).toHaveAttribute("aria-expanded", "false");
+    await expect(page.getByRole("textbox", { name: "ChatGPT 输入" })).toBeVisible();
+  });
+
   test("keeps the selected Project and existing Thread when ChatGPT replaces its main surface", async ({ page }) => {
     await page.route("**/h200-native-refresh", (route) => route.fulfill({ contentType: "text/html", body: `
       <!doctype html><html><body style="margin:0">

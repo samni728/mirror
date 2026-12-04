@@ -1,7 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import type { BoardFollowAttention } from "./project-board-follow-scheduler.js";
 import { readBoardTaskEvidence } from "./project-board-nexus-evidence.js";
-import { getSession, getWorkbenchBoard, getWorkbenchDailyBrief, saveWorkbenchDailyBrief } from "./store.js";
+import {
+  getSession, getWorkbenchBoard, getWorkbenchDailyBrief, getWorkbenchDailyBriefSchedule,
+  saveWorkbenchDailyBrief, saveWorkbenchDailyBriefSchedule, type DailyBriefSchedule,
+} from "./store.js";
 
 type Board = ReturnType<typeof getWorkbenchBoard>;
 type TaskEvidence = Awaited<ReturnType<typeof readBoardTaskEvidence>>;
@@ -11,9 +14,9 @@ type BriefItem = { id: string; projectId: string | null; title: string; threadId
 type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; inProgress: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 
-function localDay(clock: Intl.DateTimeFormat, date: Date): { day: string; hour: number } {
+function localDay(clock: Intl.DateTimeFormat, date: Date): { day: string; minuteOfDay: number } {
   const parts = Object.fromEntries(clock.formatToParts(date).map(({ type, value }) => [type, value]));
-  return { day: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+  return { day: `${parts.year}-${parts.month}-${parts.day}`, minuteOfDay: Number(parts.hour) * 60 + Number(parts.minute ?? 0) };
 }
 
 function offsetDay(day: string, offset: number): string {
@@ -24,7 +27,7 @@ function offsetDay(day: string, offset: number): string {
 
 function localClock(timeZone: string): Intl.DateTimeFormat {
   return new Intl.DateTimeFormat("en-CA", {
-    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   });
 }
 
@@ -91,42 +94,74 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
 
 export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: () => string,
   readFollowAttention: (accountId: string) => BoardFollowAttention[] = () => [], coreMode = false): void {
-  const timeZone = process.env.MIRROR_BOARD_DAILY_TIMEZONE?.trim();
-  let clock: Intl.DateTimeFormat | undefined;
-  if (timeZone) {
-    try { clock = localClock(timeZone); }
+  const defaultZone = process.env.MIRROR_BOARD_DAILY_TIMEZONE?.trim();
+  let fallback: DailyBriefSchedule | null = null;
+  if (defaultZone) {
+    try { localClock(defaultZone); fallback = { timeZone: defaultZone, time: "10:00" }; }
     catch { app.log.warn("Invalid Mirror daily brief time zone"); }
   }
+  const scheduleFor = (account: string) => getWorkbenchDailyBriefSchedule(account) ?? fallback;
   let timer: NodeJS.Timeout | undefined;
   let running = false;
   let closed = false;
 
   async function tick() {
-    if (!timeZone || !clock || running || closed || !getSession()) return;
-    const now = new Date();
-    const { day, hour } = localDay(clock, now);
-    if (hour < 10) return;
+    if (running || closed) return;
     const account = accountKey();
+    if (account === "default" || getSession()?.accountId !== account) return;
+    const schedule = scheduleFor(account);
+    if (!schedule) return;
+    const { timeZone, time } = schedule;
+    const clock = localClock(timeZone);
+    const now = new Date();
+    const { day, minuteOfDay } = localDay(clock, now);
+    const [hour, minute] = time.split(":").map(Number);
+    if (minuteOfDay < hour * 60 + minute) return;
     const prior = getWorkbenchDailyBrief(account, timeZone);
     if (prior && (JSON.parse(prior) as DailyBrief).day >= day) return;
     running = true;
     try {
       const board = getWorkbenchBoard(account);
       const { boardTasks, unassigned } = await readBoardTaskEvidence(account, board.projects, board.tasks, coreMode ? accountKey : undefined);
-      if (closed || getSession()?.accountId !== account || accountKey() !== account) return;
+      const current = scheduleFor(account);
+      if (closed || getSession()?.accountId !== account || accountKey() !== account ||
+        current?.timeZone !== timeZone || current.time !== time) return;
       saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, boardTasks, clock, now, unassigned, readFollowAttention(account))));
     } finally {
       running = false;
     }
   }
 
-  app.get("/api/workbench/board/daily-brief", (_request, reply) => {
+  function snapshot(account: string) {
+    const schedule = scheduleFor(account);
+    if (!schedule) return { configured: false };
+    const prior = getWorkbenchDailyBrief(account, schedule.timeZone);
+    return { configured: true, ...schedule, brief: prior ? JSON.parse(prior) as DailyBrief : null };
+  }
+
+  const url = "/api/workbench/board/daily-brief";
+  app.get(url, (_request, reply) => {
     reply.header("Cache-Control", "no-store");
-    if (!clock || !timeZone) return { configured: false };
-    const prior = getWorkbenchDailyBrief(accountKey(), timeZone);
-    return { configured: true, timeZone, brief: prior ? JSON.parse(prior) as DailyBrief : null };
+    return snapshot(accountKey());
   });
-  if (!clock) return;
+  app.put(url, { bodyLimit: 1024 }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const account = accountKey();
+    if (account === "default" || getSession()?.accountId !== account) {
+      return reply.code(401).send({ error: "请先验证当前 ChatGPT 账号。" });
+    }
+    const { time, timeZone } = (request.body ?? {}) as Partial<DailyBriefSchedule>;
+    if (typeof time !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time) ||
+      typeof timeZone !== "string" || timeZone.length > 128 || !/^[A-Za-z][A-Za-z_+0-9/-]*$/.test(timeZone)) {
+      return reply.code(400).send({ error: "请填写有效的简报时间和时区。" });
+    }
+    try { localClock(timeZone); }
+    catch { return reply.code(400).send({ error: "无法识别时区。" }); }
+    saveWorkbenchDailyBriefSchedule(account, { time, timeZone });
+    run();
+    return snapshot(account);
+  });
+
   const run = () => void tick().catch(() => app.log.warn("Unable to generate Mirror daily brief"));
   app.addHook("onReady", async () => { run(); timer = setInterval(run, 60_000); timer.unref(); });
   app.addHook("onClose", async () => { closed = true; clearInterval(timer); });

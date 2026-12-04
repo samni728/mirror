@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { embeddedWorkbenchPath, inEmbeddedWorkbench } from "./workbench-embedded.js";
 import LocalAgentProfile from "./LocalAgentProfile.js";
+import ProjectBoardActivity, { type ActivityChat } from "./ProjectBoardActivity.js";
 
 type Period = "day" | "week" | "month" | "all";
 type TaskState = "planned" | "in_progress" | "blocked" | "review" | "completed";
@@ -56,7 +57,7 @@ type BriefItem = { id: string; projectId: string | null; title: string; status: 
   coordinationPath?: string | null };
 type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
-type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefReport | null };
+type BriefSnapshot = { configured: boolean; timeZone?: string; time?: string; brief?: BriefReport | null };
 
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
 const agentOutcomeLabels = { running: "执行器仍在运行", waiting_approval: "等待授权", awaiting_review: "等待验收",
@@ -108,6 +109,42 @@ function unlinkedDiscussions(snapshot: Snapshot, rows: BoardRow[], recent: Nativ
       projectId: projectIds.get(item.upstreamProjectId), upstreamProjectId: item.upstreamProjectId,
       href: item.nativePath, native: true as const }));
   return [...local, ...native].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
+
+function activityChats(snapshot: Snapshot, rows: BoardRow[], recent: NativeConversation[]): ActivityChat[] {
+  const stateOrder = ["blocked", "review", "in_progress", "planned", "unknown", "completed", "cancelled"] as const;
+  const states = new Map<string, { rank: number; approval?: string }>();
+  for (const row of rows) {
+    if (!row.threadId) continue;
+    const rank = stateOrder.indexOf(row.state);
+    const stored = states.get(row.threadId);
+    const approval = row.official?.requiresApproval ? "待授权" : approvalLabel(row.official?.connectionAuthorization);
+    if (!stored || rank < stored.rank) states.set(row.threadId, { rank, approval: approval ?? stored?.approval });
+    else if (approval && !stored.approval) stored.approval = approval;
+  }
+  const remaining = new Map(recent.map((item) => [item.id, item]));
+  const projectNames = new Map(snapshot.projects.filter((p) => p.upstreamProjectId).map((p) => [p.upstreamProjectId, p.name]));
+  const activity: ActivityChat[] = [];
+  for (const project of snapshot.projects) {
+    for (const thread of project.threads) {
+      const native = thread.upstreamConversationId ? remaining.get(thread.upstreamConversationId) : undefined;
+      if (thread.upstreamConversationId) remaining.delete(thread.upstreamConversationId);
+      if (thread.id === snapshot.coordination?.threadId) continue;
+      const updatedAt = Date.parse(native?.updatedAt ?? "") > (Date.parse(thread.lastUserMessageAt ?? "") || 0)
+        ? native?.updatedAt : thread.lastUserMessageAt;
+      if (!updatedAt) continue;
+      const record = states.get(thread.id);
+      const state = record ? stateOrder[record.rank] : undefined;
+      activity.push({ key: thread.id, title: thread.title, href: existingThreadUrl(thread.id), updatedAt, project: project.name,
+        closed: state === "completed" || state === "cancelled",
+        status: record?.approval ?? (state === "cancelled" ? "已取消" : state === "unknown" ? "待核实" : state ? taskStates[state] : "待关联任务") });
+    }
+  }
+  for (const item of remaining.values()) {
+    activity.push({ key: item.id, title: item.title, href: item.nativePath, updatedAt: item.updatedAt,
+      project: projectNames.get(item.upstreamProjectId), status: "待关联任务", native: true });
+  }
+  return activity;
 }
 
 function inPeriod(task: Pick<BoardRow, "dueDate">, period: Period, today: Date): boolean {
@@ -605,19 +642,52 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnap
   return row.state === filter;
 }
 
-function DailyBrief({ snapshot, select, openQueue, embedded }: {
-  snapshot: BriefSnapshot; select: (id: string) => void; openQueue: (status: string, projectId: string | null) => void; embedded: boolean;
+function DailyBrief({ snapshot, select, openQueue, embedded, onSave }: {
+  snapshot: BriefSnapshot; onSave: (snapshot: BriefSnapshot) => void; select: (id: string) => void; openQueue: (status: string, projectId: string | null) => void; embedded: boolean;
 }) {
   const brief = snapshot.brief;
+  const time = snapshot.time ?? "10:00";
+  const timeZone = snapshot.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    setSaving(true);
+    setError("");
+    try {
+      onSave(await boardRequest<BriefSnapshot>("/daily-brief", change("PUT", {
+        time: data.get("time"), timeZone: String(data.get("timeZone")).trim(),
+      })));
+      setEditing(false);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "无法保存简报时间。");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const groups = brief ? [
     ["今日已完成", brief.completed], ["需要处理", brief.attention], ["进行中", brief.inProgress ?? []],
     ["本周计划", brief.weekDue], ["已到期", brief.overdue],
   ] as const : [];
   return <details className="pb-panel pb-brief">
-    <summary><strong>10:00 工作简报</strong>
+    <summary><strong>{snapshot.configured ? `${time} 工作简报` : "工作简报"}</strong>
       {brief && <small>{brief.day} · 已完成 {brief.completed.length} · 待处理 {brief.attention.length} · 本周 {brief.weekDue.length}</small>}
     </summary>
-    {!brief && <p className="pb-meta">下一次 10:00 生成简报 · {snapshot.timeZone}</p>}
+    <div className="pb-row pb-brief-controls">
+      <span className="pb-meta">{snapshot.configured ? `每天 ${time} · ${timeZone}` : "设定每日简报的时间。"}</span>
+      <button type="button" onClick={() => setEditing(!editing)} aria-expanded={editing}>{editing ? "关闭设置" : "设置简报时间"}</button>
+    </div>
+    {editing && <form className="pb-brief-form" onSubmit={save}>
+      <label>生成时间<input name="time" type="time" defaultValue={time} required /></label>
+      <label>时区<input name="timeZone" defaultValue={timeZone} maxLength={128} required /></label>
+      <button type="submit" className="pb-primary" disabled={saving}>{saving ? "保存中…" : "保存"}</button>
+      {error && <p role="alert">{error}</p>}
+    </form>}
+    {!brief && snapshot.configured && <p className="pb-meta">到达设定时间后生成当天简报。</p>}
     {brief && <div className="pb-brief-groups">{groups.map(([title, items]) => <section key={title}>
       <h3>{title}</h3>
       {!items.length && <p className="pb-meta">暂无</p>}
@@ -840,7 +910,7 @@ export default function ProjectBoard() {
 
   return <div className={`pb-app${embedded ? " pb-embedded" : ""}`} lang="zh-CN">
     {!embedded && <header className="pb-top"><a href="/mirror/project-board" className="pb-brand"><span aria-hidden="true">◈</span> Mirror</a>
-      <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
+      <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/?view=chat">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
     </header>}
     <main className="pb-main">
       <div className="pb-row pb-masthead"><h1>项目总览</h1><div className="pb-actions">
@@ -850,16 +920,19 @@ export default function ProjectBoard() {
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}
       {!snapshot && !error && <p role="status">正在加载看板…</p>}
       {snapshot && <>
+        {brief && <DailyBrief snapshot={brief} onSave={setBrief} select={select} embedded={embedded} openQueue={(status, projectId) => {
+          select(projectId);
+          setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" || status === "follow" ? "attention" :
+            approvalLabel(status) ? "approval" : "unassigned");
+        }} />}
+        {!terms.length && !selected && <ProjectBoardActivity chats={activityChats(snapshot, rows, recent)} now={today}
+          timeZone={brief?.timeZone} embedded={embedded} recentStatus={recentStatus}
+          onRefresh={() => setRecentRevision((value) => value + 1)} />}
         <div className="pb-lookup" role="search" aria-label="项目看板查找">
           <input type="search" aria-label="查找任务或对话" placeholder="查找项目、Task ID 或对话" maxLength={2048}
             value={lookup} onChange={(event) => { setLookup(event.target.value); setRowLimit(24); }} />
           {lookup && <button type="button" onClick={() => { setLookup(""); setRowLimit(24); }}>清除查找</button>}
         </div>
-        {brief?.configured && <DailyBrief snapshot={brief} select={select} embedded={embedded} openQueue={(status, projectId) => {
-          select(projectId);
-          setFilter(status === "completed" ? "completed" : status === "blocked" || status === "review" || status === "follow" ? "attention" :
-            approvalLabel(status) ? "approval" : "unassigned");
-        }} />}
         <div className="pb-counts pb-board-filters" data-has-inventory={inventorySources.length > 0} aria-label="任务汇总">
           {(Object.entries(boardFilters) as [BoardFilter, string][]).filter(([key]) => key !== "unassigned" || inventorySources.length > 0).map(([key, label]) => {
           const count = selection.filter((row) => matchesFilter(row, key, follow)).length +

@@ -93,6 +93,37 @@ test.describe("server / daily workbench brief", () => {
     assert.deepEqual(report.inProgress.map(({title}) => title), ["Unmatched project"]);
   });
 
+  test("persists an account's brief time and generates at the selected minute", async (t) => {
+    const minuteBefore = Date.parse("2026-12-04T17:29:00Z");
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: minuteBefore });
+    let account = "brief-preference-owner";
+    store.saveVerifiedSession("synthetic-owner", account);
+    const app = Fastify();
+    registerWorkbenchDailyBrief(app, () => account);
+    const url = "/api/workbench/board/daily-brief";
+    try {
+      await app.ready();
+      const save = await app.inject({ method: "PUT", url, payload: { time: "09:30", timeZone: "America/Los_Angeles" } });
+      assert.equal(save.statusCode, 200);
+      assert.equal(save.json().time, "09:30");
+      assert.equal(save.json().brief, null);
+      t.mock.timers.tick(60_000);
+      await new Promise(setImmediate);
+      const read = () => app.inject({ url });
+      assert.equal((await read()).json().brief.generatedAt, "2026-12-04T17:30:00.000Z");
+      const invalid = await app.inject({ method: "PUT", url, payload: { time: "24:00", timeZone: "Mars/Olympus" } });
+      assert.equal(invalid.statusCode, 400);
+      account = "other-brief-preference-owner";
+      assert.equal((await read()).json().time, "10:00");
+      assert.equal((await read()).json().brief, null);
+      account = "brief-preference-owner";
+      assert.equal((await read()).json().time, "09:30");
+    } finally {
+      await app.close();
+      t.mock.timers.reset();
+    }
+  });
+
   test("records one snapshot at 10 local time and only serves it to the same account", async (t) => {
     const before = Date.parse("2026-12-03T17:59:00Z");
     t.mock.timers.enable({ apis: ["Date", "setInterval"], now: before });

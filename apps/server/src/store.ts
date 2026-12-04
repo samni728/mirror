@@ -137,6 +137,17 @@ function writeSetting(key: string, value: string): void {
   ).run(key, value, new Date().toISOString());
 }
 
+export type DailyBriefSchedule = { timeZone: string; time: string };
+
+export function getWorkbenchDailyBriefSchedule(accountId: string): DailyBriefSchedule | null {
+  const value = readSetting(`workbench_daily_brief_schedule:${accountId}`);
+  return value ? JSON.parse(value) as DailyBriefSchedule : null;
+}
+
+export function saveWorkbenchDailyBriefSchedule(accountId: string, schedule: DailyBriefSchedule): void {
+  writeSetting(`workbench_daily_brief_schedule:${accountId}`, JSON.stringify(schedule));
+}
+
 export function getWorkbenchDailyBrief(accountId: string, timeZone: string): string | null {
   return readSetting(`workbench_daily_brief:${JSON.stringify([accountId, timeZone])}`);
 }

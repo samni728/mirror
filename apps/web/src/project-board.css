@@ -131,3 +131,38 @@
   .pb-panel { padding: 13px; }
   .pb-brief-groups { grid-template-columns: 1fr; }
 }
+
+.pb-activity {
+  --pb-activity-bg: #141b2e;
+  --pb-activity-card: #f8f9fc;
+  --pb-activity-ink: #151d2e;
+  --pb-activity-muted: #516179;
+  background: radial-gradient(ellipse at 96% 4%, #344871, transparent 58%), var(--pb-activity-bg);
+  color: #f6f8ff;
+  border-radius: 22px;
+  margin-bottom: 20px;
+  padding: clamp(14px, 3vw, 24px);
+}
+.pb-activity-heading { margin-bottom: 15px; }
+.pb-activity-heading time, .pb-activity-note { color: #bac8e3; font-size: 12px; }
+.pb-activity-heading h2 { margin: 2px 0 0; font-size: 24px; letter-spacing: -.025em; line-height: 1.25; }
+.pb-app .pb-activity-heading button { color: #f6f8ff; border-color: #7181a0; background: #283652; }
+.pb-app .pb-activity-heading button:hover { background: #394a6a; }
+.pb-app .pb-activity-heading button:focus-visible { outline-color: #fff; }
+.pb-activity-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.pb-activity-card { background: var(--pb-activity-card); color: var(--pb-activity-ink); border-radius: 14px; min-width: 0; padding: 13px 15px; }
+.pb-activity-card h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.pb-activity-count { border-radius: 999px; padding: 2px 8px; background: #e4eafa; color: #2b4d91; font-variant-numeric: tabular-nums; }
+.pb-activity-list { list-style: none; padding: 0; margin: 7px 0 0; }
+.pb-activity-list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid #dee5f0; }
+.pb-activity-list a { color: inherit; font-weight: 600; overflow-wrap: anywhere; text-underline-offset: 3px; }
+.pb-activity-card .pb-meta, .pb-activity-list small { display: block; color: var(--pb-activity-muted); font-size: 12px; overflow-wrap: anywhere; }
+.pb-activity-list .pb-state { background: #e9edf6; color: #425475; }
+.pb-activity-list .pb-state[data-closed] { background: #e1eee6; color: #235c47; }
+.pb-brief-controls { margin-top: 12px; }
+.pb-brief-form { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin-block: 10px; }
+.pb-brief-form label { display: grid; gap: 3px; }
+.pb-brief-form input { max-width: 100%; }
+@media (max-width: 600px) {
+  .pb-activity-grid { grid-template-columns: minmax(0, 1fr); }
+}
