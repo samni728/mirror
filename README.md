@@ -51,6 +51,16 @@ The project form stores a default conversation mode for future Threads. Existing
 
 Below recent conversation activity, the overview shows filterable task counts and a consolidated task list. **待我处理** shows blocked or review items. **待授权** shows explicit task approval signals. **今天聊过待跟进** compares the newest recorded user message in a linked project Thread with the task's last update, using the browser's local date. It also lists conversations updated today that still need a task link. Mirror reads one page of up to 50 active ChatGPT conversation summaries when the board opens or when the user selects **刷新会话**. A native update and a recorded user message have distinct labels. Each entry links to the original conversation. The shared coordination Thread is excluded.
 
+### Browser sign-in with Google Authenticator
+
+Open **登录安全设置** beside **项目进度** in the Mirror sidebar or its compact header. For the first sign-in, enter the setup key supplied by the server operator, scan the QR code in Google Authenticator, and enter the first six-digit code. Later browser sign-ins require a fresh code. The browser session ends after at most 12 hours or when you sign out. The existing ChatGPT workspace session stays on the server.
+
+Set `MIRROR_WEB_TOTP_ORIGIN` to the exact HTTPS origin used by the browser, for example `https://mirror.example:8802`. When using an HTTPS reverse proxy on the same host, preserve the request's `Host`, forward `X-Forwarded-Proto: https`, and set `MIRROR_TRUST_PROXY` to the proxy's trusted address, such as `127.0.0.1`. Loopback HTTP is available for isolated testing. Include the hostname in `MIRROR_ALLOWED_HOSTS` if it is not loopback.
+
+For initial enrollment, store a random 32-byte base64url key in an owner-readable `0600` file and set `MIRROR_WEB_TOTP_SETUP_FILE` to its absolute path. Share the key privately with the person enrolling the authenticator. After first enrollment the setup key can be removed. The TOTP seed and used counter are encrypted in Mirror's existing SQLite settings. If access to the authenticator is lost, a server operator can stop Mirror, back up SQLite, clear the `web_totp` setting, and provision a new private setup key before restarting. Configured API keys continue to authenticate API requests independently. The browser session does not change any NexusDock or MCP grant.
+
+### Finding tasks and conversations
+
 Use **查找任务或对话** to filter the overview by project name, Task ID, task title, or conversation title. A native conversation link or Workbench Thread link also locates its exact record. The project and task status filters remain active. Conversation matches cover saved Threads and the existing list of up to 50 recent native conversations.
 
 Use **登记任务** on an unlinked conversation to keep it in the project queue. For a native conversation, Mirror verifies its ChatGPT account and Project membership before saving the local Project, Thread, and planned task in one SQLite transaction. It reuses the original conversation and keeps earlier messages. Repeating the registration returns the existing task.

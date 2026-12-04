@@ -137,6 +137,27 @@ function writeSetting(key: string, value: string): void {
   ).run(key, value, new Date().toISOString());
 }
 
+const webTotpSetting = "web_totp";
+export function webTotpEnrolled(): boolean {
+  return readSetting(webTotpSetting) !== null;
+}
+
+export function readWebTotp() {
+  const revision = readSetting(webTotpSetting);
+  if (!revision) return;
+  const value = JSON.parse(decrypt(revision)) as { seed: string; lastCounter: number };
+  return { ...value, revision };
+}
+
+export function saveWebTotp(seed: string, lastCounter: number, revision?: string): boolean {
+  const sealed = encrypt(JSON.stringify({ seed, lastCounter }));
+  const time = new Date().toISOString();
+  const result = revision === undefined
+    ? db.prepare("INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?, ?, ?)").run(webTotpSetting, sealed, time)
+    : db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?").run(sealed, time, webTotpSetting, revision);
+  return result.changes === 1;
+}
+
 export type DailyBriefSchedule = { timeZone: string; time: string };
 
 export function getWorkbenchDailyBriefSchedule(accountId: string): DailyBriefSchedule | null {

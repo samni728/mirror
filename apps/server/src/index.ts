@@ -15,6 +15,7 @@ import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
 import { apiError, recordFailure } from "./api-errors.js";
 import { formatStartupFailure } from "./preflight.js";
+import { createWebTotp, securityApi, securityPath, sendSecurityPage } from "./web-totp.js";
 import { syncConversationPage, hasRemoteHistory } from "./conversation-sync.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -104,6 +105,7 @@ function isPublicApiPath(url: string): boolean {
 
 export async function buildApp() {
 const workbenchOnly = process.env.MIRROR_WORKBENCH_ONLY === "1";
+const browserAuth = createWebTotp();
 const followPortValue = workbenchOnly ? undefined : process.env.MIRROR_WORKBENCH_FOLLOW_PORT?.trim();
 const followPort = followPortValue ? Number(followPortValue) : undefined;
 if (followPortValue && (!/^\d+$/.test(followPortValue) || !Number.isInteger(followPort) || followPort! < 1024 || followPort! > 65535)) {
@@ -140,7 +142,7 @@ await app.register(cors, {
     // API clients authenticate with explicit bearer keys, not ambient cookies.
     // Preflight has no key; the actual request is authenticated below.
     origin: req.url.split("?", 1)[0] !== followResumePath && isAllowedRequestHost(req.headers.host) &&
-      (isPublicApiPath(req.url) || isAllowedOrigin(req.headers.origin, req.headers.host))
+      (isPublicApiPath(req.url) || isAllowedOrigin(req.headers.origin, req.headers.host) || browserAuth?.sameOrigin(req.headers.origin))
       ? (req.headers.origin || false) : false,
     credentials: false,
     methods: ["GET", "POST", "OPTIONS"],
@@ -161,6 +163,7 @@ const apiKeys = configuredApiKeys();
 const accountKey = () => getSession()?.accountId ?? "default";
 app.addHook("onRequest", async (req, reply) => {
   reply.header("x-request-id", req.id);
+  const requestPath = req.url.split("?", 1)[0]!;
   if (!isAllowedRequestHost(req.headers.host)) {
     return reply.code(421).send({ error: "Untrusted Host header" });
   }
@@ -177,7 +180,11 @@ app.addHook("onRequest", async (req, reply) => {
   // Image tags and new-tab downloads cannot attach a Mirror bearer header.
   // This exact read-only route validates its own sealed, file-scoped ticket.
   if (["GET", "HEAD"].includes(req.method) && req.url.split("?", 1)[0] === "/api/asset-content") return;
-  if (isPublicApiPath(req.url) && !isAllowedOrigin(req.headers.origin, req.headers.host)) {
+  const origin = req.headers.origin;
+  const conventionalOrigin = isAllowedOrigin(origin, req.headers.host);
+  const webOrigin = browserAuth?.sameOrigin(origin);
+  const hasApiKey = Boolean(browserAuth && tokenMatches(bearerToken(req.headers.authorization), configuredApiKeys()));
+  if (isPublicApiPath(req.url) && !conventionalOrigin && !webOrigin) {
     if (!tokenMatches(bearerToken(req.headers.authorization), configuredApiKeys())) {
       return reply.code(401).send({ error: {
         message: "Cross-origin API requests require a configured Mirror API key",
@@ -187,13 +194,29 @@ app.addHook("onRequest", async (req, reply) => {
     return;
   }
   const mutating = !["GET", "HEAD", "OPTIONS"].includes(req.method);
-  if (mutating && !isAllowedOrigin(req.headers.origin, req.headers.host)) {
+  const allowedOrigin = !origin || webOrigin || ((!browserAuth || hasApiKey) && conventionalOrigin);
+  if (mutating && !allowedOrigin) {
     return reply
       .code(403)
       .send({ error: "Cross-origin control request rejected" });
   }
-  if (req.headers.origin && !isAllowedOrigin(req.headers.origin, req.headers.host))
+  if (!allowedOrigin)
     return reply.code(403).send({error: "Origin rejected"});
+  if (browserAuth) {
+    const reading = req.method === "GET" || req.method === "HEAD";
+    if (reading && requestPath === "/api/health") return;
+    const isSecurity = (reading && requestPath === securityPath) ||
+      (req.method === "POST" && ["setup", "confirm", "login", "logout"].some((action) => requestPath === `${securityApi}/${action}`));
+    // Explicit server credentials only authorize their own API request.
+    if (!isSecurity && hasApiKey) return;
+    if (!browserAuth.trustedRequest(req)) return reply.code(403).send({ error: "Use the configured Mirror browser origin" });
+    if (isSecurity || browserAuth.authorized(req.headers.cookie)) return;
+    if (req.method === "GET" && req.headers.accept?.includes("text/html") && req.headers["sec-fetch-site"] !== "cross-site") {
+      const query = new URLSearchParams({ next: req.url });
+      return reply.header("Cache-Control", "no-store").redirect(`${securityPath}?${query}`, 303);
+    }
+    return reply.code(401).send({ error: { message: "Web sign-in required", type: "authentication_error" } });
+  }
   if (mayBootstrapBrowser(req.method, req.url, req.headers)) {
     req.log.info({ url: req.url }, "setting control cookie for bootstrap");
     reply.header("Set-Cookie", controlCookie());
@@ -204,6 +227,9 @@ app.addHook("onRequest", async (req, reply) => {
     return reply.code(401).send({ error: { message: "Open Mirror in your browser or supply a configured Mirror API key", type: "authentication_error" } });
   }
 });
+
+if (browserAuth) browserAuth.register(app);
+else app.get(securityPath, (_req, reply) => sendSecurityPage(reply, "off"));
 
 app.addHook("onSend", async (req, reply, payload) => {
   if (req.url.startsWith("/v1/") && reply.statusCode >= 400) {
@@ -634,9 +660,25 @@ app.get("/mirror/inject.js", (_req, reply) =>
 app.setNotFoundHandler(async (req, reply) => {
   // Every Mirror-owned /api route is registered above. Any remaining route may
   // belong to the official ChatGPT frontend and must be proxied upstream.
-  if (workbenchOnly || req.url.startsWith("/v1/") || req.url.split("?", 1)[0].startsWith("/api/workbench"))
+  if (workbenchOnly || req.url.startsWith("/v1/") || req.url.split("?", 1)[0].startsWith("/api/workbench") ||
+      req.url.split("?", 1)[0].startsWith(securityApi))
     return reply.code(404).send({ error: "Not found" });
   return proxyChatGpt(req, reply);
+});
+
+// The native browser can also open realtime connections through an upgrade.
+app.server.on("upgrade", (req, socket, head) => {
+  if (workbenchOnly) {
+    socket.destroy();
+    return;
+  }
+  void proxyWebSocketUpgrade(req, socket, head, browserAuth ? (request) =>
+    tokenMatches(bearerToken(request.headers.authorization), configuredApiKeys()) ||
+      (browserAuth.sameOrigin(request.headers.origin) && new URL(browserAuth.origin).host === request.headers.host &&
+        browserAuth.authorized(request.headers.cookie)) : undefined).catch((error) => {
+    app.log.error({ err: error }, "mirror websocket proxy failed");
+    socket.destroy();
+  });
 });
 
 return app;
@@ -659,20 +701,6 @@ try {
   console.error(formatStartupFailure(error));
   process.exit(1);
 }
-// The frontend also opens a raw WebSocket (realtime notifications) straight
-// to the upstream host; Fastify itself has no built-in WebSocket support, so
-// this proxies the HTTP upgrade through by hand, the same way every other
-// request is proxied through proxyChatGpt().
-app.server.on("upgrade", (req, socket, head) => {
-  if (process.env.MIRROR_WORKBENCH_ONLY === "1") {
-    socket.destroy();
-    return;
-  }
-  void proxyWebSocketUpgrade(req, socket, head).catch((error) => {
-    app.log.error({ err: error }, "mirror websocket proxy failed");
-    socket.destroy();
-  });
-});
 monitorRequiredEgress((error) => {
   app.log.error(
     { err: error },

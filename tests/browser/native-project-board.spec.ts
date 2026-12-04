@@ -21,6 +21,7 @@ test.describe("browser / native ChatGPT project board", () => {
     const frame = page.frameLocator('iframe[title="项目进度"]');
     const entry = page.getByRole("button", { name: "项目进度" });
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "登录安全设置" })).toHaveAttribute("href", "/mirror/security");
     await expect(frame.getByRole("link", { name: "打开调度对话" }))
       .toHaveAttribute("href", "/mirror/workbench?thread=shared-thread&embedded=1");
     await expect(entry).toHaveAttribute("aria-expanded", "true");
@@ -154,6 +155,7 @@ test.describe("browser / native ChatGPT project board", () => {
     const header = page.locator("[data-app-shell-titlebar]");
     const entry = header.getByRole("button", { name: "项目进度", exact: true });
     await expect(entry).toBeVisible();
+    await expect(header.getByRole("link", { name: "登录安全设置" })).toHaveAttribute("href", "/mirror/security");
     const menu = page.getByRole("button", { name: "Show sidebar" });
     const menuBox = await menu.boundingBox();
     const entryBox = await entry.boundingBox();

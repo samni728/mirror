@@ -921,7 +921,7 @@ export default function ProjectBoard() {
 
   return <div className={`pb-app${embedded ? " pb-embedded" : ""}`} lang="zh-CN">
     {!embedded && <header className="pb-top"><a href="/mirror/project-board" className="pb-brand"><span aria-hidden="true">◈</span> Mirror</a>
-      <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/?view=chat">ChatGPT</a><a href="/mirror/api-docs">API</a></nav>
+      <nav aria-label="Mirror"><a href="/mirror/project-board" aria-current="page">项目总览</a><a href="/mirror/workbench">项目工作台</a><a href="/?view=chat">ChatGPT</a><a href="/mirror/security">登录安全</a><a href="/mirror/api-docs">API</a></nav>
     </header>}
     <main className="pb-main">
       <div className="pb-row pb-masthead"><h1>项目总览</h1><div className="pb-actions">
