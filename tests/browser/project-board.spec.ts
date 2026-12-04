@@ -200,7 +200,7 @@ test("filters the overview and opts available official tasks in together", async
   await expect(page.getByText("独立待验收项", { exact: true })).toBeVisible();
   await expect(page.getByText("原前端计划条目", { exact: true })).toHaveCount(0);
   await expect(page.getByText("完成发布")).toBeVisible();
-  await expect(page.getByRole("link", { name: "打开调度对话" })).toHaveAttribute("href", "/g/g-p-example/c/shared-chat");
+  await expect(page.getByRole("link", { name: "打开调度对话" })).toHaveAttribute("href", "/mirror/workbench?thread=shared-thread");
   await page.getByText("10:00 工作简报", { exact: true }).click();
   await expect(page.getByText("本周验收网站")).toBeVisible();
   await expect(page.getByText("本轮待续", { exact: true })).toBeVisible();

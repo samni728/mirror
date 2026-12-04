@@ -925,7 +925,7 @@ export default function ProjectBoard() {
     </header>}
     <main className="pb-main">
       <div className="pb-row pb-masthead"><h1>项目总览</h1><div className="pb-actions">
-        {snapshot?.coordination && <a className="pb-button" href={snapshot.coordination.nativePath} target={embedded ? "_top" : undefined}>打开调度对话</a>}
+        {snapshot?.coordination && <a className="pb-button" href={existingThreadUrl(snapshot.coordination.threadId)}>打开调度对话</a>}
         <a className="pb-button pb-primary" href={embeddedWorkbenchPath("/mirror/workbench?new=project")}>新建项目</a>
       </div></div>
       {error && <p className="pb-error" role="alert">{error} <button type="button" onClick={reload}>重新加载</button></p>}

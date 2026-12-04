@@ -12,13 +12,17 @@ test.describe("browser / native ChatGPT project board", () => {
           <div data-app-shell-main-content-layout style="height:660px"><textarea aria-label="ChatGPT 输入"></textarea></div>
         </main>
       </body></html>` }));
-    await page.route("**/api/workbench/board", (route) => route.fulfill({ json: { projects: [], tasks: [], relations: [] } }));
+    await page.route("**/api/workbench/board", (route) => route.fulfill({ json: { projects: [], tasks: [], relations: [],
+      coordination: { threadId: "shared-thread", title: "调度对话", nativePath: "/g/g-p-example/c/task-thread" },
+    } }));
     await page.goto("/");
     await page.addStyleTag({ content: injectionCss });
     await page.addScriptTag({ content: injectionJs });
     const frame = page.frameLocator('iframe[title="项目进度"]');
     const entry = page.getByRole("button", { name: "项目进度" });
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
+    await expect(frame.getByRole("link", { name: "打开调度对话" }))
+      .toHaveAttribute("href", "/mirror/workbench?thread=shared-thread&embedded=1");
     await expect(entry).toHaveAttribute("aria-expanded", "true");
     await page.getByRole("button", { name: "ChatGPT" }).click();
     await expect(entry).toHaveAttribute("aria-expanded", "false");
