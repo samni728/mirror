@@ -8,7 +8,7 @@ type TaskState = "planned" | "in_progress" | "blocked" | "review" | "completed";
 type RelationKind = "depends_on" | "affects" | "related";
 type Task = {
   id: string; projectId: string; title: string; state: TaskState; progress: number;
-  dueDate: string | null; threadId: string | null; updatedAt: string;
+  dueDate: string | null; threadId: string | null; updatedAt: string; followUpThreadIds?: string[];
 };
 type Thread = { id: string; title: string; upstreamConversationId: string | null; lastUserMessageAt?: string | null };
 type Project = {
@@ -41,7 +41,7 @@ type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_un
 type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review" | "core_selection_unverified";
 type BoardRow = { id: string; projectId: string | null; title: string; state: TaskState | "unknown" | "cancelled";
   progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; follow?: FollowTask;
-  updatedAt?: string; discussionPending?: boolean; unassigned?: UnassignedTask };
+  updatedAt?: string; discussionPending?: boolean; unassigned?: UnassignedTask; followUpThreadIds?: string[] };
 type BoardFilter = "all" | "in_progress" | "attention" | "approval" | "discussion" | "ready" | "delegated" | "completed" | "unassigned";
 type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
@@ -90,7 +90,7 @@ function isToday(timestamp: string, today: Date): boolean {
 }
 
 function unlinkedDiscussions(snapshot: Snapshot, rows: BoardRow[], recent: NativeConversation[], today: Date): UnlinkedDiscussion[] {
-  const linked = new Set(rows.map((row) => row.threadId));
+  const linked = new Set(rows.flatMap(({ threadId, followUpThreadIds }) => [threadId, ...(followUpThreadIds ?? [])]));
   linked.add(snapshot.coordination?.threadId);
   const handled = new Set<string>();
   const projectIds = new Map(snapshot.projects.filter((project) => project.upstreamProjectId)
@@ -115,12 +115,14 @@ function activityChats(snapshot: Snapshot, rows: BoardRow[], recent: NativeConve
   const stateOrder = ["blocked", "review", "in_progress", "planned", "unknown", "completed", "cancelled"] as const;
   const states = new Map<string, { rank: number; approval?: string }>();
   for (const row of rows) {
-    if (!row.threadId) continue;
     const rank = stateOrder.indexOf(row.state);
-    const stored = states.get(row.threadId);
     const approval = row.official?.requiresApproval ? "待授权" : approvalLabel(row.official?.connectionAuthorization);
-    if (!stored || rank < stored.rank) states.set(row.threadId, { rank, approval: approval ?? stored?.approval });
-    else if (approval && !stored.approval) stored.approval = approval;
+    for (const id of [row.threadId, ...(row.followUpThreadIds ?? [])]) {
+      if (!id) continue;
+      const stored = states.get(id);
+      if (!stored || rank < stored.rank) states.set(id, { rank, approval: approval ?? stored?.approval });
+      else if (approval && !stored.approval) stored.approval = approval;
+    }
   }
   const remaining = new Map(recent.map((item) => [item.id, item]));
   const projectNames = new Map(snapshot.projects.filter((p) => p.upstreamProjectId).map((p) => [p.upstreamProjectId, p.name]));
@@ -327,10 +329,11 @@ function ConversationTaskEditor({ discussion, projects, onSave, onCancel }: {
   </form>;
 }
 
-function OriginalConversationEditor({ taskId, threads, onSave, onCancel }: {
-  taskId: string; threads: Thread[]; onSave: () => void; onCancel: () => void;
+function TaskConversationEditor({ taskId, threads, followUp, onSave, onCancel }: {
+  taskId: string; threads: Thread[]; followUp?: boolean; onSave: () => void; onCancel: () => void;
 }) {
   const [threadId, setThreadId] = useState("");
+  const label = followUp ? "跟进对话" : "原对话";
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -340,28 +343,28 @@ function OriginalConversationEditor({ taskId, threads, onSave, onCancel }: {
     const fields = new FormData(event.currentTarget);
     const upstreamConversationId = threadId ? undefined : originalConversationId(String(fields.get("conversation") ?? "").trim());
     if (!threadId && !upstreamConversationId) {
-      setError("请粘贴 Mirror 或 ChatGPT 的原对话链接。");
+      setError(`请粘贴 Mirror 或 ChatGPT 的${label}链接。`);
       return;
     }
     setSaving(true);
     setError("");
     try {
-      await boardRequest(taskPath(taskId) + "/original-conversation",
+      await boardRequest(taskPath(taskId) + (followUp ? "/follow-up-conversations" : "/original-conversation"),
         change("PUT", threadId ? { threadId } : { upstreamConversationId }));
       onSave();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "原对话关联失败");
+      setError(failure instanceof Error ? failure.message : `${label}关联失败`);
     } finally {
       setSaving(false);
     }
   }
 
-  return <form className="pb-form pb-original-conversation" onSubmit={(event) => void save(event)} aria-label="关联任务的原对话">
+  return <form className="pb-form pb-original-conversation" onSubmit={(event) => void save(event)} aria-label={`关联任务的${label}`}>
     {threads.length > 0 && <label>项目对话<select value={threadId} onChange={(event) => setThreadId(event.target.value)}>
-      <option value="">粘贴原对话链接</option>
+      <option value="">粘贴{label}链接</option>
       {threads.map((thread) => <option key={thread.id} value={thread.id}>{thread.title}</option>)}
     </select></label>}
-    {!threadId && <label>原对话链接<input name="conversation" required maxLength={2048} autoComplete="off" spellCheck={false} /></label>}
+    {!threadId && <label>{label}链接<input name="conversation" required maxLength={2048} autoComplete="off" spellCheck={false} /></label>}
     {error && <p className="pb-error" role="alert">{error}</p>}
     <div className="pb-actions"><button type="submit" className="pb-primary" disabled={saving}>保存关联</button>
       <button type="button" onClick={onCancel} disabled={saving}>取消</button></div>
@@ -767,13 +770,16 @@ export default function ProjectBoard() {
   const today = new Date();
   const tasks = snapshot?.tasks ?? [];
   const linkedPlans = new Set(official.map(({ localTaskId }) => localTaskId));
+  const plansById = new Map(tasks.map((task) => [task.id, task]));
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
   const nativeTaskQueries = new Map(snapshot?.coordination?.taskQueries?.map((item) => [`${item.nodeId}/${item.taskId}`, item]));
   const lastFollow = new Map(follow?.tasks.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const rows: BoardRow[] = ([
     ...official.map((task) => ({ id: task.nodeId ? `${task.nodeId}/${task.taskId}` : task.taskId, projectId: task.projectId, title: task.title, state: officialState(task), threadId: task.threadId,
       dueDate: task.dueDate, progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
-      official: task, updatedAt: task.updatedAt, follow: lastFollow.get(`${task.projectId}/${task.nodeId}/${task.taskId}`) })),
+      official: task, updatedAt: task.updatedAt,
+      followUpThreadIds: task.localTaskId ? plansById.get(task.localTaskId)?.followUpThreadIds : undefined,
+      follow: lastFollow.get(`${task.projectId}/${task.nodeId}/${task.taskId}`) })),
     ...tasks.filter((task) => !linkedPlans.has(task.id)),
     ...[...unassigned].sort((a, b) => Number(a.status === "completed" || a.status === "cancelled") -
       Number(b.status === "completed" || b.status === "cancelled") ||
@@ -781,11 +787,13 @@ export default function ProjectBoard() {
       state: officialState(task), progress: task.totalSteps ? Math.floor(task.completedSteps * 100 / task.totalSteps) : null,
       unassigned: task })),
   ] satisfies BoardRow[]).map((row) => {
-    if (!row.projectId || !row.threadId || row.threadId === snapshot?.coordination?.threadId || row.state === "completed" || row.state === "cancelled") return row;
-    const lastMessage = projects.get(row.projectId)?.threads.find((item) => item.id === row.threadId)?.lastUserMessageAt;
-    if (!lastMessage || !row.updatedAt) return row;
-    const saidAt = new Date(lastMessage);
-    return { ...row, discussionPending: isToday(lastMessage, today) && saidAt.getTime() > Date.parse(row.updatedAt) };
+    if (!row.projectId || !row.updatedAt || row.state === "completed" || row.state === "cancelled") return row;
+    const threadIds = new Set([row.threadId, ...(row.followUpThreadIds ?? [])]);
+    threadIds.delete(snapshot?.coordination?.threadId);
+    const checkpointAt = Date.parse(row.updatedAt);
+    const discussionPending = projects.get(row.projectId)?.threads.some(({ id, lastUserMessageAt }) =>
+      threadIds.has(id) && lastUserMessageAt && isToday(lastUserMessageAt, today) && Date.parse(lastUserMessageAt) > checkpointAt);
+    return { ...row, discussionPending };
   });
   const scheduled = rows.filter((item) => item.projectId && inPeriod(item, period, today)).sort((a, b) => (a.dueDate ?? "9999").localeCompare(b.dueDate ?? "9999"));
   const undated = rows.filter((item) => item.projectId && !item.dueDate);
@@ -793,10 +801,11 @@ export default function ProjectBoard() {
   const hits = terms.length && snapshot ? matchingConversations(snapshot, recent, terms) : [];
   const matchingRows = terms.length ? rows.filter((row) => {
     const project = row.projectId ? projects.get(row.projectId) : undefined;
-    const thread = row.threadId ? project?.threads.find(({ id }) => id === row.threadId) : undefined;
+    const threadIds = new Set([row.threadId, ...(row.followUpThreadIds ?? [])]);
+    const conversations = project?.threads.filter(({ id }) => threadIds.has(id)).flatMap(({ id, title, upstreamConversationId }) =>
+      [id, title, upstreamConversationId]) ?? [];
     return textMatches(terms, row.title, row.id, row.official?.taskId, row.official?.stepTitle, row.official?.localTaskId,
-      row.unassigned?.stepTitle, row.unassigned?.nodeName, project?.name, project?.upstreamProjectId,
-      thread?.title, thread?.id, thread?.upstreamConversationId);
+      row.unassigned?.stepTitle, row.unassigned?.nodeName, project?.name, project?.upstreamProjectId, ...conversations);
   }) : rows;
   const matchingProjectIds = new Set([...matchingRows.map(({ projectId }) => projectId), ...hits.map(({ projectId }) => projectId)]);
   const projectOptions = snapshot?.projects.filter((item) =>
@@ -1000,6 +1009,7 @@ export default function ProjectBoard() {
               const freshness = evidence && taskFreshness(evidence);
               const localTaskId = task?.localTaskId ?? (!evidence ? row.id : undefined);
               const rowProject = row.projectId ? projects.get(row.projectId) : undefined;
+              const followUpThreads = rowProject?.threads.filter(({ id }) => row.followUpThreadIds?.includes(id)) ?? [];
               const receipt = row.follow;
               const nativeQuery = evidence ? nativeTaskQueries.get(`${task?.nodeId ?? incoming?.nodeId}/${evidence.taskId}`) : undefined;
               const receiptPath = receipt?.coordinationPath === undefined ? snapshot.coordination?.nativePath : receipt.coordinationPath;
@@ -1045,8 +1055,21 @@ export default function ProjectBoard() {
                     reload();
                   }} />}
                 {!row.threadId && localTaskId && rowProject && linkingTask === localTaskId &&
-                  <OriginalConversationEditor key={localTaskId} taskId={localTaskId} threads={rowProject.threads}
+                  <TaskConversationEditor key={localTaskId} taskId={localTaskId} threads={rowProject.threads}
                     onCancel={() => setLinkingTask(undefined)} onSave={() => { setLinkingTask(undefined); reload(); }} />}
+                {row.threadId && localTaskId && rowProject && <details className="pb-task-evidence">
+                  <summary>任务对话{followUpThreads.length > 0 && <small>{followUpThreads.length + 1} 条</small>}</summary>
+                  <ul className="pb-follow-up-conversations">
+                    {followUpThreads.map((thread) => <li key={thread.id}>
+                      <a href={existingThreadUrl(thread.id)}>{thread.title}</a>
+                    </li>)}
+                  </ul>
+                  {linkingTask === localTaskId
+                    ? <TaskConversationEditor key={localTaskId} taskId={localTaskId} followUp
+                        threads={rowProject.threads.filter(({ id }) => id !== row.threadId && !row.followUpThreadIds?.includes(id))}
+                        onCancel={() => setLinkingTask(undefined)} onSave={() => { setLinkingTask(undefined); reload(); }} />
+                    : <button type="button" onClick={() => setLinkingTask(localTaskId)}>关联跟进对话</button>}
+                </details>}
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {evidence?.stepTitle && <small className="pb-task-evidence">{evidence.stepTitle}</small>}
                 {freshness && <small className="pb-task-evidence">{freshness}</small>}

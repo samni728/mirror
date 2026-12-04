@@ -606,13 +606,30 @@ export function getWorkbenchBoard(accountId: string) {
       SELECT ${boardTaskFields} FROM workbench_board_tasks t JOIN workbench_projects p ON p.id = t.project_id
       WHERE p.account_id = ? ORDER BY t.updated_at DESC, t.id
     `).all(accountId) as unknown as BoardTask[];
+    const followUps = db.prepare(`
+      SELECT f.task_id AS taskId, f.thread_id AS threadId
+      FROM workbench_task_follow_up_threads f
+      JOIN workbench_board_tasks t ON t.id = f.task_id
+      JOIN workbench_projects p ON p.id = t.project_id
+      WHERE p.account_id = ? AND f.thread_id IS NOT t.thread_id
+      ORDER BY f.task_id, f.thread_id
+    `).all(accountId) as Array<{ taskId: string; threadId: string }>;
+    const threadsByTask = new Map<string, string[]>();
+    for (const { taskId, threadId } of followUps) {
+      const threads = threadsByTask.get(taskId) ?? [];
+      threads.push(threadId);
+      threadsByTask.set(taskId, threads);
+    }
     const relations = db.prepare(`
       SELECT ${boardRelationFields} FROM workbench_board_relations
       JOIN workbench_projects s ON s.id = source_id JOIN workbench_projects t ON t.id = target_id
       WHERE s.account_id = ? AND t.account_id = ? ORDER BY updated_at DESC, source_id, target_id
     `).all(accountId, accountId) as unknown as BoardRelation[];
     db.exec("COMMIT");
-    return { projects, tasks, relations };
+    return { projects, tasks: tasks.map((task): BoardTask & { followUpThreadIds?: string[] } => {
+      const followUpThreadIds = threadsByTask.get(task.id);
+      return followUpThreadIds ? { ...task, followUpThreadIds } : task;
+    }), relations };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -792,7 +809,7 @@ function attachConversationForTask(accountId: string, source: NativeTaskSource, 
 
 export function registerWorkbenchConversationTask(
   accountId: string, source: { threadId: string } | NativeTaskSource,
-  assignment: { title: string; dueDate: string | null } | { taskId: string },
+  assignment: { title: string; dueDate: string | null } | { taskId: string; followUp?: boolean },
 ): { task: BoardTask; created: boolean } {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -811,10 +828,26 @@ export function registerWorkbenchConversationTask(
     const { projectId } = thread.thread;
 
     if (original && original.projectId !== projectId) throw projectConflict("请选择该任务所属项目的对话。");
+    if (original && "taskId" in assignment && assignment.followUp) {
+      if (!original.threadId) throw projectConflict("请先关联任务的原对话。");
+      if (original.threadId !== threadId) {
+        db.prepare("INSERT OR IGNORE INTO workbench_task_follow_up_threads (task_id, thread_id) VALUES (?, ?)")
+          .run(original.id, threadId);
+      }
+      db.exec("COMMIT");
+      return { task: original, created: false };
+    }
     if (original?.threadId && original.threadId !== threadId) throw projectConflict("该任务已有原对话，请刷新后查看。");
-    const existing = original ?? db.prepare(`SELECT ${boardTaskFields} FROM workbench_board_tasks t
-      WHERE t.thread_id = ? AND t.project_id = ? ORDER BY t.updated_at DESC, t.id LIMIT 1`)
-      .get(threadId, projectId) as BoardTask | undefined;
+    const linked = original ? [] : db.prepare(`SELECT ${boardTaskFields} FROM workbench_board_tasks t
+      WHERE t.project_id = ? AND (t.thread_id = ? OR EXISTS (
+        SELECT 1 FROM workbench_task_follow_up_threads f WHERE f.task_id = t.id AND f.thread_id = ?
+      ))
+      ORDER BY (t.thread_id = ?) DESC, t.updated_at DESC, t.id LIMIT 2`)
+      .all(projectId, threadId, threadId, threadId) as unknown as BoardTask[];
+    if (linked.length > 1 && linked[0].threadId !== threadId) {
+      throw projectConflict("此对话关联了多条任务，请先选定要继续的任务。");
+    }
+    const existing = original ?? linked[0];
     const updatedAt = new Date().toISOString();
     const task: BoardTask = existing
       ? (original && !original.threadId ? { ...original, threadId, updatedAt } : existing)

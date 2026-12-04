@@ -117,7 +117,7 @@ export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: (
     const account = accountKey();
     const board = getWorkbenchBoard(account);
     const configured = followBinding?.accountId === account ? followBinding : undefined;
-    const taskThreads = new Set(board.tasks.map(({ threadId }) => threadId));
+    const taskThreads = new Set(board.tasks.flatMap(({ threadId, followUpThreadIds }) => [threadId, ...(followUpThreadIds ?? [])]));
     const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
     const links = board.projects.flatMap(({ name, upstreamProjectId, threads }) => {
       if (!upstreamProjectId || !nativeProjectId.test(upstreamProjectId) ||
@@ -174,19 +174,22 @@ export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: (
     return reply.code(result.created ? 201 : 200).send(result.task);
   });
 
-  app.put(`${prefix}/tasks/:id/original-conversation`, { bodyLimit: 4096 }, async (req, reply) => {
-    const { id } = idParam.parse(req.params);
-    const input = z.union([localThread, nativeConversation]).parse(req.body);
-    const account = accountKey();
-    const task = getWorkbenchBoardTask(account, id);
-    if (!task) return reply.code(404).send({ error: "Task not found" });
-    if ("threadId" in input) return registerWorkbenchConversationTask(account, input, { taskId: id }).task;
-    const project = getWorkbenchProject(account, task.projectId);
-    if (!project) return reply.code(404).send({ error: "Project not found" });
-    const source = await verifyConversationTaskSource(account, project, input.upstreamConversationId);
-    if (accountKey() !== account) throw projectConflict("当前 ChatGPT 账号已切换。");
-    return registerWorkbenchConversationTask(account, source, { taskId: id }).task;
-  });
+  for (const route of ["original-conversation", "follow-up-conversations"]) {
+    app.put(`${prefix}/tasks/:id/${route}`, { bodyLimit: 4096 }, async (req, reply) => {
+      const { id } = idParam.parse(req.params);
+      const input = z.union([localThread, nativeConversation]).parse(req.body);
+      const account = accountKey();
+      const task = getWorkbenchBoardTask(account, id);
+      if (!task) return reply.code(404).send({ error: "Task not found" });
+      const assignment = { taskId: id, followUp: route === "follow-up-conversations" };
+      if ("threadId" in input) return registerWorkbenchConversationTask(account, input, assignment).task;
+      const project = getWorkbenchProject(account, task.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      const source = await verifyConversationTaskSource(account, project, input.upstreamConversationId);
+      if (accountKey() !== account) throw projectConflict("当前 ChatGPT 账号已切换。");
+      return registerWorkbenchConversationTask(account, source, assignment).task;
+    });
+  }
 
   app.post(`${prefix}/projects/:id/tasks`, { bodyLimit: 4096 }, (req, reply) => {
     const { id } = idParam.parse(req.params);

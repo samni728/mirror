@@ -211,6 +211,22 @@ const migrations = [
         WHERE external_account_id IS NOT NULL;
     `);
   },
+  function workbenchTaskFollowUpThreads(db: DatabaseSync): void {
+    db.exec(`
+      CREATE TABLE workbench_task_follow_up_threads (
+        task_id TEXT NOT NULL REFERENCES workbench_board_tasks(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL REFERENCES workbench_threads(id) ON DELETE CASCADE,
+        PRIMARY KEY (task_id, thread_id)
+      );
+      CREATE INDEX workbench_follow_up_thread_idx ON workbench_task_follow_up_threads(thread_id);
+      CREATE TRIGGER workbench_detach_moved_follow_up_thread AFTER UPDATE OF project_id ON workbench_threads
+      WHEN NEW.project_id <> OLD.project_id
+      BEGIN
+        DELETE FROM workbench_task_follow_up_threads
+        WHERE thread_id = NEW.id AND task_id IN (SELECT id FROM workbench_board_tasks WHERE project_id <> NEW.project_id);
+      END;
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;

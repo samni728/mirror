@@ -37,6 +37,48 @@ test("shows today's chats and yesterday's unfinished threads in the brief time z
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 });
 
+test("opens the original and follow-up discussions from one official task as its checkpoint changes", async ({ page }) => {
+  const at = new Date().toISOString();
+  const project = { id: "release", name: "发布验收", threads: [
+    { id: "original", title: "原始验收对话" }, { id: "later", title: "继续验证对话" },
+  ] };
+  const plan = { id: "release-plan", projectId: project.id, title: "发布计划", state: "planned", progress: 0,
+    threadId: "original", updatedAt: at, dueDate: null };
+  let linked = false;
+  let completed = false;
+  await page.route("**/api/workbench/board**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname.endsWith("/follow-up-conversations")) {
+      expect(route.request().method()).toBe("PUT");
+      expect(route.request().postDataJSON()).toEqual({ threadId: "later" });
+      linked = true;
+      completed = true;
+      return route.fulfill({ json: plan });
+    }
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [{
+      projectId: project.id, taskId: "tsk_release", nodeId: "node_release", localTaskId: plan.id, threadId: "original",
+      title: "正式发布验收", status: completed ? "completed" : "active", phase: completed ? "closeout" : "execute",
+      completedSteps: completed ? 2 : 1, totalSteps: 2, review: completed ? "pass" : "not_started", updatedAt: at,
+      available: true, officialProjectVerified: true, enabled: false,
+    }] } });
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false } });
+    return route.fulfill({ json: { projects: [project], tasks: [linked ? { ...plan, followUpThreadIds: ["later"] } : plan], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  const task = page.locator(".pb-overview-task").filter({ hasText: "正式发布验收" });
+  await expect(task.getByText("50%")).toBeVisible();
+  await task.getByText("任务对话", { exact: true }).click();
+  await task.getByRole("button", { name: "关联跟进对话" }).click();
+  await task.getByLabel("项目对话").selectOption("later");
+  await task.getByRole("button", { name: "保存关联" }).click();
+  await expect(task.getByText("已完成")).toBeVisible();
+  await expect(task.getByRole("link", { name: "继续对话", exact: true })).toHaveAttribute("href", "/mirror/workbench?thread=original");
+  await expect(task.getByRole("link", { name: "继续验证对话" })).toHaveAttribute("href", "/mirror/workbench?thread=later");
+  await expect(task).toHaveCount(1);
+});
+
 test("shows conversations and chooses the project mode in the new conversation form", async ({ page }) => {
   const alpha = { id: "alpha", name: "Alpha", defaultThreadMode: "work", upstreamProjectId: null,
     threads: [{ id: "saved", title: "既有对话", mode: "work" }], repository: null, branch: "main", localCommit: null };

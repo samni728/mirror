@@ -187,10 +187,52 @@ test.describe("server / native workbench board", () => {
     assert.equal(board.projects[0].threads.length, 2);
     assert.equal(board.tasks.find((task) => task.id === originalTask.id).threadId, linked.threadId);
 
+    const followUp = `/board/tasks/${originalTask.id}/follow-up-conversations`;
+    const followUpId = "f197cabd-4156-499d-ab14-01722219622f";
+    nativeProject = "g-p-" + "8".repeat(32);
+    assert.equal((await request("PUT", followUp, { upstreamConversationId: followUpId })).statusCode, 409);
+    nativeProject = upstreamProjectId;
+    assert.equal((await request("PUT", followUp, { upstreamConversationId: followUpId })).statusCode, 200);
+    const reloaded = (await request("GET", "/board")).json();
+    const savedFollowUp = reloaded.projects[0].threads.find((item) => item.upstreamConversationId === followUpId);
+    assert.ok(savedFollowUp);
+    assert.deepEqual(reloaded.tasks.find((task) => task.id === originalTask.id), {
+      ...linked, followUpThreadIds: [savedFollowUp.id],
+    });
+
     useAccount("some-other-task-owner");
     const fetchCount = fetchConversation.mock.callCount();
     assert.equal((await request("PUT", target, source)).statusCode, 404);
     assert.equal(fetchConversation.mock.callCount(), fetchCount);
+  });
+
+  test("links follow-up conversations to one task without changing its original thread or checkpoint", async () => {
+    useAccount("cross-conversation-task-owner");
+    const project = await createProject("Release acceptance");
+    const other = await createProject("Unrelated project");
+    const [original, followUp, external] = await Promise.all([
+      createThread(project, "Original acceptance"), createThread(project, "Second review"),
+      createThread(other, "Outside this task"),
+    ]);
+    const task = (await request("POST", `/board/projects/${project.id}/tasks`, {
+      title: "Finish the same acceptance", threadId: original.id, state: "in_progress", progress: 50,
+    })).json();
+    const endpoint = `/board/tasks/${task.id}/follow-up-conversations`;
+    assert.equal((await request("PUT", endpoint, { threadId: external.id })).statusCode, 409);
+    for (const response of await Promise.all([
+      request("PUT", endpoint, { threadId: original.id }),
+      request("PUT", endpoint, { threadId: followUp.id }),
+      request("PUT", endpoint, { threadId: followUp.id }),
+    ])) assert.equal(response.statusCode, 200, response.body);
+
+    const intake = await request("POST", "/board/conversation-tasks", { title: task.title, source: { threadId: followUp.id } });
+    assert.equal(intake.statusCode, 200, intake.body);
+    assert.equal(intake.json().id, task.id);
+    const board = (await request("GET", "/board")).json();
+    assert.deepEqual(board.tasks, [{ ...task, followUpThreadIds: [followUp.id] }]);
+    useAccount("other-cross-conversation-owner");
+    assert.equal((await request("PUT", endpoint, { threadId: followUp.id })).statusCode, 404);
+    assert.deepEqual((await request("GET", "/board")).json().tasks, []);
   });
 
   test("starts a task from a local project Thread without creating another conversation", async () => {

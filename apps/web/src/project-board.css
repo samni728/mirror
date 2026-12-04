@@ -166,3 +166,8 @@
 @media (max-width: 600px) {
   .pb-activity-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.pb-task-evidence summary > small { display: inline; margin-inline-start: .65em; }
+.pb-task-list .pb-follow-up-conversations { margin-block: 0 8px; padding-inline-start: 18px; }
+.pb-task-list .pb-follow-up-conversations:empty { display: none; }
+.pb-task-list .pb-follow-up-conversations li { display: list-item; padding-block: 3px; border: 0; }
