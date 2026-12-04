@@ -3,7 +3,8 @@ const sidebarToggleSelector = 'button:is([data-testid="open-sidebar-button"],[ti
 
 export const nativeProjectBoardCss = `
 #mirror-project-rail-entry{appearance:none;display:grid;place-items:center;flex:none;width:32px;height:32px;min-height:32px;margin:2px auto;padding:0;border:0;border-radius:9px;background:transparent;color:var(--text-primary,#272727);cursor:pointer}
-#mirror-project-rail-entry[data-mirror-compact-entry]{width:44px;height:44px;min-height:44px;margin:0 2px}
+#mirror-project-rail-entry[data-mirror-compact-entry]{width:44px;height:44px;min-height:44px;margin:0 2px;pointer-events:auto}
+#mirror-project-rail-entry[data-mirror-compact-inset]{margin-inline-start:48px}
 #mirror-project-rail-entry:hover,#mirror-project-rail-entry[aria-expanded=true]{background:var(--surface-hover,rgba(127,127,127,.16))}
 #mirror-project-rail-entry:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 .mirror-project-rail-icon{display:grid;grid-template-columns:repeat(2,6px);grid-template-rows:repeat(2,6px);gap:2px;width:18px;height:18px;padding:1px;align-content:center;justify-content:center}
@@ -81,9 +82,10 @@ export const nativeProjectBoardJs = String.raw`
     const rail = Array.from(document.querySelectorAll(railSelector + ',#stage-sidebar-tiny-bar nav'))
       .find((node) => node.getBoundingClientRect().width > 0);
     const compactHeader = rail ? null : document.querySelector(titlebarSelector);
+    const toggle = compactHeader?.querySelector(sidebarToggleSelector);
     entry.toggleAttribute('data-mirror-compact-entry', Boolean(compactHeader));
+    entry.toggleAttribute('data-mirror-compact-inset', Boolean(compactHeader && !toggle));
     if (compactHeader) {
-      const toggle = compactHeader.querySelector(sidebarToggleSelector);
       const target = toggle?.parentElement ?? compactHeader;
       if (entry.parentElement !== target) {
         if (toggle) toggle.after(entry);

@@ -102,9 +102,10 @@ test.describe("browser / native ChatGPT project board", () => {
         <aside style="display:none"><div id="app-shell-sidebar">
           <nav data-app-navigation-rail><div data-appearance><button data-sidebar-destination="home">Home</button></div></nav>
         </div></aside>
+        <button aria-label="Show sidebar" style="position:fixed;z-index:31;left:8px;top:8px;width:36px;height:36px">Menu</button>
         <main data-app-shell-main-surface>
-          <header data-app-shell-titlebar style="display:flex;height:52px;align-items:center">
-            <button title="Show sidebar">Menu</button><div><button>Chat</button><button>Work</button></div>
+          <header data-app-shell-titlebar style="display:flex;height:52px;align-items:center;pointer-events:none">
+            <div><button>Chat</button><button>Work</button></div>
           </header>
           <div data-app-shell-main-content-layout style="height:650px">
             <textarea aria-label="ChatGPT 输入">原有对话草稿</textarea>
@@ -119,11 +120,15 @@ test.describe("browser / native ChatGPT project board", () => {
     const header = page.locator("[data-app-shell-titlebar]");
     const entry = header.getByRole("button", { name: "项目进度", exact: true });
     await expect(entry).toBeVisible();
+    const menu = page.getByRole("button", { name: "Show sidebar" });
+    const menuBox = await menu.boundingBox();
+    const entryBox = await entry.boundingBox();
+    expect(entryBox!.x).toBeGreaterThanOrEqual(menuBox!.x + menuBox!.width);
     await entry.click();
     const frame = page.frameLocator('iframe[title="项目进度"]');
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
     await expect(header.getByRole("button", { name: "Work" })).toBeHidden();
-    await expect(header.getByRole("button", { name: "Menu" })).toBeVisible();
+    await expect(menu).toBeVisible();
     await expect(page).toHaveURL(/\/h200-native-mobile$/);
     await entry.click();
     await expect(frame.getByRole("heading", { name: "项目总览" })).toBeHidden();
