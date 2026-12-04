@@ -43,6 +43,8 @@ The conversion API exposes LoaF, PngSpeak, gptgif, and gptgif v4 under `/api/con
 
 In the proxied ChatGPT page, open **项目进度** immediately below the native Plugins icon in the far-left rail. The project overview occupies the original center pane, with project progress, its conversations, and the task agenda. Choose a native destination in the left navigation to leave the overview. Select **项目进度** again from a Workbench conversation to open the overview. An existing conversation opens its saved Thread. **新建对话** opens the conversation form, where you can choose a mode. The database records a task-to-Thread link in the same transaction as creation. `/mirror/project-board` also supports bookmarked project links.
 
+On a phone, **项目进度** appears beside the sidebar button in the top bar. Tap the same icon again to close the overview and return to the chat.
+
 The project's **本地 Agent 档案** and its notes are stored in Mirror's SQLite database. The existing project prompt and memory settings remain explicit per-turn inputs. Local Agent fields and documents do not enter the outbound chat context.
 
 The project form stores a default conversation mode for future Threads. Existing projects default to Chat after migration. Work uses Mirror's task-oriented Thread view with the existing ChatGPT Web chat transport. This setting does not activate the separate native ChatGPT Work protocol.

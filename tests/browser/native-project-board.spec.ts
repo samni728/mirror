@@ -94,4 +94,40 @@ test.describe("browser / native ChatGPT project board", () => {
     await expect(nativeModes.getByRole("button", { name: "Work" })).toBeVisible();
     await expect(page.getByLabel("ChatGPT 输入")).toHaveValue("保留这条草稿");
   });
+
+  test("opens and closes the same board from the compact ChatGPT header", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 740 });
+    await page.route("**/h200-native-mobile", (route) => route.fulfill({ contentType: "text/html", body: `
+      <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><body style="margin:0">
+        <aside style="display:none"><div id="app-shell-sidebar">
+          <nav data-app-navigation-rail><div data-appearance><button data-sidebar-destination="home">Home</button></div></nav>
+        </div></aside>
+        <main data-app-shell-main-surface>
+          <header data-app-shell-titlebar style="display:flex;height:52px;align-items:center">
+            <button title="Show sidebar">Menu</button><div><button>Chat</button><button>Work</button></div>
+          </header>
+          <div data-app-shell-main-content-layout style="height:650px">
+            <textarea aria-label="ChatGPT 输入">原有对话草稿</textarea>
+          </div>
+        </main>
+      </body></html>` }));
+    await page.route("**/api/workbench/board", (route) => route.fulfill({ json: { projects: [], tasks: [], relations: [] } }));
+    await page.goto("/h200-native-mobile");
+    await page.addStyleTag({ content: injectionCss });
+    await page.addScriptTag({ content: injectionJs });
+
+    const header = page.locator("[data-app-shell-titlebar]");
+    const entry = header.getByRole("button", { name: "项目进度", exact: true });
+    await expect(entry).toBeVisible();
+    await entry.click();
+    const frame = page.frameLocator('iframe[title="项目进度"]');
+    await expect(frame.getByRole("heading", { name: "项目总览" })).toBeVisible();
+    await expect(header.getByRole("button", { name: "Work" })).toBeHidden();
+    await expect(header.getByRole("button", { name: "Menu" })).toBeVisible();
+    await expect(page).toHaveURL(/\/h200-native-mobile$/);
+    await entry.click();
+    await expect(frame.getByRole("heading", { name: "项目总览" })).toBeHidden();
+    await expect(header.getByRole("button", { name: "Work" })).toBeVisible();
+    await expect(page.getByLabel("ChatGPT 输入")).toHaveValue("原有对话草稿");
+  });
 });

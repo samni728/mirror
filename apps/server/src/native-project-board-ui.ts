@@ -1,11 +1,17 @@
+const titlebarSelector = '[data-app-shell-titlebar],[data-app-shell-main-titlebar]';
+const sidebarToggleSelector = 'button:is([data-testid="open-sidebar-button"],[title="Show sidebar"],[title="Hide sidebar"],[aria-label="Show sidebar"],[aria-label="Hide sidebar"],[aria-label="打开侧边栏"],[aria-label="关闭侧边栏"])';
+
 export const nativeProjectBoardCss = `
 #mirror-project-rail-entry{appearance:none;display:grid;place-items:center;flex:none;width:32px;height:32px;min-height:32px;margin:2px auto;padding:0;border:0;border-radius:9px;background:transparent;color:var(--text-primary,#272727);cursor:pointer}
+#mirror-project-rail-entry[data-mirror-compact-entry]{width:44px;height:44px;min-height:44px;margin:0 2px}
 #mirror-project-rail-entry:hover,#mirror-project-rail-entry[aria-expanded=true]{background:var(--surface-hover,rgba(127,127,127,.16))}
 #mirror-project-rail-entry:focus-visible{outline:2px solid currentColor;outline-offset:2px}
 .mirror-project-rail-icon{display:grid;grid-template-columns:repeat(2,6px);grid-template-rows:repeat(2,6px);gap:2px;width:18px;height:18px;padding:1px;align-content:center;justify-content:center}
 .mirror-project-rail-icon i{display:block;border:1.3px solid currentColor;border-radius:1.5px}
 .mirror-project-rail-icon i:last-child{background:currentColor}
-[data-mirror-project-board-open] :is([data-app-shell-titlebar],[data-app-shell-main-titlebar]){display:none!important}
+[data-mirror-project-board-open]:not([data-mirror-compact-board]) :is(${titlebarSelector}){display:none!important}
+[data-mirror-project-board-open][data-mirror-compact-board] :is(${titlebarSelector}){visibility:hidden}
+[data-mirror-project-board-open][data-mirror-compact-board] :is(${titlebarSelector}) :is(#mirror-project-rail-entry,${sidebarToggleSelector}){visibility:visible}
 #mirror-native-board{position:fixed;z-index:45;min-width:0;min-height:0;background:var(--main-surface-primary,#fafafa);color:var(--text-primary,#222)}
 #mirror-native-board[hidden]{display:none!important}
 #mirror-native-board iframe{border:0;width:100%;height:100%;min-height:0;background:transparent;display:block}
@@ -16,6 +22,8 @@ export const nativeProjectBoardJs = String.raw`
   if (window.__mirrorNativeProjectBoard) return;
   window.__mirrorNativeProjectBoard = true;
   const railSelector = '#app-shell-sidebar nav[data-app-navigation-rail] > div[data-appearance]';
+  const titlebarSelector = '${titlebarSelector}';
+  const sidebarToggleSelector = '${sidebarToggleSelector}';
   const mainSelector = 'main[data-app-shell-main-surface]';
   const overviewPath = '/mirror/project-board?embedded=1';
   const entry = document.createElement('button');
@@ -63,14 +71,25 @@ export const nativeProjectBoardJs = String.raw`
   function releaseCenter() {
     clearSuppressed();
     main?.removeAttribute('data-mirror-project-board-open');
+    main?.removeAttribute('data-mirror-compact-board');
     centerSize.disconnect();
     main = null;
     center = null;
   }
 
   function render() {
-    const rail = document.querySelector(railSelector) ?? document.querySelector('#stage-sidebar-tiny-bar nav');
-    if (rail && entry.parentElement !== rail) {
+    const rail = Array.from(document.querySelectorAll(railSelector + ',#stage-sidebar-tiny-bar nav'))
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const compactHeader = rail ? null : document.querySelector(titlebarSelector);
+    entry.toggleAttribute('data-mirror-compact-entry', Boolean(compactHeader));
+    if (compactHeader) {
+      const toggle = compactHeader.querySelector(sidebarToggleSelector);
+      const target = toggle?.parentElement ?? compactHeader;
+      if (entry.parentElement !== target) {
+        if (toggle) toggle.after(entry);
+        else compactHeader.prepend(entry);
+      }
+    } else if (rail && entry.parentElement !== rail) {
       const apps = Array.from(rail.querySelectorAll(':scope > [data-sidebar-destination]')).find((node) =>
         /^(builtin:customize|plugins?|apps?)$/i.test(node.getAttribute('data-sidebar-destination') || '') ||
         /^(plugins?|apps?|应用|插件)$/i.test(node.getAttribute('aria-label') || ''));
@@ -92,16 +111,20 @@ export const nativeProjectBoardJs = String.raw`
       main.setAttribute('data-mirror-project-board-open', '');
       centerSize.observe(center);
     }
+    main.toggleAttribute('data-mirror-compact-board', Boolean(compactHeader));
     // Moving an iframe to a replacement ChatGPT surface reloads its document.
     // Keep the frame attached to the stable page and follow the native surface.
     if (!panel) {
       panel = makePanel();
       document.body.append(panel);
     }
-    const { left, top, width, height } = center.getBoundingClientRect();
+    const { left, top: surfaceTop, width, bottom } = center.getBoundingClientRect();
+    const top = compactHeader ? Math.max(surfaceTop, compactHeader.getBoundingClientRect().bottom) : surfaceTop;
+    const height = Math.max(0, bottom - top);
     Object.assign(panel.style, { left: left + 'px', top: top + 'px', width: width + 'px', height: height + 'px' });
     panel.hidden = width === 0 || height === 0;
     for (const sibling of center.children) {
+      if (compactHeader && sibling.contains(compactHeader)) continue;
       if (suppressed.has(sibling)) continue;
       suppressed.set(sibling, { inert: sibling.hasAttribute('inert'), aria: sibling.getAttribute('aria-hidden') });
       sibling.setAttribute('inert', '');
@@ -132,6 +155,10 @@ export const nativeProjectBoardJs = String.raw`
   }
 
   entry.addEventListener('click', () => {
+    if (open && entry.hasAttribute('data-mirror-compact-entry')) {
+      closeBoard(true);
+      return;
+    }
     if (open && frame?.contentDocument && frame.contentDocument.location.pathname !== '/mirror/project-board') {
       frame.src = overviewPath;
     }
