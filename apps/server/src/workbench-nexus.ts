@@ -14,9 +14,29 @@ const contextResult = z.object({
 });
 
 export type NexusTaskAuthorization = "device_access" | "connection";
+export const nexusWatchdogState = z.enum(["running", "stalled", "blocked", "completed", "idle", "unknown"]);
+const watchdogEnvelope = z.object({
+  node_id: z.string(),
+  observed_at: z.string().datetime(),
+  coverage: z.enum(["read", "offline"]),
+  tasks: z.array(z.object({
+    task_id: z.string().regex(/^tsk_[a-f0-9]{16}$/),
+    task_updated_at: z.string().datetime(),
+    state: nexusWatchdogState,
+    reason: z.string().max(600),
+  })).max(100),
+}).refine(({ coverage, tasks }) => coverage !== "offline" || tasks.length === 0);
+type WatchdogEnvelope = z.infer<typeof watchdogEnvelope>;
+
+function readWatchdogEnvelope(result: Record<string, unknown>, nodeId: string) {
+  const parsed = watchdogEnvelope.safeParse(object(result._meta)["nexusdock/watchdog"]);
+  if (parsed.success && parsed.data.node_id === nodeId) return parsed.data;
+}
 
 export class NexusDockStatusError extends Error {
-  constructor(message: string, readonly authorization?: NexusTaskAuthorization) { super(message); }
+  constructor(message: string, readonly authorization?: NexusTaskAuthorization, readonly offlineNodeId?: string) {
+    super(message);
+  }
 }
 
 export interface NexusConnection {
@@ -197,7 +217,12 @@ async function withNexusToolSession<T>(config: NexusConnection, duration: number
       const { result } = await request(nextId++, "tools/call", call);
       if (result.isError) {
         const firstContent = Array.isArray(result.content) ? object(result.content[0]) : {};
-        throw requestError(result.structuredContent, firstContent.text);
+        const error = requestError(result.structuredContent, firstContent.text);
+        if (!error.authorization && call.name === "task_manage" &&
+            readWatchdogEnvelope(result, call.arguments.node_id)?.coverage === "offline") {
+          throw new NexusDockStatusError("NexusDock 确认设备离线", undefined, call.arguments.node_id);
+        }
+        throw error;
       }
       return result;
     });
@@ -213,28 +238,37 @@ function callNexusTool(config: NexusConnection, call: NexusTool, signal?: AbortS
     (invoke) => invoke(call), signal);
 }
 
-export type NexusInventoryPages = { pages: unknown[]; limited: boolean; authorization?: NexusTaskAuthorization };
+export type NexusInventoryPages = {
+  pages: unknown[]; limited: boolean; authorization?: NexusTaskAuthorization;
+  offline?: boolean; watchdog?: WatchdogEnvelope[];
+};
 
 export function readNexusTaskInventories(config: NexusConnection, nodes: string[], signal?: AbortSignal) {
   return withNexusToolSession(config, 120_000, async (invoke) => {
     const results = new Map<string, NexusInventoryPages>();
     async function readNode(node_id: string) {
-      const list = async (status?: "active" | "blocked") => (await invoke({ name: "task_manage", arguments: {
+      const list = (status?: "active" | "blocked") => invoke({ name: "task_manage", arguments: {
         action: "list", node_id, limit: 100, ...(status && { status }),
-      } })).structuredContent;
-      let recent: unknown;
+      } });
+      let recent: Awaited<ReturnType<typeof list>>;
       try { recent = await list(); }
       catch (error) {
-        results.set(node_id, { pages: [], limited: false, authorization: error instanceof NexusDockStatusError ? error.authorization : undefined });
+        const failure = error instanceof NexusDockStatusError ? error : undefined;
+        results.set(node_id, { pages: [], limited: false, authorization: failure?.authorization,
+          offline: failure?.offlineNodeId === node_id });
         return;
       }
-      const limited = object(recent).count === 100;
-      const pages = [recent];
+      const limited = object(recent.structuredContent).count === 100;
+      const replies = [recent];
       if (limited) {
         const active = await Promise.allSettled([list("active"), list("blocked")]);
-        pages.push(...active.flatMap((page) => page.status === "fulfilled" ? [page.value] : []));
+        replies.push(...active.flatMap((page) => page.status === "fulfilled" ? [page.value] : []));
       }
-      results.set(node_id, { pages, limited });
+      const watchdog = replies.flatMap((reply) => {
+        const envelope = readWatchdogEnvelope(reply, node_id);
+        return envelope?.coverage === "read" ? [envelope] : [];
+      });
+      results.set(node_id, { pages: replies.map((reply) => reply.structuredContent), limited, watchdog });
     }
     for (let index = 0; index < nodes.length && !signal?.aborted; index += 4) {
       await Promise.allSettled(nodes.slice(index, index + 4).map(readNode));

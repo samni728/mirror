@@ -5,6 +5,8 @@ import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLink
 import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, projectCoreFollowSelection, readCoreBoardFollow,
   readLiveBoardTasks, sourceVersion } from "./workbench-nexus-task-sync.js";
 
+import { nexusWatchdogState } from "./workbench-nexus.js";
+
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
 export const inventoryTaskSummary = z.object({
@@ -19,6 +21,7 @@ export const inventoryTaskSummary = z.object({
   requiresApproval: z.boolean().optional(),
   phase: z.string().regex(/^[a-z_]{1,30}$/).optional(),
   stepTitle: z.string().min(1).max(200).optional(),
+  watchdog: z.object({ state: nexusWatchdogState, reason: z.string().max(600), observedAt: z.string().datetime() }).optional(),
 });
 const validProgress = ({ completedSteps, totalSteps }: { completedSteps: number; totalSteps: number }) => completedSteps <= totalSteps;
 function projectSnapshotPhase<T extends Omit<z.infer<typeof inventoryTaskSummary>, "id">>(task: T): T {
@@ -134,7 +137,11 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
     const threads = allowed.get(task.projectId);
     const threadId = [task.threadId, linked?.threadId].find((id) => id && threads?.has(id)) ?? null;
     const connectionAuthorization = authorization.get(projectEvidenceKey(task));
-    return { ...task, threadId, localTaskId: linked?.id ?? null, dueDate: linked?.dueDate ?? null,
+    const observation = candidates.get(evidenceKey(task));
+    const watchdog = task.updatedAt && observation?.updatedAt &&
+      sourceVersion(task.updatedAt) === sourceVersion(observation.updatedAt) && task.status === observation.status
+      ? observation.watchdog : undefined;
+    return { ...task, ...(watchdog && { watchdog }), threadId, localTaskId: linked?.id ?? null, dueDate: linked?.dueDate ?? null,
       ...(connectionAuthorization ? { connectionAuthorization } : {}) };
   });
   const unassigned = [...candidates.values()].filter((task) => !alreadyProjected(task) && !linked.has(evidenceKey(task)));

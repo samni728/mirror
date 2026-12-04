@@ -68,6 +68,51 @@ test.describe("server / NexusDock inventory reconciliation", () => {
     }
   });
 
+  test("preserves offline evidence and applies only matching Watchdog checkpoint metadata", async () => {
+    const accountId = "watchdog-evidence-workspace";
+    const nodes = [{ nodeId: "node_online", name: "Online" }, { nodeId: "node_offline", name: "Offline" }];
+    const updatedAt = "2026-12-04T11:45:00Z";
+    const observedAt = "2026-12-04T12:00:00Z";
+    const taskId = "tsk_1234567890abcdef";
+    const otherId = "tsk_2345678901abcdef";
+    const config = { accountId, url: "https://fixture.nexus.example/mcp", token: "fixture-token", nodes };
+    writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(evidencePath, "[]", { mode: 0o600 });
+
+    const original = globalThis.fetch;
+    globalThis.fetch = async (_url, request) => {
+      const { id, method, params } = JSON.parse(request.body);
+      if (method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id,
+        result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } });
+      const node = params.arguments.node_id;
+      const task = { title: "An active task", status: "active", phase: "execute", review_status: "not_started",
+        updated_at: updatedAt, completed_step_count: 1, step_count: 2 };
+      const result = node === nodes[0].nodeId
+        ? { structuredContent: { action: "list", count: 2, tasks: [{ id: taskId, ...task }, { id: otherId, ...task }] },
+          _meta: { "nexusdock/watchdog": { node_id: node, observed_at: observedAt, coverage: "read", tasks: [
+            { task_id: taskId, task_updated_at: updatedAt, state: "stalled", reason: "No progress since last checkpoint" },
+            { task_id: otherId, task_updated_at: "2026-12-04T11:40:00Z", state: "stalled", reason: "Outdated observation" },
+          ] } } }
+        : { isError: true, structuredContent: {}, _meta: { "nexusdock/watchdog": {
+          node_id: node, observed_at: observedAt, coverage: "offline", tasks: [],
+        } } };
+      return Response.json({ jsonrpc: "2.0", id, result });
+    };
+    try {
+      assert.equal(await refreshBoardInventory(() => accountId), true);
+      const saved = JSON.parse(readFileSync(evidencePath, "utf8"))[0].sources;
+      assert.equal(saved[0].tasks.find(({ id }) => id === taskId).watchdog.state, "stalled");
+      assert.equal(saved[0].tasks.find(({ id }) => id === otherId).watchdog, undefined);
+      assert.equal(saved[1].state, "offline");
+      const board = await readBoardTaskEvidence(accountId, [], []);
+      assert.equal(board.unassigned.find((task) => task.taskId === taskId).status, "active");
+      assert.equal(board.unassigned.find((task) => task.taskId === taskId).watchdog.observedAt, observedAt);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   test("checks active and blocked tasks when the recent list is capped", async () => {
     const calls = [];
     const original = globalThis.fetch;

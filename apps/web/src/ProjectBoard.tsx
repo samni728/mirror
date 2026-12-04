@@ -27,7 +27,8 @@ type RemoteStatus = { state: string; remoteCommit?: string; localCommit?: string
 type OfficialSummary = { taskId: string; title: string;
   status: "active" | "completed" | "blocked" | "cancelled" | "unknown"; phase?: string; stepTitle?: string;
   completedSteps: number; totalSteps: number;
-  review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean; };
+  review: string; observedAt?: string; updatedAt?: string; requiresApproval?: boolean;
+  watchdog?: { state: string; reason: string; observedAt: string } };
 type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; threadId?: string | null;
   localTaskId?: string | null; dueDate?: string | null; stepId?: string | null; stepStatus?: string | null;
   connectionAuthorization?: "device_access" | "connection";
@@ -772,6 +773,7 @@ export default function ProjectBoard() {
   const linkedPlans = new Set(official.map(({ localTaskId }) => localTaskId));
   const plansById = new Map(tasks.map((task) => [task.id, task]));
   const projects = new Map(snapshot?.projects.map((item) => [item.id, item]));
+  const inventoryByNode = new Map(inventorySources.map((source) => [source.nodeId, source]));
   const nativeTaskQueries = new Map(snapshot?.coordination?.taskQueries?.map((item) => [`${item.nodeId}/${item.taskId}`, item]));
   const lastFollow = new Map(follow?.tasks.map((task) => [`${task.projectId}/${task.nodeId}/${task.taskId}`, task]));
   const rows: BoardRow[] = ([
@@ -1007,6 +1009,8 @@ export default function ProjectBoard() {
               const incoming = row.unassigned;
               const evidence = task ?? incoming;
               const freshness = evidence && taskFreshness(evidence);
+              const sourceNode = task?.nodeId ?? incoming?.nodeId;
+              const source = sourceNode ? inventoryByNode.get(sourceNode) : undefined;
               const localTaskId = task?.localTaskId ?? (!evidence ? row.id : undefined);
               const rowProject = row.projectId ? projects.get(row.projectId) : undefined;
               const followUpThreads = rowProject?.threads.filter(({ id }) => row.followUpThreadIds?.includes(id)) ?? [];
@@ -1072,6 +1076,13 @@ export default function ProjectBoard() {
                 </details>}
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {evidence?.stepTitle && <small className="pb-task-evidence">{evidence.stepTitle}</small>}
+                {source?.state === "offline" && <small className="pb-task-evidence">NexusDock 监控 · 设备离线</small>}
+                {evidence?.status === "active" && evidence.watchdog?.state === "stalled" && source?.state === "read" &&
+                  <details className="pb-task-evidence">
+                    <summary>NexusDock 监控 · 疑似停滞</summary>
+                    <small>{evidence.watchdog.reason}</small>
+                    <small>监控时间 · {new Date(evidence.watchdog.observedAt).toLocaleString()}</small>
+                  </details>}
                 {freshness && <small className="pb-task-evidence">{freshness}</small>}
                 {evidence?.observedAt && !task?.available && <small className="pb-task-evidence">上次核实 · {new Date(evidence.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&

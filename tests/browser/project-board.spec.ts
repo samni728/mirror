@@ -79,6 +79,40 @@ test("opens the original and follow-up discussions from one official task as its
   await expect(task).toHaveCount(1);
 });
 
+test("shows scoped Watchdog observations beside official progress", async ({ page }) => {
+  const observedAt = new Date().toISOString();
+  const base = { status: "active", phase: "execute", completedSteps: 1, totalSteps: 2,
+    review: "not_started", observedAt, updatedAt: observedAt };
+  await page.route("**/api/workbench/board**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/official")) return route.fulfill({ json: {
+      tasks: [], inventorySources: [
+        { nodeId: "node_online", name: "Online", state: "read", observedAt, limitReached: false },
+        { nodeId: "node_offline", name: "Offline", state: "offline", observedAt, limitReached: false },
+      ],
+      unassigned: [
+        { ...base, nodeId: "node_online", nodeName: "Online", taskId: "tsk_online", title: "等待运行进展",
+          watchdog: { state: "stalled", reason: "当前执行步骤超过检查点更新时间阈值", observedAt } },
+        { ...base, nodeId: "node_offline", nodeName: "Offline", taskId: "tsk_offline", title: "另一台设备上的任务",
+          watchdog: { state: "stalled", reason: "上轮监控记录", observedAt } },
+      ],
+    } });
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (pathname.endsWith("/recent-conversations")) return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false } });
+    return route.fulfill({ json: { projects: [], tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  const active = page.locator(".pb-overview-task").filter({ hasText: "等待运行进展" });
+  await expect(active.getByText("50%")).toBeVisible();
+  await active.getByText("NexusDock 监控 · 疑似停滞", { exact: true }).click();
+  await expect(active.getByText("当前执行步骤超过检查点更新时间阈值")).toBeVisible();
+  const offline = page.locator(".pb-overview-task").filter({ hasText: "另一台设备上的任务" });
+  await expect(offline.getByText("NexusDock 监控 · 设备离线")).toBeVisible();
+  await expect(offline.getByText("疑似停滞", { exact: false })).toHaveCount(0);
+  await expect(offline.getByText("50%")).toBeVisible();
+});
+
 test("shows conversations and chooses the project mode in the new conversation form", async ({ page }) => {
   const alpha = { id: "alpha", name: "Alpha", defaultThreadMode: "work", upstreamProjectId: null,
     threads: [{ id: "saved", title: "既有对话", mode: "work" }], repository: null, branch: "main", localCommit: null };

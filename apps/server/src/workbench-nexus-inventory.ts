@@ -43,6 +43,10 @@ function collectSource(node: z.infer<typeof inventoryNode>, prior: BoardInventor
   response: NexusInventoryPages | undefined,
   observedAt: string): BoardInventorySource {
   const latest = new Map(prior?.tasks.map((task) => [task.id, task]));
+  const taskWatchdog = new Map(response?.watchdog?.flatMap(({ observed_at, tasks }) => tasks.map((task) => [
+    `${task.task_id}/${sourceVersion(task.task_updated_at)}`,
+    { state: task.state, reason: task.reason, observedAt: observed_at },
+  ] as const)));
   let read = false;
   for (const value of response?.pages ?? []) {
     const page = wirePage.safeParse(value);
@@ -52,16 +56,17 @@ function collectSource(node: z.infer<typeof inventoryNode>, prior: BoardInventor
     for (const row of page.data.tasks) {
       const previous = latest.get(row.id)?.updatedAt;
       if (previous && sourceVersion(previous) > sourceVersion(row.updated_at)) continue;
+      const watchdog = taskWatchdog.get(`${row.id}/${sourceVersion(row.updated_at)}`);
       latest.set(row.id, { id: row.id, title: row.title, status: row.status, phase: row.phase ?? undefined,
         updatedAt: row.updated_at, observedAt, completedSteps: row.completed_step_count, totalSteps: row.step_count,
         review: row.review_status, stepTitle: row.current_step?.title,
-        requiresApproval: Boolean(row.approval_required || row.current_step?.approval_required) });
+        requiresApproval: Boolean(row.approval_required || row.current_step?.approval_required), watchdog });
     }
   }
   const tasks = [...latest.values()];
   const priority = (task: typeof tasks[number]) => task.status === "active" || task.status === "blocked" ? 1 : 0;
   tasks.sort((left, right) => priority(right) - priority(left) || Date.parse(right.observedAt) - Date.parse(left.observedAt));
-  return { ...node, observedAt, state: read ? "read" : "unavailable", authorization: response?.authorization,
+  return { ...node, observedAt, state: read ? "read" : response?.offline ? "offline" : "unavailable", authorization: response?.authorization,
     limitReached: Boolean(response?.limited || (!read && prior?.limitReached) || tasks.length > 300),
     tasks: tasks.slice(0, 300) };
 }
