@@ -449,6 +449,7 @@ test.describe("server / workbench scheduled continuation", () => {
     const oauthFile = path.join(dir, "core-selection-oauth.json");
     process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = configFile;
     const observedAt = new Date().toISOString();
+    const stalledVersion = new Date(Date.now() - 30 * 60_000).toISOString();
     const targets = ["official-first", "official-second"].map((nexusProject, index) => ({
       projectId: store.createWorkbenchProject(account, { name: nexusProject, model: "model-a", folder: "", memory: "", instructions: "" }).id,
       nexusProject, nodeId: `node_partition_${index}`, taskId: `tsk_1234567890abcde${index}`,
@@ -456,11 +457,15 @@ test.describe("server / workbench scheduled continuation", () => {
     const scope = ({ projectId, nexusProject, nodeId, taskId }) => ({
       projectId, nexusProject, nodeId, taskId, endpointFingerprint: store.fingerprintValue([endpoint, oauthFile]),
     });
-    for (const target of targets) {
+    let taskVersion = stalledVersion;
+    function seedTask(target) {
+      const working = target === targets[0];
+      const updatedAt = working ? taskVersion : observedAt;
       store.storeLiveNexusTask(account, scope(target), { title: target.nexusProject, status: "active", phase: "execute",
-        stepId: "next", stepStatus: "pending", checkpointVersion: observedAt, checkpointAt: observedAt, officialProjectVerified: true,
-        completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started", observedAt, updatedAt: observedAt }, observedAt);
+        stepId: "next", stepStatus: working ? "in_progress" : "pending", checkpointVersion: updatedAt, checkpointAt: updatedAt, officialProjectVerified: true,
+        completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started", observedAt, updatedAt }, updatedAt);
     }
+    targets.forEach(seedTask);
     store.setLiveNexusTaskFollow(account, scope(targets[0]), true);
     writeFileSync(oauthFile, JSON.stringify({ accountId: account, url: endpoint, clientId: "operator-client",
       accessToken: token, refreshToken: "operator-refresh", expiresAt: Date.now() + 3_600_000 }), { mode: 0o600 });
@@ -483,20 +488,24 @@ test.describe("server / workbench scheduled continuation", () => {
       if (request.params.name === "task_manage") {
         const target = targets.find(({ nodeId, taskId }) => nodeId === args.node_id && taskId === args.task_id);
         assert.ok(target);
+        const working = target === targets[0];
+        const updatedAt = working ? taskVersion : observedAt;
         return response({ structuredContent: { action: "get", node_id: target.nodeId, task: {
           id: target.taskId, project: target.nexusProject, title: target.nexusProject, status: "active", phase: "execute",
-          updated_at: observedAt, steps: [{ id: "next", phase: "execute", status: "pending", updated_at: observedAt }],
+          updated_at: updatedAt, steps: [{ id: "next", phase: "execute", status: working ? "in_progress" : "pending", updated_at: updatedAt }],
         } } });
       }
       assert.equal(request.params.name, "project_follow_selection");
-      assert.deepEqual(args.tasks, targets.map(wire));
+      assert.deepEqual(args.tasks.map(({ task_updated_at: _version, ...scope }) => scope), targets.map(wire));
       if (typeof args.enabled === "boolean") {
+        assert.deepEqual(args.tasks, targets.map(wire));
         writes.push(args);
         if (rejectWrites) return response({ isError: true, content: [{ type: "text", text: "FOLLOW_CHANGED: binding changed" }] });
         for (const task of args.tasks) args.enabled ? selections.add(task.task_id) : selections.delete(task.task_id);
       }
-      return response({ structuredContent: { coordination_url: coordination, tasks: args.tasks.map((task, index) => ({
+      return response({ structuredContent: { coordination_url: coordination, tasks: args.tasks.map(({ task_updated_at, ...task }, index) => ({
         ...task, node_id: tamperReads && index === 1 ? "different_node" : task.node_id, enabled: selections.has(task.task_id),
+        ...(index === 0 && selections.has(task.task_id) && task_updated_at === stalledVersion ? { executor_check_at: observedAt } : {}),
       })) } });
     });
     const app = await buildApp();
@@ -517,6 +526,10 @@ test.describe("server / workbench scheduled continuation", () => {
       assert.equal((await set(true)).statusCode, 204);
       assert.deepEqual(writes, [{ enabled: true, tasks: targets.map(wire) }]);
       assert.deepEqual((await get()).tasks.map(({ enabled }) => enabled), [true, true]);
+      assert.deepEqual((await get()).tasks.map(({ executorCheckAt }) => executorCheckAt), [observedAt, undefined]);
+      taskVersion = observedAt;
+      seedTask(targets[0]);
+      assert.deepEqual((await get()).tasks.map(({ executorCheckAt }) => executorCheckAt), [undefined, undefined]);
       assert.equal(store.getStoredLiveNexusTask(account, scope(targets[1])).enabled, false);
       tamperReads = true;
       assert.deepEqual((await get()).coreFollow, { configured: false, holdReason: "core_selection_unverified" });

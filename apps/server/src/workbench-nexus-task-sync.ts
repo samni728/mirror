@@ -9,7 +9,7 @@ import {
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
 import { coreFollowTaskKey, NexusDockStatusError, parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask, readOrSetCoreFollow,
-  type CoreFollowTask, type NexusTaskAuthorization } from "./workbench-nexus.js";
+  type CoreFollowQuery, type CoreFollowTask, type NexusTaskAuthorization } from "./workbench-nexus.js";
 import { nexusOAuthReadiness, readNexusOAuthConnection } from "./workbench-nexus-oauth.js";
 
 const configLimit = 64 * 1024;
@@ -385,7 +385,7 @@ function taskFollowConflict(config: TaskSyncConfig, task: LiveNexusTask, coreMod
   if (reason) return { error: "该任务的实时状态或执行步骤需重新核实", reason };
 }
 
-export function coreTask({ nexusProject, nodeId, taskId }: Pick<LiveNexusTaskStorageScope, "nexusProject" | "nodeId" | "taskId">): CoreFollowTask {
+function coreTask({ nexusProject, nodeId, taskId }: Pick<LiveNexusTaskStorageScope, "nexusProject" | "nodeId" | "taskId">): CoreFollowTask {
   return { project_id: nexusProject, node_id: nodeId, task_id: taskId };
 }
 
@@ -401,24 +401,49 @@ async function requestCoreSelection(config: TaskSyncConfig, targets: LiveNexusTa
     ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId, config.deviceClientId)
     : { url: config.url, token: config.credential.value };
   if (!current()) throw new NexusDockStatusError("账户或任务绑定已变更");
-  const selection = await readOrSetCoreFollow(connection, targets.map(coreTask), enabled);
+  const references = targets.map((target): CoreFollowQuery => {
+    const reference = coreTask(target);
+    const evidence = enabled === undefined ? getStoredLiveNexusTask(config.accountId, target) : undefined;
+    if (evidence?.officialProjectVerified && !evidence.requiresApproval && evidence.status === "active" &&
+      evidence.stepStatus === "in_progress" && isFresh(evidence)) {
+      return { ...reference, task_updated_at: evidence.updatedAt };
+    }
+    return reference;
+  });
+  const selection = await readOrSetCoreFollow(connection, references, enabled);
   if (!current()) throw new NexusDockStatusError("账户或任务绑定已变更");
-  return selection;
+  const versions = new Map(references.map((reference) => [coreFollowTaskKey(reference), reference.task_updated_at]));
+  return { ...selection, versions };
 }
 
 export async function readCoreBoardFollow(accountId: string, accountKey: () => string) {
   const states = new Map<string, boolean>();
+  const executorChecks = new Map<string, { version: string; checkedAt: string }>();
   const config = loadConfig(accountId);
   const targets = config ? matchingTargets(config).filter((target) => /^[a-z][a-z0-9_-]{0,63}$/.test(target.nexusProject)) : [];
-  if (!config || !targets.length) return { states, status: { configured: false, holdReason: "core_selection_unverified" as const } };
+  if (!config || !targets.length) return { states, executorChecks, status: { configured: false, holdReason: "core_selection_unverified" as const } };
   try {
     const selection = await requestCoreSelection(config, targets, accountKey);
-    for (const task of selection.tasks) states.set(coreFollowTaskKey(task), task.enabled);
+    for (const task of selection.tasks) {
+      const key = coreFollowTaskKey(task);
+      states.set(key, task.enabled);
+      const version = selection.versions.get(key);
+      if (task.executor_check_at && version) executorChecks.set(key, { version, checkedAt: task.executor_check_at });
+    }
     const holdReason = coreCoordinationHold(accountId, selection.coordination_url);
-    return { states, status: { configured: true, ...(holdReason && { holdReason }) } };
+    return { states, executorChecks, status: { configured: true, ...(holdReason && { holdReason }) } };
   } catch {
-    return { states, status: { configured: false, holdReason: "core_selection_unverified" as const } };
+    return { states, executorChecks, status: { configured: false, holdReason: "core_selection_unverified" as const } };
   }
+}
+
+export function projectCoreFollowSelection(task: LiveNexusTask, core: Awaited<ReturnType<typeof readCoreBoardFollow>>) {
+  const key = coreFollowTaskKey(coreTask(task));
+  const check = core.executorChecks.get(key);
+  const enabled = core.states.get(key) ?? false;
+  const executorCheckAt = enabled && task.available && task.officialProjectVerified && !task.requiresApproval && task.status === "active" &&
+    task.stepStatus === "in_progress" && check?.version === task.updatedAt ? check.checkedAt : undefined;
+  return { enabled, ...(executorCheckAt && { executorCheckAt }) };
 }
 
 async function setCoreTaskFollow(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[], accountKey: () => string, enabled: boolean) {
@@ -441,8 +466,8 @@ export function registerLiveNexusBoard(
   async function followSnapshot(accountId: string, config: TaskSyncConfig | undefined, targets: LiveNexusTaskStorageScope[]) {
     const view = snapshot(config, targets);
     if (!coreMode) return view;
-    const { states } = await readCoreBoardFollow(accountId, accountKey);
-    return { ...view, tasks: view.tasks.map((task) => ({ ...task, enabled: states.get(coreFollowTaskKey(coreTask(task))) ?? false })) };
+    const core = await readCoreBoardFollow(accountId, accountKey);
+    return { ...view, tasks: view.tasks.map((task) => ({ ...task, ...projectCoreFollowSelection(task, core) })) };
   }
   app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, async (request, reply) => {
     const selection = taskFollowSelection.parse(request.body);

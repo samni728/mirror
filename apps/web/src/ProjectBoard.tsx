@@ -30,7 +30,7 @@ type OfficialSummary = { taskId: string; title: string;
 type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; threadId?: string | null;
   localTaskId?: string | null; dueDate?: string | null; stepId?: string | null; stepStatus?: string | null;
   connectionAuthorization?: "device_access" | "connection";
-  available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; };
+  available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; executorCheckAt?: string; };
 type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
 type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
 type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" | "task_access_denied" |
@@ -51,7 +51,7 @@ type FollowTask = {
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
 type CoreFollowStatus = Pick<FollowSnapshot, "configured" | "holdReason">;
 type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
-  progress?: number | null; observedAt?: string; followReason?: "receipt_review" | keyof typeof agentOutcomeLabels;
+  progress?: number | null; observedAt?: string; followReason?: "receipt_review" | "executor_unverified" | keyof typeof agentOutcomeLabels;
   coordinationPath?: string | null };
 type BriefReport = { day: string; generatedAt: string; completed: BriefItem[]; inProgress?: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
@@ -60,6 +60,7 @@ type BriefSnapshot = { configured: boolean; timeZone?: string; brief?: BriefRepo
 const taskStates: Record<TaskState, string> = { planned: "待继续", in_progress: "进行中", blocked: "阻塞", review: "待验收", completed: "已完成" };
 const agentOutcomeLabels = { running: "执行器仍在运行", waiting_approval: "等待授权", awaiting_review: "等待验收",
   blocked: "遇到阻塞", executor_unknown: "需要核实执行器", no_change: "已检查断点" };
+const executorReviewLabel = "执行器待核实";
 const relationNames: Record<RelationKind, string> = { depends_on: "依赖", affects: "影响", related: "相关" };
 const periods: Record<Period, string> = { day: "今日", week: "本周", month: "本月", all: "全部" };
 const evidenceStates: Record<string, string> = { synced: "已同步", ahead: "有提交待推送", behind: "本地版本落后", diverged: "提交已分叉", unverified: "状态未核实", remote_only: "已核实远端，缺本地提交", different: "远端与登记版本不同" };
@@ -580,6 +581,10 @@ function needsReportedHandoff(row: BoardRow): boolean {
     row.state !== "completed" && row.state !== "cancelled");
 }
 
+function needsExecutorVerification(row: BoardRow): boolean {
+  return row.state === "in_progress" && Boolean(row.official?.executorCheckAt);
+}
+
 function approvalLabel(reason?: string): string | undefined {
   if (reason === "device_access") return "设备待授权";
   if (reason === "connection") return "连接待授权";
@@ -592,7 +597,7 @@ function matchesFilter(row: BoardRow, filter: BoardFilter, schedule?: FollowSnap
   const waitingApproval = row.official?.requiresApproval || row.unassigned?.requiresApproval || row.official?.connectionAuthorization;
   if (filter === "approval") return Boolean(waitingApproval && row.state !== "completed" && row.state !== "cancelled");
   if (filter === "attention") return !waitingApproval && (row.state === "review" || row.state === "blocked" ||
-    needsReceiptReview(row) || needsReportedHandoff(row));
+    needsReceiptReview(row) || needsReportedHandoff(row) || needsExecutorVerification(row));
   if (filter === "discussion") return Boolean(row.discussionPending);
   if (filter === "ready") return Boolean(row.official && !row.official.enabled && canDelegate(row.official, schedule));
   if (filter === "delegated") return Boolean(row.official?.enabled && row.state !== "completed" && row.state !== "cancelled");
@@ -618,6 +623,7 @@ function DailyBrief({ snapshot, select, openQueue, embedded }: {
       <ul className="pb-task-list">{items.map((item) => {
         const approval = approvalLabel(item.status);
         const followLabel = item.followReason === "receipt_review" ? "需要核对调度回执" :
+          item.followReason === "executor_unverified" ? executorReviewLabel :
           item.followReason ? `Agent 回报 · ${agentOutcomeLabels[item.followReason]}` : undefined;
         return <li key={item.id}>
           {item.threadId ? <a href={existingThreadUrl(item.threadId)}>{item.title}</a> :
@@ -926,6 +932,7 @@ export default function ProjectBoard() {
                 {matchesFilter(row, "approval", follow) &&
                   <span className="pb-state pb-review">{approvalLabel(task?.connectionAuthorization) ?? "待授权"}</span>}
                 {needsReceiptReview(row) && <span className="pb-state pb-review">需要核对调度回执</span>}
+                {needsExecutorVerification(row) && <span className="pb-state pb-review">{executorReviewLabel}</span>}
                 {receipt?.reportedOutcome && <span className="pb-state">Agent 回报 · {agentOutcomeLabels[receipt.reportedOutcome]}</span>}
                 <div className="pb-actions">
                   {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id} disabled={!snapshot.projects.length}

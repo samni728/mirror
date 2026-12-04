@@ -7,7 +7,7 @@ type Board = ReturnType<typeof getWorkbenchBoard>;
 type TaskEvidence = Awaited<ReturnType<typeof readBoardTaskEvidence>>;
 type BriefItem = { id: string; projectId: string | null; title: string; threadId?: string | null; status: string;
   dueDate?: string | null; progress?: number | null; observedAt?: string;
-  followReason?: BoardFollowAttention["reason"]; coordinationPath?: string | null };
+  followReason?: BoardFollowAttention["reason"] | "executor_unverified"; coordinationPath?: string | null };
 type DailyBrief = { day: string; generatedAt: string; completed: BriefItem[]; inProgress: BriefItem[];
   attention: BriefItem[]; weekDue: BriefItem[]; overdue: BriefItem[] };
 
@@ -77,7 +77,9 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
     else if (task.status === "blocked") attention.push(item);
     else {
       const handoff = handoffs.get(`${task.projectId}/${task.nodeId}/${task.taskId}`);
-      if (handoff) attention.push({ ...item, followReason: handoff.reason, coordinationPath: handoff.coordinationPath });
+      if ("executorCheckAt" in task && task.executorCheckAt && handoff?.reason !== "receipt_review") {
+        attention.push({ ...item, followReason: "executor_unverified" });
+      } else if (handoff) attention.push({ ...item, followReason: handoff.reason, coordinationPath: handoff.coordinationPath });
       else if (task.status === "active") inProgress.push(item);
     }
   }
@@ -88,7 +90,7 @@ export function projectDailyBrief(board: Board, official: TaskEvidence["boardTas
 }
 
 export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: () => string,
-  readFollowAttention: (accountId: string) => BoardFollowAttention[] = () => []): void {
+  readFollowAttention: (accountId: string) => BoardFollowAttention[] = () => [], coreMode = false): void {
   const timeZone = process.env.MIRROR_BOARD_DAILY_TIMEZONE?.trim();
   let clock: Intl.DateTimeFormat | undefined;
   if (timeZone) {
@@ -110,7 +112,7 @@ export function registerWorkbenchDailyBrief(app: FastifyInstance, accountKey: ()
     running = true;
     try {
       const board = getWorkbenchBoard(account);
-      const { boardTasks, unassigned } = await readBoardTaskEvidence(account, board.projects, board.tasks);
+      const { boardTasks, unassigned } = await readBoardTaskEvidence(account, board.projects, board.tasks, coreMode ? accountKey : undefined);
       if (closed || getSession()?.accountId !== account || accountKey() !== account) return;
       saveWorkbenchDailyBrief(account, timeZone, day, JSON.stringify(projectDailyBrief(board, boardTasks, clock, now, unassigned, readFollowAttention(account))));
     } finally {

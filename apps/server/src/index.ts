@@ -570,7 +570,7 @@ registerWorkbenchRoutes(app, accountKey, streamChat, boardFollowBinding);
 registerBoardGitHub(app, accountKey);
 registerBoardNexusEvidence(app, accountKey, Boolean(privateFollowIngress));
 registerNexusEnrollmentCallback(app);
-registerWorkbenchDailyBrief(app, accountKey, readFollowAttention);
+registerWorkbenchDailyBrief(app, accountKey, readFollowAttention, Boolean(privateFollowIngress));
 registerLocalAgentProfileRoutes(app, accountKey);
 registerLiveNexusBoard(app, accountKey, boardScheduleHold, Boolean(privateFollowIngress));
 let stopNexusSync: (() => void) | undefined;

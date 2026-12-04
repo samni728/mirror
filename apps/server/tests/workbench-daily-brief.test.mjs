@@ -71,6 +71,7 @@ test.describe("server / daily workbench brief", () => {
     const official = [
       { ...task, taskId: "unknown", title: "Check existing executor" },
       { ...task, taskId: "receipt", title: "Check incomplete receipt" },
+      { ...task, taskId: "core", title: "Core needs executor verification", executorCheckAt: at },
       { ...task, taskId: "permission", title: "Official approval", requiresApproval: true },
       { ...task, taskId: "closed", title: "Verified completion", status: "completed", completedSteps: 4, review: "pass" },
       { ...task, taskId: "unmatched", title: "Unmatched project" },
@@ -85,6 +86,7 @@ test.describe("server / daily workbench brief", () => {
       [title, status, progress, threadId, followReason, coordinationPath]), [
       ["Check existing executor", "active", 50, "original-thread", "executor_unknown", path],
       ["Check incomplete receipt", "active", 50, "original-thread", "receipt_review", path],
+      ["Core needs executor verification", "active", 50, "original-thread", "executor_unverified", undefined],
       ["Official approval", "approval", 50, "original-thread", undefined, undefined],
     ]);
     assert.deepEqual(report.completed.map(({title}) => title), ["Verified completion"]);

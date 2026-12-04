@@ -524,4 +524,38 @@ test("groups pending Core tasks when the board manages automatic follow through 
   for (const { title } of targets) await expect(page.getByRole("checkbox", { name: `自动跟进 ${title}` })).toBeChecked();
   expect(writes).toEqual([{ enabled: true, tasks: targets.map(({ projectId, taskId }) => ({ projectId, taskId })) }]);
 });
+
+test("surfaces a Core check that needs human attention before any chat was dispatched", async ({ page }) => {
+  const checkedAt = "2026-12-03T18:00:00Z";
+  const task = { projectId: "alpha", nodeId: "node_h200", taskId: "tsk_1234567890abcdef", title: "核实旧执行器",
+    threadId: "original-thread", status: "active", phase: "execute", stepStatus: "in_progress", stepId: "verify",
+    available: true, enabled: true, totalSteps: 2, completedSteps: 1, review: "not_started", officialProjectVerified: true,
+    executorCheckAt: checkedAt };
+  await page.route("**/api/workbench/board**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/official")) return route.fulfill({ json: { coreFollow: { configured: true }, tasks: [
+      task, { ...task, taskId: "tsk_aaaaaaaaaaaaaaaa", title: "另一条运行中的任务", executorCheckAt: undefined },
+    ] } });
+    if (path.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (path.endsWith("/daily-brief")) return route.fulfill({ json: { configured: true, brief: {
+      day: "2026-12-03", generatedAt: checkedAt, completed: [], inProgress: [], weekDue: [], overdue: [],
+      attention: [{ id: task.taskId, title: "简报中的原开发对话", threadId: task.threadId, projectId: task.projectId,
+        status: "active", progress: 50, followReason: "executor_unverified" }],
+    } } });
+    return route.fulfill({ json: { projects: [{ id: task.projectId, name: "项目", threads: [{ id: task.threadId, title: "原开发对话" }] }],
+      tasks: [], relations: [], coordination: { threadId: "shared-thread", title: "调度", nativePath: "/g/g-p-example/c/shared" } } });
+  });
+  await page.goto("/mirror/project-board");
+  await page.getByRole("button", { name: "待我处理 1", exact: true }).click();
+  const row = page.getByRole("region", { name: "任务列表" }).getByRole("listitem").filter({ hasText: task.title });
+  await expect(row.getByText("执行器待核实", { exact: true })).toBeVisible();
+  await expect(row.getByText("50%", { exact: true })).toBeVisible();
+  await expect(row.getByRole("link", { name: "继续对话" })).toHaveAttribute("href", "/mirror/workbench?thread=original-thread");
+  await expect(row.getByRole("link", { name: "查看调度对话" })).toHaveCount(0);
+  await expect(page.getByText("另一条运行中的任务")).toHaveCount(0);
+  await page.getByText("10:00 工作简报", { exact: true }).click();
+  const brief = page.getByRole("listitem").filter({ hasText: "简报中的原开发对话" });
+  await expect(brief.getByText("执行器待核实", { exact: true })).toBeVisible();
+  await expect(brief.getByRole("link", { name: "简报中的原开发对话" })).toHaveAttribute("href", "/mirror/workbench?thread=original-thread");
+});
 });

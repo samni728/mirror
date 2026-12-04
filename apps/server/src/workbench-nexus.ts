@@ -130,15 +130,16 @@ const coreFollowTask = z.object({
 }).strict();
 const coreFollowSelection = z.object({
   coordination_url: z.string().regex(/^https:\/\/chatgpt\.com\/g\/g-p-[a-f0-9]{32}\/c\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/).optional(),
-  tasks: z.array(coreFollowTask.extend({ enabled: z.boolean() })).max(32),
+  tasks: z.array(coreFollowTask.extend({ enabled: z.boolean(), executor_check_at: z.string().datetime().optional() })).max(32),
 }).strict();
 export type CoreFollowTask = z.infer<typeof coreFollowTask>;
+export type CoreFollowQuery = CoreFollowTask & { task_updated_at?: string };
 export const coreFollowTaskKey = ({ project_id, node_id, task_id }: CoreFollowTask) => `${project_id}/${node_id}/${task_id}`;
 
 type NexusTool = { name: "agentdock_context"; arguments: Record<string, never> } |
   { name: "authorize_connection"; arguments: { authorization_url: string } } |
   { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } } |
-  { name: "project_follow_selection"; arguments: { tasks: CoreFollowTask[]; enabled?: boolean } };
+  { name: "project_follow_selection"; arguments: { tasks: CoreFollowQuery[]; enabled?: boolean } };
 
 async function callNexusTool(config: NexusConnection, call: NexusTool, callerSignal?: AbortSignal) {
   const headers = new Headers({
@@ -215,13 +216,17 @@ export async function readOfficialNexusTask(config: NexusConnection, nodeId: str
   return result.structuredContent;
 }
 
-export async function readOrSetCoreFollow(config: NexusConnection, tasks: CoreFollowTask[], enabled?: boolean) {
+export async function readOrSetCoreFollow(config: NexusConnection, tasks: CoreFollowQuery[], enabled?: boolean) {
   const result = await callNexusTool(config, { name: "project_follow_selection", arguments: { tasks, enabled } });
   const parsed = coreFollowSelection.safeParse(result.structuredContent);
-  const expected = new Set(tasks.map(coreFollowTaskKey));
-  if (!parsed.success || parsed.data.tasks.length !== expected.size ||
-    parsed.data.tasks.some((task) => !expected.delete(coreFollowTaskKey(task)) || (enabled !== undefined && task.enabled !== enabled))) {
-    throw malformedResponse();
+  const expected = new Map(tasks.map((task) => [coreFollowTaskKey(task), task]));
+  if (!parsed.success || parsed.data.tasks.length !== expected.size) throw malformedResponse();
+  for (const task of parsed.data.tasks) {
+    const key = coreFollowTaskKey(task);
+    const query = expected.get(key);
+    if (!query || (enabled !== undefined && task.enabled !== enabled) ||
+      (task.executor_check_at && (!query.task_updated_at || !task.enabled))) throw malformedResponse();
+    expected.delete(key);
   }
   return parsed.data;
 }

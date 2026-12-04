@@ -2,9 +2,8 @@ import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
-import { coreTask, nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, readCoreBoardFollow,
+import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, projectCoreFollowSelection, readCoreBoardFollow,
   readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
-import { coreFollowTaskKey } from "./workbench-nexus.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
@@ -64,10 +63,11 @@ const evidenceKey = ({ nodeId, taskId }: { nodeId?: string; taskId: string }) =>
 const projectEvidenceKey = (task: { projectId: string; nodeId?: string; taskId: string }) =>
   `${task.projectId}/${evidenceKey(task)}`;
 
-export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"], coreMode = false) {
+export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"], coreAccountKey?: () => string) {
   const allowed = new Map(projects.map(({ id, threads }) => [id, new Set(threads.map((thread) => thread.id))]));
-  const history = await loadEvidence();
-  const tasks = readLiveBoardTasks(accountId, projects, coreMode);
+  const [history, core] = await Promise.all([loadEvidence(), coreAccountKey ? readCoreBoardFollow(accountId, coreAccountKey) : undefined]);
+  const tasks = readLiveBoardTasks(accountId, projects, Boolean(coreAccountKey))
+    .map((task) => core ? { ...task, ...projectCoreFollowSelection(task, core) } : task);
   const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
   const historical = history.flatMap((item) => item.accountId === accountId && item.projectId && allowed.has(item.projectId)
     ? item.tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId: item.projectId, taskId, available: false,
@@ -120,7 +120,7 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
       ...(connectionAuthorization ? { connectionAuthorization } : {}) };
   });
   const unassigned = [...candidates.values()].filter((task) => !alreadyProjected(task) && !linked.has(evidenceKey(task)));
-  return { boardTasks, candidates, alreadyProjected, unassigned,
+  return { boardTasks, candidates, alreadyProjected, unassigned, coreFollow: core?.status,
     inventorySources: inventorySources.map(({ tasks: _tasks, ...entry }) => entry) };
 }
 
@@ -132,20 +132,11 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
   app.get("/api/workbench/board/official", async (_request, reply) => {
     const accountId = accountKey();
     const board = getWorkbenchBoard(accountId);
-    const [evidence, core] = await Promise.all([
-      readBoardTaskEvidence(accountId, board.projects, board.tasks, coreMode),
-      coreMode ? readCoreBoardFollow(accountId, accountKey) : undefined,
-    ]);
-    const { boardTasks, unassigned, inventorySources } = evidence;
+    const { boardTasks: tasks, unassigned, inventorySources, coreFollow } =
+      await readBoardTaskEvidence(accountId, board.projects, board.tasks, coreMode ? accountKey : undefined);
     if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
-    const tasks = core ? boardTasks.map((task) => {
-      const enabled = "nexusProject" in task && task.nodeId
-        ? core.states.get(coreFollowTaskKey(coreTask({ nexusProject: task.nexusProject, nodeId: task.nodeId, taskId: task.taskId }))) ?? false
-        : false;
-      return { ...task, enabled };
-    }) : boardTasks;
     return reply.header("Cache-Control", "no-store").send({ tasks, unassigned, inventorySources,
-      authorization: nexusBoardAuthorization(accountId), ...(core && { coreFollow: core.status }) });
+      authorization: nexusBoardAuthorization(accountId), ...(coreFollow && { coreFollow }) });
   });
   app.post("/api/workbench/board/official/assign", { bodyLimit: 1024 }, async (request, reply) => {
     const input = z.object({ nodeId, taskId, projectId: z.string().uuid(), localTaskId: z.string().uuid().optional() }).strict().parse(request.body);
