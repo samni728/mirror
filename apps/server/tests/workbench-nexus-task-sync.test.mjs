@@ -219,12 +219,17 @@ test.describe("server / live Workbench Nexus task evidence", () => {
     }
   });
 
-  test("one task and a batch both refuse an official checkpoint awaiting approval", async () => {
+  test("one task and a batch both refuse approval on the current official step", async () => {
+    writeConfig();
     const stored = (await get()).tasks[0];
-    const restore = installMcp(() => official({ approval_required: true, updated_at: "2026-12-03T10:30:03Z" }));
+    const updatedAt = "2026-12-03T10:30:03Z";
+    const restore = installMcp(() => official({ updated_at: updatedAt, steps: [
+      ...official().steps.slice(0, 1), { ...official().steps[1], approval_required: true },
+    ] }));
     const stop = live.startNexusTaskSync(() => account);
     try {
-      await waitFor(({ tasks }) => tasks[0]?.requiresApproval === true);
+      const snapshot = await waitFor(({ tasks }) => tasks[0]?.checkpointVersion === updatedAt);
+      assert.equal(snapshot.tasks[0].requiresApproval, true);
       const reply = await update(true);
       assert.equal(reply.statusCode, 409);
       assert.equal(reply.json().reason, "approval_required");
@@ -232,7 +237,7 @@ test.describe("server / live Workbench Nexus task evidence", () => {
         payload: { enabled: true, tasks: [{ projectId: project.id, taskId: target.taskId }] } });
       assert.equal(batch.statusCode, 409);
       assert.equal(batch.json().reason, "approval_required");
-      assert.equal((await get()).tasks[0].enabled, stored.enabled);
+      assert.equal((await get()).tasks[0].enabled, stored?.enabled ?? false);
     } finally {
       stop();
       restore();

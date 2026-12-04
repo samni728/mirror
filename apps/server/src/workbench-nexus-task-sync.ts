@@ -141,7 +141,10 @@ function loadConfig(accountId: string): TaskSyncConfig | undefined {
 
 const taskPhase = z.enum(["plan", "planning", "execute", "review", "final_review", "closeout", "complete", "completed", "done"]);
 const stepState = z.enum(["pending", "in_progress", "completed", "blocked", "skipped", "cancelled"]);
-const officialStep = z.object({ id: officialId, phase: taskPhase.optional(), status: stepState, updated_at: timestamp.optional() });
+const officialStep = z.object({
+  id: officialId, phase: taskPhase.optional(), status: stepState,
+  updated_at: timestamp.optional(), approval_required: z.boolean().optional(),
+});
 const reviewStatus = z.enum(["not_started", "pass", "failed"]);
 const officialTask = z.object({
   action: z.literal("get"),
@@ -197,7 +200,8 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
     title: task.title, status: unverifiedCloseout ? "unknown" : task.status, phase: awaitingReview ? "review" : task.phase,
     stepId: step?.id ?? null, stepStatus: step?.status ?? null, checkpointVersion: step?.updated_at ?? task.updated_at,
     checkpointAt: step?.updated_at ?? task.updated_at,
-    requiresApproval: task.approval_required === true || task.current_step?.approval_required === true,
+    requiresApproval: task.approval_required === true || task.current_step?.approval_required === true ||
+      declared?.approval_required === true || step?.approval_required === true,
     officialProjectVerified: Boolean(target.nexusProject && task.project === target.nexusProject),
     completedSteps, totalSteps, progress: totalSteps ? Math.floor(completedSteps * 100 / totalSteps) : null, review,
     observedAt: new Date().toISOString(), updatedAt: task.updated_at,
