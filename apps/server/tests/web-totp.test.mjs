@@ -18,6 +18,7 @@ Object.assign(process.env, {
 });
 const { buildApp } = await import("../dist/index.js");
 const { controlCookie } = await import("../dist/security.js");
+const { webTotpKeyUri } = await import("../dist/web-totp.js");
 const requestHeaders = { host: "mirror.example:8802", "x-forwarded-proto": "https" };
 
 function codeAt(secret, milliseconds) {
@@ -36,6 +37,15 @@ function responseCookie(response, name) {
 }
 
 test.describe("server / Mirror web authenticator", () => {
+  test("uses a Google Authenticator label with exactly one issuer separator", () => {
+    const uri = new URL(webTotpKeyUri(new URL(origin), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"));
+    assert.equal(uri.protocol, "otpauth:");
+    assert.equal(uri.hostname, "totp");
+    assert.equal(decodeURIComponent(uri.pathname), "/Mirror:mirror.example 8802");
+    assert.equal(uri.searchParams.get("issuer"), "Mirror");
+    assert.equal(uri.searchParams.get("secret"), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+  });
+
   test("protects browser requests and the one-time QR enrollment while preserving API-key access", async (t) => {
     const now = 1_800_000_010_000;
     t.mock.timers.enable({ apis: ["Date"], now });

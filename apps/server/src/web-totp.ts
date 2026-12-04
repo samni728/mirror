@@ -37,6 +37,13 @@ function base32(bytes: Buffer): string {
   return result;
 }
 
+export function webTotpKeyUri(origin: URL, secret: string): string {
+  const hostname = origin.hostname.replaceAll(":", "-");
+  const account = origin.port ? `${hostname} ${origin.port}` : hostname;
+  const params = new URLSearchParams({ secret, issuer: "Mirror" });
+  return `otpauth://totp/Mirror:${encodeURIComponent(account)}?${params}`;
+}
+
 function totpCounter(seed: Buffer, code: string, lastCounter: number): number | undefined {
   const now = Math.floor(Date.now() / 30_000);
   for (const counter of [now, now - 1, now + 1]) {
@@ -175,8 +182,7 @@ export function createWebTotp() {
       }
       const seed = randomBytes(20);
       const secret = base32(seed);
-      const uri = `otpauth://totp/Mirror:${encodeURIComponent(origin.host)}?secret=${secret}&issuer=Mirror`;
-      const qr = await QRCode.toDataURL(uri, { width: 240, margin: 3 });
+      const qr = await QRCode.toDataURL(webTotpKeyUri(origin, secret), { width: 240 });
       if (webTotpEnrolled()) return reply.code(409).send({ error: "动态码已经绑定。" });
       const now = Date.now();
       for (const [id, setup] of setups) if (setup.expiresAt <= now) setups.delete(id);
