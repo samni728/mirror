@@ -479,7 +479,7 @@ export function listWorkbenchProjects(accountId: string) {
   const threads = db.prepare(`
     SELECT t.project_id AS projectId, t.id, t.title, t.mode, c.updated_at AS updatedAt, c.upstream_id AS upstreamConversationId,
       (SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id
-        AND m.role = 'user' AND m.status = 'completed') AS lastUserMessageAt
+        AND m.role = 'user' AND m.status IN ('done', 'completed', 'finished_successfully')) AS lastUserMessageAt
     FROM workbench_threads t JOIN conversations c ON c.id = t.conversation_id
     WHERE c.account_id = ? ORDER BY c.updated_at DESC, c.id
   `).all(accountId) as unknown as Array<{ projectId: string } & WorkbenchThreadSummary>;

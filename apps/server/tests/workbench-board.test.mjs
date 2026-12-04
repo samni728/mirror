@@ -218,7 +218,7 @@ test.describe("server / native workbench board", () => {
     const { conversationId } = getWorkbenchThread(owner, thread.id);
     updateConversation({ ...getConversation(conversationId), conversationId: upstream });
     assert.equal((await request("GET", "/board")).json().coordination, undefined);
-    const actualUserTurn = addMessage({ conversationId, role: "user", status: "completed", upstreamNodeId: null, content: "Follow up", events: [] });
+    const actualUserTurn = addMessage({ conversationId, role: "user", status: "done", upstreamNodeId: null, content: "Follow up", events: [] });
     addMessage({ conversationId, role: "assistant", status: "completed", upstreamNodeId: null, content: "Answer", events: [] });
     setWorkbenchVerifiedProject(conversationId, upstreamProjectId);
     const board = (await request("GET", "/board")).json();
