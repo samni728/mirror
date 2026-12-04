@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -36,6 +36,63 @@ test.after(async () => {
 });
 
 test.describe("server / native workbench board", () => {
+  test("links an official task straight to a verified original conversation and derives its Project", async (t) => {
+    const account = "official-conversation-owner";
+    const nativeProject = "g-p-" + "a".repeat(32);
+    const nodeId = "node_official_link";
+    const taskId = "tsk_ab1234567890abcd";
+    const upstreamConversationId = "official-original-chat";
+    const recorded = "2026-12-04T18:00:00Z";
+    const evidenceFile = path.join(dir, "official-conversation-fixture.json");
+    writeFileSync(evidenceFile, JSON.stringify([{ accountId: account, projectId: null,
+      sources: [{ nodeId, name: "Official device", state: "read", observedAt: recorded, limitReached: false,
+        tasks: [{ id: taskId, title: "Existing official plan", status: "active", completedSteps: 2, totalSteps: 5,
+          review: "not_started", observedAt: recorded }] }],
+    }]));
+    const previous = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+    process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = evidenceFile;
+    try {
+      useAccount(account);
+      updateMintedToken("test-access", Date.now() + 3_600_000, null);
+      t.mock.method(ChatGptBackendClient.prototype, "fetchMe", async () => ({}));
+      t.mock.method(ChatGptBackendClient.prototype, "confirmAccountOwner", (id) => id === account);
+      t.mock.method(ChatGptBackendClient.prototype, "fetchGizmo", async (id) => ({ id, display: { name: "Actual Project" } }));
+      t.mock.method(ChatGptBackendClient.prototype, "fetchConversation", async (id) => ({
+        id, gizmo_id: nativeProject, title: "Original specification", current_node: "answer",
+        mapping: { root: { parent: null },
+          user: { parent: "root", message: { id: "user", author: { role: "user" }, status: "finished_successfully", content: { parts: ["Original request"] } } },
+          answer: { parent: "user", message: { id: "answer", author: { role: "assistant" }, status: "finished_successfully", content: { parts: ["Plan"] } } },
+        },
+      }));
+      const input = { nodeId, taskId, upstreamConversationId };
+      const saved = await request("POST", "/board/official/assign", input);
+      assert.equal(saved.statusCode, 200, saved.body);
+      const task = saved.json();
+      assert.equal(task.progress, 40);
+      const duplicate = await request("POST", "/board/official/assign", input);
+      assert.equal(duplicate.statusCode, 200, duplicate.body);
+      assert.equal(duplicate.json().id, task.id);
+      assert.equal((await request("POST", "/board/official/assign", { ...input, upstreamConversationId: "another-chat" })).statusCode, 409);
+      const board = (await request("GET", "/board")).json();
+      assert.equal(board.projects.length, 1);
+      assert.equal(board.projects[0].name, "Actual Project");
+      assert.equal(board.projects[0].threads.length, 1);
+      assert.equal(board.tasks.length, 1);
+      const thread = (await request("GET", `/threads/${task.threadId}`)).json();
+      assert.equal(thread.upstreamConversationId, upstreamConversationId);
+      assert.equal(thread.upstreamProjectMembership, "verified");
+      assert.deepEqual(thread.messages.map(({ content }) => content), ["Original request", "Plan"]);
+      const official = (await request("GET", "/board/official")).json();
+      assert.equal(official.unassigned.length, 0);
+      assert.equal(official.tasks[0].taskId, taskId);
+      assert.equal(official.tasks[0].threadId, task.threadId);
+      assert.equal(official.tasks[0].enabled, false);
+    } finally {
+      if (previous === undefined) delete process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+      else process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = previous;
+    }
+  });
+
   test("lists one page of active native conversation summaries for the verified session", async (t) => {
     useAccount("verified-board-conversations");
     updateMintedToken("test-access", Date.now() + 3_600_000, null);

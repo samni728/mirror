@@ -719,11 +719,16 @@ export function listWorkbenchNexusTaskLinks(accountId: string): NexusTaskLink[] 
 }
 
 export function assignWorkbenchNexusTask(
-  accountId: string, projectId: string, source: Pick<NexusTaskLink, "nodeId" | "taskId">,
+  accountId: string, destination: string | { threadId: string } | NativeTaskSource, source: Pick<NexusTaskLink, "nodeId" | "taskId">,
   snapshot: { fields: Pick<BoardTaskFields, "title" | "state" | "progress">; observedSummary: string }, existingTaskId?: string,
 ): BoardTask {
   db.exec("BEGIN IMMEDIATE");
   try {
+    const threadId = typeof destination === "string" ? null :
+      "threadId" in destination ? destination.threadId : attachConversationForTask(accountId, destination, snapshot.fields.title);
+    const projectId = typeof destination === "string" ? destination :
+      getWorkbenchThread(accountId, threadId!)?.thread.projectId;
+    if (!projectId) throw Object.assign(new Error("找不到这条原对话。"), { statusCode: 404 });
     if (!getWorkbenchProject(accountId, projectId)) {
       throw Object.assign(new Error("项目未找到"), { statusCode: 404 });
     }
@@ -734,8 +739,11 @@ export function assignWorkbenchNexusTask(
         throw projectConflict("这条正式任务已经归入项目。");
       }
       const task = getWorkbenchBoardTask(accountId, already.localTaskId)!;
+      if (threadId && task.threadId && task.threadId !== threadId) throw projectConflict("该任务已有原对话，请刷新后查看。");
+      const result = threadId && !task.threadId ? { ...task, threadId, updatedAt: new Date().toISOString() } : task;
+      if (result !== task) writeWorkbenchBoardTask(result);
       db.exec("COMMIT");
-      return task;
+      return result;
     }
     const existing = existingTaskId && getWorkbenchBoardTask(accountId, existingTaskId);
     if (existingTaskId && (!existing || existing.projectId !== projectId)) {
@@ -744,7 +752,7 @@ export function assignWorkbenchNexusTask(
     if (existingTaskId && links.some((link) => link.localTaskId === existingTaskId)) {
       throw projectConflict("选中的计划任务已关联另一条正式任务。");
     }
-    const task = existing || { id: randomUUID(), projectId, ...snapshot.fields, threadId: null, dueDate: null,
+    const task = existing || { id: randomUUID(), projectId, ...snapshot.fields, threadId, dueDate: null,
       updatedAt: new Date().toISOString() };
     if (!existing) writeWorkbenchBoardTask(task);
     db.prepare(`INSERT INTO workbench_nexus_task_links (account_id, node_id, task_id, local_task_id, observed_summary)

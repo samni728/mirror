@@ -372,40 +372,69 @@ function TaskConversationEditor({ taskId, threads, followUp, onSave, onCancel }:
   </form>;
 }
 
-function AssignOfficialTask({ task, projects, localPlans, onSave, onCancel }: {
-  task: UnassignedTask; projects: Project[]; localPlans: Task[]; onSave: (task: Task) => void; onCancel: () => void;
+function AssignOfficialTask({ task, projects, localPlans, preparationThread, onSave, onCancel }: {
+  task: UnassignedTask; projects: Project[]; localPlans: Task[]; preparationThread?: string;
+  onSave: (task: Task) => void; onCancel: () => void;
 }) {
   const [projectId, setProjectId] = useState("");
+  const [threadId, setThreadId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const plans = localPlans.filter((plan) => plan.projectId === projectId);
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!projectId || saving) return;
-    const localTaskId = new FormData(event.currentTarget).get("localTaskId") || undefined;
+  const origins = projects.flatMap((project) => project.threads.filter(({ id }) => id !== preparationThread)
+    .map((thread) => ({ id: thread.id, title: `${project.name} · ${thread.title}` })));
+
+  async function assign(destination: { threadId: string } | { upstreamConversationId: string } | { projectId: string; localTaskId?: FormDataEntryValue }) {
+    if (saving) return;
     setSaving(true);
     setError("");
     try {
-      onSave(await boardRequest<Task>("/official/assign", change("POST", { taskId: task.taskId, nodeId: task.nodeId, projectId, localTaskId })));
+      onSave(await boardRequest<Task>("/official/assign", change("POST", { taskId: task.taskId, nodeId: task.nodeId, ...destination })));
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "保存归属失败");
+      setError(failure instanceof Error ? failure.message : "任务关联失败");
     } finally { setSaving(false); }
   }
-  return <form className="pb-form pb-original-conversation" onSubmit={(event) => void save(event)} aria-label="正式任务归属">
-    <label>项目<select required value={projectId} onChange={(event) => setProjectId(event.target.value)}>
-      <option value="">选择项目</option>
-      {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-    </select></label>
-    {plans.length > 0 && <label>关联计划<select key={projectId} name="localTaskId">
-      <option value="">新建计划条目</option>
-      {plans.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
-    </select></label>}
+
+  function linkOrigin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (threadId) { void assign({ threadId }); return; }
+    const value = String(new FormData(event.currentTarget).get("conversation") ?? "").trim();
+    const upstreamConversationId = originalConversationId(value);
+    if (!upstreamConversationId) { setError("请粘贴 Mirror 或 ChatGPT 的原对话链接。"); return; }
+    void assign({ upstreamConversationId });
+  }
+
+  return <section className="pb-task-evidence pb-official-intake" aria-label="任务入口">
+    <form className="pb-form pb-original-conversation" onSubmit={linkOrigin} aria-label="关联正式任务的原对话">
+      <p className="pb-meta">关联原对话时，Mirror 会识别它所属的项目。</p>
+      {origins.length > 0 && <label>已有对话<select value={threadId} onChange={(event) => setThreadId(event.target.value)}>
+        <option value="">粘贴原对话链接</option>
+        {origins.map((origin) => <option key={origin.id} value={origin.id}>{origin.title}</option>)}
+      </select></label>}
+      {!threadId && <label>原对话链接<input name="conversation" required maxLength={2048} autoComplete="off" spellCheck={false} /></label>}
+      <div className="pb-actions">
+        <button type="submit" className="pb-primary" disabled={saving}>关联原对话</button>
+        <button type="button" onClick={onCancel} disabled={saving}>收起</button>
+      </div>
+    </form>
     {error && <p className="pb-error" role="alert">{error}</p>}
-    <div className="pb-actions">
-      <button type="submit" className="pb-primary" disabled={saving || !projectId}>保存归属</button>
-      <button type="button" onClick={onCancel} disabled={saving}>取消</button>
-    </div>
-  </form>;
+    {projects.length > 0 && <details><summary>手动分组</summary>
+      <form className="pb-form" onSubmit={(event) => {
+        event.preventDefault();
+        if (projectId) void assign({ projectId, localTaskId: new FormData(event.currentTarget).get("localTaskId") || undefined });
+      }} aria-label="手动分组">
+        <label>项目<select required value={projectId} onChange={(event) => setProjectId(event.target.value)}>
+          <option value="">选择项目</option>
+          {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select></label>
+        {plans.length > 0 && <label>关联已有计划<select key={projectId} name="localTaskId">
+          <option value="">保存为独立任务</option>
+          {plans.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}
+        </select></label>}
+        <button type="submit" disabled={saving || !projectId}>保存分组</button>
+      </form>
+    </details>}
+  </section>;
 }
 
 function Repository({ project, reload, compact = false }: { project: Project; reload: () => void; compact?: boolean }) {
@@ -810,8 +839,13 @@ export default function ProjectBoard() {
       row.unassigned?.stepTitle, row.unassigned?.nodeName, project?.name, project?.upstreamProjectId, ...conversations);
   }) : rows;
   const matchingProjectIds = new Set([...matchingRows.map(({ projectId }) => projectId), ...hits.map(({ projectId }) => projectId)]);
-  const projectOptions = snapshot?.projects.filter((item) =>
-    matchingProjectIds.has(item.id) || textMatches(terms, item.name, item.id, item.upstreamProjectId)) ?? [];
+  const projectChoices = snapshot?.projects.filter((item) => {
+    const coordinationOnly = item.threads.length === 1 && item.threads[0].id === snapshot.coordination?.threadId &&
+      !rows.some((row) => row.projectId === item.id);
+    return !coordinationOnly || selected === item.id;
+  }) ?? [];
+  const projectOptions = projectChoices.filter((item) =>
+    matchingProjectIds.has(item.id) || textMatches(terms, item.name, item.id, item.upstreamProjectId));
   const scopedHits = hits.filter((item) => !selected || item.projectId === selected);
   const selection = matchingRows.filter((row) => !selected || selected === row.projectId);
   const visible = selection.filter((row) => matchesFilter(row, filter, follow));
@@ -1031,8 +1065,8 @@ export default function ProjectBoard() {
                 {needsExecutorVerification(row) && <span className="pb-state pb-review">{executorReviewLabel}</span>}
                 {receipt?.reportedOutcome && <span className="pb-state">Agent 回报 · {agentOutcomeLabels[receipt.reportedOutcome]}</span>}
                 <div className="pb-actions">
-                  {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id} disabled={!snapshot.projects.length}
-                    onClick={() => setAssigningTask(assigningTask === row.id ? undefined : row.id)}>归入项目</button>) :
+                  {incoming ? (row.state !== "cancelled" && <button type="button" aria-expanded={assigningTask === row.id}
+                    onClick={() => setAssigningTask(assigningTask === row.id ? undefined : row.id)}>打开任务</button>) :
                     row.threadId ? <a href={existingThreadUrl(row.threadId)}>继续对话</a> :
                     localTaskId && rowProject
                       ? <button type="button" aria-expanded={linkingTask === localTaskId}
@@ -1047,11 +1081,11 @@ export default function ProjectBoard() {
                   {showFollow && <label>
                     <input type="checkbox" aria-label={`自动跟进 ${task.title}`} checked={task.enabled} disabled={savingFollow || !canChange(task)}
                       aria-describedby={explanationId}
-                      onChange={(event) => void saveFollow([task], event.target.checked)} /> 自动跟进
+                      onChange={(event) => void saveFollow([task], event.target.checked)} /> {task.enabled ? "Agent 跟进中" : "交给 Agent"}
                   </label>}
                 </div>
                 {incoming && assigningTask === row.id && <AssignOfficialTask key={row.id} task={incoming}
-                  projects={snapshot.projects} localPlans={tasks.filter(({ id }) => !linkedPlans.has(id))}
+                  projects={projectChoices} localPlans={tasks.filter(({ id }) => !linkedPlans.has(id))} preparationThread={snapshot.coordination?.threadId}
                   onCancel={() => setAssigningTask(undefined)} onSave={(saved) => {
                     setAssigningTask(undefined);
                     select(saved.projectId);

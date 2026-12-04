@@ -6,6 +6,8 @@ import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTask
   readLiveBoardTasks, sourceVersion } from "./workbench-nexus-task-sync.js";
 
 import { nexusWatchdogState } from "./workbench-nexus.js";
+import { verifyConversationTaskSource } from "./workbench-board.js";
+import { nativeConversationId } from "./workbench-project.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
@@ -176,7 +178,12 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
       authorization: nexusBoardAuthorization(accountId), ...(coreFollow && { coreFollow }) });
   });
   app.post("/api/workbench/board/official/assign", { bodyLimit: 1024 }, async (request, reply) => {
-    const input = z.object({ nodeId, taskId, projectId: z.string().uuid(), localTaskId: z.string().uuid().optional() }).strict().parse(request.body);
+    const officialTask = z.object({ nodeId, taskId });
+    const input = z.union([
+      officialTask.extend({ projectId: z.string().uuid(), localTaskId: z.string().uuid().optional() }).strict(),
+      officialTask.extend({ threadId: z.string().uuid() }).strict(),
+      officialTask.extend({ upstreamConversationId: z.string().regex(nativeConversationId) }).strict(),
+    ]).parse(request.body);
     const accountId = accountKey();
     const board = getWorkbenchBoard(accountId);
     const evidence = await readBoardTaskEvidence(accountId, board.projects, board.tasks);
@@ -185,19 +192,23 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
     if (!candidate || candidate.status === "cancelled") {
       return reply.code(404).send({ error: "未找到这条正式任务" });
     }
-    if (evidence.alreadyProjected(candidate) || (input.localTaskId && evidence.boardTasks.some(
-      (task) => task.localTaskId === input.localTaskId && evidenceKey(task) !== evidenceKey(input)))) {
+    const localTaskId = "localTaskId" in input ? input.localTaskId : undefined;
+    if (evidence.alreadyProjected(candidate) || (localTaskId && evidence.boardTasks.some(
+      (task) => task.localTaskId === localTaskId && evidenceKey(task) !== evidenceKey(input)))) {
       return reply.code(409).send({ error: "这条正式任务或本地任务已有项目关联" });
     }
     const completed = candidate.status === "completed" && candidate.review === "pass" &&
       candidate.totalSteps > 0 && candidate.completedSteps === candidate.totalSteps;
     const state = completed ? "completed" : candidate.status === "blocked" ? "blocked" :
       candidate.status === "active" && candidate.phase !== "review" ? "in_progress" : "review";
-    return assignWorkbenchNexusTask(accountId, input.projectId, input, {
+    const destination = "projectId" in input ? input.projectId : "threadId" in input ? { threadId: input.threadId } :
+      await verifyConversationTaskSource(accountId, undefined, input.upstreamConversationId);
+    if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
+    return assignWorkbenchNexusTask(accountId, destination, input, {
       fields: { title: candidate.title, state,
         progress: candidate.totalSteps ? Math.floor(candidate.completedSteps * 100 / candidate.totalSteps) : 0 },
       observedSummary: JSON.stringify(candidate),
-    }, input.localTaskId);
+    }, localTaskId);
   });
   app.get("/api/workbench/board/projects/:id/official", async (request, reply) => {
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);

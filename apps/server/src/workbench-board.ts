@@ -18,7 +18,7 @@ import {
   updateWorkbenchRepository,
   type ConversationTaskProject,
 } from "./store.js";
-import { nativeConversationId, nativeProjectId, projectConflict, requireNativeProject } from "./workbench-project.js";
+import { nativeConversationId, nativeProjectId, projectConflict, readNativeProjectDetails, requireNativeProject } from "./workbench-project.js";
 
 const prefix = "/api/workbench/board";
 const idParam = z.object({ id: z.string().uuid() });
@@ -77,7 +77,7 @@ const relationBody = z.object({
   summary: z.string().trim().max(500).default(""),
 }).strict();
 
-async function verifyConversationTaskSource(account: string, project: ConversationTaskProject, upstreamConversationId: string) {
+export async function verifyConversationTaskSource(account: string, project: ConversationTaskProject | undefined, upstreamConversationId: string) {
   if (account === "default") throw projectConflict("请先核实当前 ChatGPT 账号。");
   const revision = getSessionRevision();
   const signal = AbortSignal.timeout(20_000);
@@ -100,16 +100,34 @@ async function verifyConversationTaskSource(account: string, project: Conversati
     throw projectConflict("ChatGPT 未能核实这条对话所属的 Project。");
   }
   const nativeProject = upstreamGizmoId && nativeProjectId.test(upstreamGizmoId) ? upstreamGizmoId : null;
-  if (project.upstreamProjectId !== nativeProject) {
+  if (project && project.upstreamProjectId !== nativeProject) {
     throw projectConflict("这条对话属于另一个 ChatGPT Project，请检查任务所属项目的绑定。");
   }
+  if (!project) {
+    const { projects } = getWorkbenchBoard(account);
+    const bound = projects.filter(({ threads }) => threads.some((thread) => thread.upstreamConversationId === upstreamConversationId));
+    const matching = bound.length ? bound : projects.filter((item) => item.upstreamProjectId === nativeProject &&
+      (nativeProject !== null || item.name === "未分组任务"));
+    if (matching.length > 1 || (matching[0] && matching[0].upstreamProjectId !== nativeProject)) {
+      throw projectConflict("这条对话的项目关联需要核对，请先检查现有对话。");
+    }
+    if (matching[0]) {
+      project = getWorkbenchProject(account, matching[0].id);
+      if (!project || project.upstreamProjectId !== nativeProject) throw projectConflict("项目已变更，请刷新后再关联。");
+    }
+  }
   if (nativeProject) {
-    await requireNativeProject(client, nativeProject,
-      "requireProjectOnlyMemory" in project && project.requireProjectOnlyMemory === true, signal);
+    if (project) {
+      await requireNativeProject(client, nativeProject,
+        "requireProjectOnlyMemory" in project && project.requireProjectOnlyMemory === true, signal);
+    } else {
+      const details = await readNativeProjectDetails(client, nativeProject, signal);
+      project = { name: details.name ?? "ChatGPT 项目", upstreamProjectId: nativeProject };
+    }
   }
   signal.throwIfAborted();
   assertSessionRevision(revision);
-  return { upstreamConversationId, snapshot, project, upstreamGizmoId };
+  return { upstreamConversationId, snapshot, project: project ?? { name: "未分组任务", upstreamProjectId: null }, upstreamGizmoId };
 }
 
 export function registerWorkbenchBoardRoutes(app: FastifyInstance, accountKey: () => string, followBinding?: BoardFollowBinding): void {

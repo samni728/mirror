@@ -11,18 +11,22 @@ export function projectConflict(message: string): Error {
   return Object.assign(new Error(message), { statusCode: 409 });
 }
 
-export async function readNativeProject(client: ChatGptBackendClient, id: string, signal: AbortSignal) {
+export async function readNativeProjectDetails(client: ChatGptBackendClient, id: string, signal: AbortSignal) {
   const raw = await client.fetchGizmo(id, signal);
   const outer = record(raw.gizmo);
   const project = record(outer?.gizmo) ?? outer ?? raw;
   if (project.id !== id) throw projectConflict("ChatGPT did not verify the selected Project");
-  if (Object.hasOwn(project, "memory_scope")) {
-    if (project.memory_scope === "global") return "default";
-    if (project.memory_scope === "project_v2") return "project_only";
-    return "unknown";
-  }
-  const mode = project.memory_mode;
-  return mode === "default" || mode === "project_only" ? mode : "unknown";
+  const display = record(project.display);
+  const name = [display?.name, project.name, project.title].find((value): value is string =>
+    typeof value === "string" && Boolean(value.trim()))?.trim().slice(0, 120);
+  const mode = Object.hasOwn(project, "memory_scope")
+    ? project.memory_scope === "global" ? "default" : project.memory_scope === "project_v2" ? "project_only" : "unknown"
+    : project.memory_mode === "default" || project.memory_mode === "project_only" ? project.memory_mode : "unknown";
+  return { name, mode };
+}
+
+export async function readNativeProject(client: ChatGptBackendClient, id: string, signal: AbortSignal) {
+  return (await readNativeProjectDetails(client, id, signal)).mode;
 }
 
 export async function requireNativeProject(

@@ -474,7 +474,7 @@ test("puts unassigned official blockers in the same queue and assigns one by its
   const project = { id: "project-a", name: "发布", upstreamProjectId: null, threads: [] };
   const assignment: unknown[] = [];
   const linked = { id: "plan-a", projectId: project.id, title: task.title, state: "blocked", progress: 40,
-    dueDate: null, threadId: null, updatedAt: task.observedAt };
+    dueDate: null, threadId: "same-original-thread", updatedAt: task.observedAt };
   await page.route("**/api/workbench/board**", async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname.endsWith("/official/assign")) {
@@ -482,7 +482,7 @@ test("puts unassigned official blockers in the same queue and assigns one by its
       return route.fulfill({ json: linked });
     }
     if (pathname.endsWith("/official")) return route.fulfill({ json: {
-      tasks: assignment.length ? [{ ...task, localTaskId: linked.id, projectId: project.id, available: false, enabled: false }] : [],
+      tasks: assignment.length ? [{ ...task, localTaskId: linked.id, projectId: project.id, threadId: linked.threadId, available: false, enabled: false }] : [],
       unassigned: assignment.length ? [] : [task],
       inventorySources: [{ nodeId: task.nodeId, name: "Mac M2", state: "read", limitReached: true, observedAt: task.observedAt }],
     } });
@@ -496,11 +496,11 @@ test("puts unassigned official blockers in the same queue and assigns one by its
   const row = page.getByRole("listitem").filter({ hasText: task.title });
   await expect(row.getByText("等待验收文件")).toBeVisible();
   await expect(row.getByRole("checkbox", { name: /自动跟进/ })).toHaveCount(0);
-  await row.getByRole("button", { name: "归入项目" }).click();
-  await row.getByLabel("项目").selectOption(project.id);
-  await row.getByRole("button", { name: "保存归属" }).click();
-  await expect(page.getByRole("region", { name: "任务列表" }).getByRole("button", { name: "关联原对话" })).toBeVisible();
-  expect(assignment).toEqual([{ nodeId: task.nodeId, taskId: task.taskId, projectId: project.id }]);
+  await row.getByRole("button", { name: "打开任务" }).click();
+  await row.getByLabel("原对话链接").fill("https://chatgpt.com/c/verified-original");
+  await row.getByRole("button", { name: "关联原对话" }).click();
+  await expect(row.getByRole("link", { name: "继续对话" })).toHaveAttribute("href", "/mirror/workbench?thread=same-original-thread");
+  expect(assignment).toEqual([{ nodeId: task.nodeId, taskId: task.taskId, upstreamConversationId: "verified-original" }]);
 });
 
 test("finds a Task ID beyond the first page and jumps to a matching original conversation", async ({ page }) => {
