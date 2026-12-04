@@ -67,7 +67,7 @@ function seed() {
   return conversationId;
 }
 
-function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, nativeTool, batchTasks = [] }) {
+function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, nativeTool, batchTasks = [], completeChain }) {
   const saved = globalThis.fetch;
   const stub = stubBackend(account, { sent, turnFrames: () => [assistantAddFrame(upstreamId, "new-tip", "private-model-response"), "[DONE]"] });
   let userId;
@@ -100,6 +100,13 @@ function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, n
         parent = response;
       }
       mapping["new-tip"] = node("new-tip", parent, "assistant");
+      if (completeChain) {
+        mapping[userId].message.recipient = "all";
+        Object.assign(mapping["new-tip"].message, { recipient: "all", end_turn: true,
+          content: { content_type: "text", parts: ["Checked"] } });
+        for (const item of Object.values(mapping)) item.children = [];
+        for (const [id, item] of Object.entries(mapping)) mapping[item.parent]?.children.push(id);
+      }
       return Response.json({ conversation_id: upstreamId, gizmo_id: projectId, current_node: "new-tip", mapping });
     }
     if (pathname.endsWith(`/conversation/${upstreamId}`)) return Response.json({
@@ -343,6 +350,62 @@ test.describe("server / workbench scheduled continuation", () => {
       assert.match(prompt, /^@nexusdock /);
       for (const task of tasks) for (const value of Object.values(task)) assert.ok(prompt.includes(value));
       assert.doesNotMatch(prompt, /local-project-secret|local-memory-secret/);
+    } finally {
+      restore();
+      await app.close();
+    }
+  });
+
+  test("a scheduled inspection verifies two read-only task receipts without authorizing continuation", async () => {
+    seed();
+    writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
+    process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
+    process.env.MIRROR_WORKBENCH_ONLY = "1";
+    const app = await buildApp();
+    const tasks = [
+      { node_id: "node_h200", task_id: "tsk_mirror" },
+      { node_id: "node_mac_m2", task_id: "tsk_board" },
+    ];
+    const sent = [];
+    const restore = installBackend({ sent, nativeTool: "paired", batchTasks: tasks, completeChain: true });
+    const body = { idempotency_key: "de".repeat(32), conversation_id: upstreamId, project_id: projectId, mode: "inspect", tasks };
+    try {
+      assert.equal((await post(app, body)).statusCode, 200);
+      const complete = { ...reply(body, "completed", "verified_read_only"), nexus_tool_verified: true };
+      assert.deepEqual(await terminal(app, body), complete);
+      assert.deepEqual((await post(app, { ...body, tasks: tasks.slice().reverse() })).json(), complete);
+      const { mode: _mode, ...other } = body;
+      const resume = { ...other, tasks: tasks.map(task => ({ ...task, nexus_project: "mirror", step_id: "step_01" })) };
+      assert.deepEqual((await post(app, resume)).json(), reply(resume, "not_dispatched", "key_scope_mismatch"));
+      const turns = sent.filter(({ pathname }) => pathname.endsWith("/f/conversation"));
+      assert.equal(turns.length, 1);
+      const prompt = turns[0].body.messages[0].content.parts[0];
+      assert.match(prompt, /action=get/);
+      assert.doesNotMatch(prompt, /Dispatch each approved step/);
+      assert.deepEqual(readScheduledFollowProofs(body).map(({nodeId,taskId,readOnlyTurn}) => [nodeId,taskId,readOnlyTurn]),
+        tasks.map(({node_id,task_id}) => [node_id,task_id,true]));
+    } finally {
+      restore();
+      await app.close();
+    }
+  });
+
+  test("a scheduled inspection holds a batch that is missing a second task reply", async () => {
+    seed();
+    writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
+    process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
+    process.env.MIRROR_WORKBENCH_ONLY = "1";
+    const app = await buildApp();
+    const tasks = [{ node_id: "node_h200", task_id: "tsk_mirror" }, { node_id: "node_h213", task_id: "tsk_h213" }];
+    const sent = [];
+    const restore = installBackend({ sent, nativeTool: "paired", batchTasks: tasks.slice(0, 1), completeChain: true });
+    const body = { idempotency_key: "df".repeat(32), conversation_id: upstreamId, project_id: projectId, mode: "inspect", tasks };
+    try {
+      assert.equal((await post(app, body)).statusCode, 200);
+      const uncertain = reply(body, "uncertain", "outcome_unknown");
+      assert.deepEqual(await terminal(app, body), uncertain);
+      assert.deepEqual((await post(app, body)).json(), uncertain);
+      assert.equal(sent.filter(({ pathname }) => pathname.endsWith("/f/conversation")).length, 1);
     } finally {
       restore();
       await app.close();
