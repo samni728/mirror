@@ -4,10 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance } from "fastify";
 import { assessBoardFollowTask, type BoardScheduleHold } from "./board-follow-readiness.js";
 import { z } from "zod";
-import { findVerifiedWorkbenchThread, fingerprintValue, getSession } from "./store.js";
-import { listLiveNexusTasks } from "./workbench-nexus-task-sync.js";
+import { findVerifiedWorkbenchThread, fingerprintValue, getSession, getWorkbenchBoard } from "./store.js";
+import { listLiveNexusTasks, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
 import type { NativeReceipt } from "./workbench-native.js";
-import { hasFollowProofForEachTask, hasVerifiedReadOnlyFollow, hasVerifiedUnsentFollow, readScheduledFollowProofs, recheckScheduledFollow, type FollowResult, type OfficialTaskReference,
+import { hasFollowProofForEachTask, hasVerifiedReadOnlyFollow, hasVerifiedUnsentFollow, readExternalWorkbenchFollows, readScheduledFollowProofs, recheckScheduledFollow, type FollowResult, type OfficialTaskReference,
   type ScheduledFollowInput, type WorkbenchFollowRunner } from "./workbench-follow.js";
 import { nativeProjectId } from "./workbench-project.js";
 
@@ -285,7 +285,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     }
   });
 
-  function readFollowTasks(account: string) {
+  function readLocalFollowTasks(account: string) {
     if (closed || !db || !settings || settings.accountId !== account || getSession()?.accountId !== account) return [];
     const rows = db.prepare(`SELECT m.local_project_id AS projectId, m.node_id AS nodeId, m.task_id AS taskId,
       b.native_project_id AS nativeProjectId, b.conversation_id AS upstreamConversationId,
@@ -322,6 +322,34 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
     });
   }
 
+  function readFollowTasks(account: string) {
+    const local = readLocalFollowTasks(account);
+    const external = readExternalWorkbenchFollows(account, runFollow);
+    if (!external.length) return local;
+    const official = new Map(readLiveBoardTasks(account, getWorkbenchBoard(account).projects)
+      .filter((task) => task.officialProjectVerified)
+      .map((task) => [`${task.nexusProject}/${task.nodeId}/${task.taskId}`, task.projectId]));
+    const base = process.env.MIRROR_WORKBENCH_ONLY === "1" ? "https://chatgpt.com" : "";
+    const externalTasks = external.flatMap(({ body, state, updatedAt, proofs }) => body.tasks.flatMap((task) => {
+      const projectId = official.get(`${task.nexus_project}/${task.node_id}/${task.task_id}`);
+      if (!projectId) return [];
+      return [{ projectId, nodeId: task.node_id, taskId: task.task_id, stepId: task.step_id,
+        batchId: body.idempotency_key, source: "nexus_core" as const, state: state.state, reason: state.reason ?? null, updatedAt,
+        coordinationPath: `${base}/g/${encodeURIComponent(body.project_id)}/c/${encodeURIComponent(body.conversation_id)}`,
+        receipts: proofs.filter((proof) => proof.nodeId === task.node_id && proof.taskId === task.task_id)
+          .map(({ report: _reported, ...proof }) => proof),
+        reportedOutcome: undefined,
+      }];
+    }));
+    const seen = new Set<string>();
+    return [...local, ...externalTasks].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).filter((row) => {
+      const key = `${row.projectId}/${row.nodeId}/${row.taskId}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
   function readFollowAttention(account: string): BoardFollowAttention[] {
     return readFollowTasks(account).flatMap<BoardFollowAttention>(({ projectId, nodeId, taskId, coordinationPath, state, receipts, reportedOutcome }) => {
       const scope = { projectId, nodeId, taskId, coordinationPath: coordinationPath ?? null };
@@ -338,7 +366,7 @@ export function registerBoardFollowScheduler(app: FastifyInstance, runFollow: Wo
   app.get("/api/workbench/board/follow-status", (_req, reply) => {
     const account = accountKey();
     reply.header("Cache-Control", "no-store");
-    if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: [] };
+    if (!db || !settings || settings.accountId !== account) return { configured: false, tasks: readFollowTasks(account) };
     const hold = holdReason(account);
     return { configured: true, intervalSeconds: settings.intervalSeconds, conversationId: settings.conversationId, tasks: readFollowTasks(account),
       ...(hold && { holdReason: hold }) };

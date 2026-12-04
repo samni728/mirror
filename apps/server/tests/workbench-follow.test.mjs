@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -59,7 +60,7 @@ function seed() {
   return conversationId;
 }
 
-function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, nativeTool }) {
+function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, nativeTool, batchTasks = [] }) {
   const saved = globalThis.fetch;
   const stub = stubBackend(account, { sent, turnFrames: () => [assistantAddFrame(upstreamId, "new-tip", "private-model-response"), "[DONE]"] });
   let userId;
@@ -72,14 +73,27 @@ function installBackend({ sent = [], wait, wrongMembership, failAfterDispatch, n
       const node = (id, parent, role, fields = {}) => ({
         parent, message: { id, author: { role, ...(role === "tool" ? { name: bridge } : {}) }, status: "finished_successfully", ...fields },
       });
-      return Response.json({ conversation_id: upstreamId, gizmo_id: projectId, current_node: "new-tip", mapping: {
+      const mapping = {
         [userId]: node(userId, "known-tip", "user"),
         call: node("call", userId, "assistant", { recipient: bridge, metadata: { turn_id: "turn-a", connector_tool_payload: { path: resource } } }),
         response: node("response", "call", "tool", { metadata: {
           turn_id: nativeTool === "paired" ? "turn-a" : "different-turn", invoked_resource: { app_name: "nexusdock", resource_uri: resource },
         } }),
-        "new-tip": node("new-tip", "response", "assistant"),
-      } });
+      };
+      let parent = "response";
+      for (const [index, task] of batchTasks.entries()) {
+        const call = `task-call-${index}`, response = `task-result-${index}`;
+        const taskResource = resource.replace("agentdock_context", "task_manage");
+        mapping[call] = node(call, parent, "assistant", { recipient: bridge, metadata: { turn_id: "turn-a",
+          connector_tool_payload: { path: taskResource, args: { action: "get", ...task } },
+        } });
+        mapping[response] = node(response, call, "tool", { metadata: { turn_id: "turn-a",
+          invoked_resource: { app_name: "nexusdock", resource_uri: taskResource },
+        } });
+        parent = response;
+      }
+      mapping["new-tip"] = node("new-tip", parent, "assistant");
+      return Response.json({ conversation_id: upstreamId, gizmo_id: projectId, current_node: "new-tip", mapping });
     }
     if (pathname.endsWith(`/conversation/${upstreamId}`)) return Response.json({
       conversation_id: upstreamId, gizmo_id: wrongMembership ? null : projectId, current_node: "known-tip", mapping: {},
@@ -323,6 +337,97 @@ test.describe("server / workbench scheduled continuation", () => {
       for (const task of tasks) for (const value of Object.values(task)) assert.ok(prompt.includes(value));
       assert.doesNotMatch(prompt, /local-project-secret|local-memory-secret/);
     } finally {
+      restore();
+      await app.close();
+    }
+  });
+
+  test("the board restores Core batch receipts without starting its own scheduler", async () => {
+    const localId = seed();
+    writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
+    process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
+    delete process.env.MIRROR_WORKBENCH_ONLY;
+    const probe = createServer();
+    await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = probe.address().port;
+    await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+    process.env.MIRROR_WORKBENCH_FOLLOW_PORT = String(port);
+    const officialProject = store.createWorkbenchProject(account, {
+      name: "Official project", model: "model-a", folder: "", instructions: "", memory: "",
+    });
+    const task = { nexus_project: "mirror", node_id: "node_h200", task_id: "tsk_1234567890abcdef", step_id: "step_02" };
+    const unlinked = { ...task, task_id: "tsk_ffffffffffffffff" };
+    const body = { idempotency_key: "c".repeat(64), conversation_id: upstreamId, project_id: projectId, tasks: [task, unlinked] };
+    const nexusConfig = path.join(dir, "official-task-config");
+    const endpoint = "https://nexus-follow.example/mcp";
+    const oauthSessionFile = path.join(dir, "board-oauth");
+    const observedAt = new Date().toISOString();
+    const target = { projectId: officialProject.id, nexusProject: task.nexus_project, nodeId: task.node_id, taskId: task.task_id };
+    const targetScope = { ...target, endpointFingerprint: store.fingerprintValue([endpoint, oauthSessionFile]) };
+    store.storeLiveNexusTask(account, targetScope, { title: "Official task", status: "active", phase: "execute",
+      stepId: task.step_id, stepStatus: "pending", checkpointVersion: observedAt, officialProjectVerified: true,
+      completedSteps: 1, totalSteps: 2, progress: 50, review: "not_started", observedAt, updatedAt: observedAt }, observedAt);
+    const writeConfig = (nexusProject) => writeFileSync(nexusConfig, JSON.stringify({
+      accountId: account, url: endpoint, oauthSessionFile, targets: [{ ...target, nexusProject }],
+    }), { mode: 0o600 });
+    writeConfig(target.nexusProject);
+    process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = nexusConfig;
+    const sent = [];
+    const restore = installBackend({ sent, nativeTool: "paired", batchTasks: [task, unlinked] });
+    let app = await buildApp();
+    function privateRequest(body, headers = auth, url = route) {
+      return new Promise((resolve, reject) => {
+        const req = request({ host: "127.0.0.1", port, method: "POST", path: url,
+          headers: { "Content-Type": "application/json", ...headers } }, (res) => {
+          let received = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => { received += chunk; });
+          res.on("error", reject);
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(received) }));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+    }
+    const readBoard = async () => {
+      const response = await app.inject({ url: "/api/workbench/board/follow-status", headers: control });
+      assert.equal(response.statusCode, 200, response.body);
+      return response.json();
+    };
+    try {
+      assert.equal((await post(app, body)).statusCode, 404);
+      assert.deepEqual(await readBoard(), { configured: false, tasks: [] });
+      assert.equal((await privateRequest(body, control)).status, 401);
+      assert.equal((await privateRequest(body, { ...auth, origin: "http://localhost" })).status, 403);
+      assert.equal((await privateRequest(body, auth, "/api/workbench/projects")).status, 404);
+      assert.deepEqual(await privateRequest(body), { status: 200, body: reply(body, "in_progress") });
+      const deadline = Date.now() + 5000;
+      let result;
+      do {
+        result = (await privateRequest({ ...body, status_only: true })).body;
+        if (result.state !== "in_progress") break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } while (Date.now() < deadline);
+      assert.equal(result.state, "completed");
+      await app.close();
+      app = await buildApp();
+      const { configured, tasks } = await readBoard();
+      assert.equal(configured, false);
+      assert.deepEqual(tasks.map(({ projectId, nodeId, taskId, stepId, state, batchId, source, coordinationPath, receipts }) =>
+        [projectId, nodeId, taskId, stepId, state, batchId, source, coordinationPath, receipts.map(({ resultId }) => resultId)]), [
+          [target.projectId, task.node_id, task.task_id, task.step_id, "completed", body.idempotency_key, "nexus_core",
+            `/g/${projectId}/c/${upstreamId}`, ["task-result-0"]],
+        ]);
+      assert.equal(sent.filter(({ pathname }) => pathname.endsWith("/f/conversation")).length, 1);
+      writeConfig("different-official-project");
+      assert.deepEqual(await readBoard(), { configured: false, tasks: [] });
+      writeConfig(target.nexusProject);
+      store.setWorkbenchVerifiedProject(localId, null);
+      assert.deepEqual(await readBoard(), { configured: false, tasks: [] });
+    } finally {
+      delete process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
+      delete process.env.MIRROR_WORKBENCH_FOLLOW_PORT;
+      process.env.MIRROR_WORKBENCH_ONLY = "1";
       restore();
       await app.close();
     }

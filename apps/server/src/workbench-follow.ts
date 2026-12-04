@@ -1,12 +1,13 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage } from "node:http";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { readScheduledFollowConversation, runChat, workbenchConversationBusy } from "./chat-service.js";
 import { bearerToken, configuredApiKeys, tokenMatches } from "./security.js";
 import {
   enterWorkbenchFollow, findVerifiedWorkbenchThread, fingerprintValue, finishWorkbenchFollow, getSession,
-  getWorkbenchFollowReceipt, markWorkbenchFollowDispatch, readWorkbenchFollowRecovery, recoverWorkbenchFollowReceipt,
+  getWorkbenchFollowReceipt, listExternalWorkbenchFollows, markWorkbenchFollowDispatch, readWorkbenchFollowRecovery, recoverWorkbenchFollowReceipt,
   releaseWorkbenchFollowPreflight, type WorkbenchFollowReceipt,
 } from "./store.js";
 import { followReportedOutcomes, recoverWorkbenchNexusTurn, workbenchNexusPrompt, type NativeReceipt } from "./workbench-native.js";
@@ -36,9 +37,9 @@ const sharedFollow = followScope.extend({
 }).strict();
 const requestBody = z.union([singleFollow, sharedFollow]);
 
-export function loadWorkbenchFollowToken(workbenchOnly: boolean): string | undefined {
+export function loadWorkbenchFollowToken(enabled: boolean): string | undefined {
   const file = process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE;
-  if (!workbenchOnly || !file) return;
+  if (!enabled || !file) return;
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -94,6 +95,23 @@ function scopedFollowProofs(body: ResumeBody, proofs: NativeReceipt[]): NativeRe
     targets.set(key, count + 1);
     seen.add(proof.resultId);
     return true;
+  });
+}
+
+export function readExternalWorkbenchFollows(accountId: string, runFollow: WorkbenchFollowRunner) {
+  if (getSession()?.accountId !== accountId) return [];
+  return listExternalWorkbenchFollows(accountId).flatMap(({ scope, updatedAt }) => {
+    let value: unknown;
+    try { value = JSON.parse(scope); }
+    catch { return []; }
+    const parsed = sharedFollow.safeParse(value);
+    if (!parsed.success) return [];
+    const body = parsed.data;
+    if (!findVerifiedWorkbenchThread(accountId, body.project_id, body.conversation_id)) return [];
+    const state = runFollow({ ...body, status_only: true }, { observeOnly: true });
+    if (state.reason === "key_scope_mismatch" || state.reason === "no_receipt") return [];
+    const proofs = readScheduledFollowProofs(body);
+    return [{ body, state, updatedAt, proofs }];
   });
 }
 
@@ -216,6 +234,8 @@ export type FollowResult = ReturnType<typeof result> & { nexus_tool_verified?: b
 type RunOptions = {
   stillEnabled?: () => boolean;
   onFinish?: (response: FollowResult, receipts: NativeReceipt[]) => void;
+  external?: boolean;
+  observeOnly?: boolean;
 };
 
 function createWorkbenchFollowRunner(logError: () => void) {
@@ -243,7 +263,7 @@ function createWorkbenchFollowRunner(logError: () => void) {
     const scopeHash = fingerprintValue([accountId, canonicalScope]);
     const prior = getWorkbenchFollowReceipt(key);
     if (statusOnly) {
-      if (prior?.scopeHash === scopeHash && prior.state === "entered" && prior.dispatchPhase === "preflight" && !active.has(key)) {
+      if (!options?.observeOnly && prior?.scopeHash === scopeHash && prior.state === "entered" && prior.dispatchPhase === "preflight" && !active.has(key)) {
         // The fence makes an expired worker unable to start the provider request.
         releaseWorkbenchFollowPreflight(key, scopeHash, new Date(Date.now() - preflightLeaseMs).toISOString());
         return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
@@ -258,7 +278,8 @@ function createWorkbenchFollowRunner(logError: () => void) {
     if (options?.stillEnabled && !options.stillEnabled()) return result(body, "not_dispatched", "preflight_rejected");
     if (prior && workbenchConversationBusy(conversationId)) return readResult(body, scopeHash, prior);
     const owner = randomUUID();
-    if (!enterWorkbenchFollow(key, scopeHash, owner)) return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
+    const external = options?.external && "tasks" in body ? { accountId, scope: JSON.stringify(body) } : undefined;
+    if (!enterWorkbenchFollow(key, scopeHash, owner, external)) return readResult(body, scopeHash, getWorkbenchFollowReceipt(key));
     if (workbenchConversationBusy(conversationId)) {
       finishWorkbenchFollow(key, { state: "not_dispatched", reason: "active_turn" }, owner);
       return result(body, "not_dispatched", "active_turn");
@@ -300,13 +321,14 @@ function createWorkbenchFollowRunner(logError: () => void) {
 
 export type WorkbenchFollowRunner = ReturnType<typeof createWorkbenchFollowRunner>;
 
-export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?: string): WorkbenchFollowRunner {
+export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?: string,
+  privateIngress?: (request: IncomingMessage) => boolean): WorkbenchFollowRunner {
   const runFollow = createWorkbenchFollowRunner(() => app.log.error("Could not persist scheduled Follow outcome"));
   app.post(followResumePath, {
     bodyLimit: 4096,
     preHandler: async (req, reply) => {
       reply.header("Cache-Control", "no-store");
-      if (!serviceToken) return reply.code(404).send({ error: "follow_unavailable" });
+      if (!serviceToken || (privateIngress && !privateIngress(req.raw))) return reply.code(404).send({ error: "follow_unavailable" });
       if (req.headers.origin !== undefined || req.headers.cookie !== undefined || req.headers["sec-fetch-site"] !== undefined) {
         return reply.code(403).send({ error: "browser_request_rejected" });
       }
@@ -317,7 +339,32 @@ export function registerWorkbenchFollowRoute(app: FastifyInstance, serviceToken?
   }, async (req, reply) => {
     const parsed = requestBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "invalid_request" });
-    return runFollow(parsed.data);
+    return runFollow(parsed.data, { external: true });
   });
   return runFollow;
+}
+
+export function servePrivateWorkbenchFollow(app: FastifyInstance, port: number) {
+  const privateRequests = new WeakSet<IncomingMessage>();
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
+    if (request.method !== "POST" || request.url !== followResumePath) {
+      response.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store", Connection: "close" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+    privateRequests.add(request);
+    app.routing(request, response);
+  });
+  app.addHook("onReady", () => new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  }));
+  app.addHook("onClose", () => new Promise<void>((resolve, reject) => {
+    if (!server.listening) { resolve(); return; }
+    server.close((error) => error ? reject(error) : resolve());
+  }));
+  return (request: IncomingMessage) => privateRequests.has(request);
 }

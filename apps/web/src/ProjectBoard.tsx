@@ -45,6 +45,7 @@ type ScheduledReceipt = { resultId: string; callId: string; action?: string };
 type FollowTask = {
   projectId: string; taskId: string; nodeId: string; stepId: string; batchId: string; state: string; reason: string | null;
   updatedAt: string; receipts: ScheduledReceipt[]; coordinationPath?: string | null; retryable?: boolean;
+  source?: "nexus_core";
   reportedOutcome?: keyof typeof agentOutcomeLabels;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
@@ -930,7 +931,7 @@ export default function ProjectBoard() {
                       : <button type="button" onClick={() => select(row.projectId)}>查看项目</button>}
                   {(needsReceiptReview(row) || needsReportedHandoff(row)) && receiptPath && <a href={receiptPath}
                     target={embedded ? "_top" : undefined}>查看调度对话</a>}
-                  {receipt && needsReceiptReview(row) && <button type="button" aria-label={`核对回执 ${row.title}`}
+                  {receipt && receipt.source !== "nexus_core" && needsReceiptReview(row) && <button type="button" aria-label={`核对回执 ${row.title}`}
                     disabled={Boolean(checkingReceipt)} onClick={() => void recheckReceipt(receipt.batchId)}>
                     {checkingReceipt === receipt.batchId ? "正在核对…" : "核对回执"}
                   </button>}
@@ -966,6 +967,8 @@ export default function ProjectBoard() {
                   <small>Task ID <code>{evidence.taskId}</code>{task?.stepId && <> · 步骤 <code>{task.stepId}</code></>}</small>
                   {receipt && <small>{receipt.stepId} · {new Date(receipt.updatedAt).toLocaleString()}</small>}
                   {receipt?.receipts.map((result) => <small key={result.resultId}>{result.action === "get" ? "官方任务查询回执" : "NexusDock 工具回执"} · {result.resultId}</small>)}
+                  {receipt?.source === "nexus_core" && receipt.coordinationPath &&
+                    <a href={receipt.coordinationPath} target={embedded ? "_top" : undefined}>查看本次调度对话</a>}
                 </details>}
               </li>;
             })}</ul>

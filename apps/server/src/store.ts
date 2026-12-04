@@ -1044,14 +1044,22 @@ export function getWorkbenchFollowReceipt(key: string): WorkbenchFollowReceipt |
     ? { ...receipt, nexusToolVerified: nativeEvidence === 1 } : receipt;
 }
 
-export function enterWorkbenchFollow(key: string, scopeHash: string, owner?: string): boolean {
+export function enterWorkbenchFollow(key: string, scopeHash: string, owner?: string,
+  external?: { accountId: string; scope: string }): boolean {
   return db.prepare(`
-    INSERT INTO workbench_follow_receipts (idempotency_key, scope_hash, state, updated_at, dispatch_owner)
-    VALUES (?, ?, 'entered', ?, ?) ON CONFLICT (idempotency_key) DO UPDATE
+    INSERT INTO workbench_follow_receipts (idempotency_key, scope_hash, state, updated_at, dispatch_owner, external_account_id, external_scope_json)
+    VALUES (?, ?, 'entered', ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO UPDATE
     SET dispatch_owner = excluded.dispatch_owner, updated_at = excluded.updated_at
     WHERE workbench_follow_receipts.state = 'entered' AND workbench_follow_receipts.dispatch_owner = 'released'
       AND workbench_follow_receipts.scope_hash = excluded.scope_hash AND excluded.dispatch_owner IS NOT NULL
-  `).run(key, scopeHash, new Date().toISOString(), owner ? `preflight:${owner}` : null).changes === 1;
+  `).run(key, scopeHash, new Date().toISOString(), owner ? `preflight:${owner}` : null,
+    external?.accountId ?? null, external?.scope ?? null).changes === 1;
+}
+
+export function listExternalWorkbenchFollows(accountId: string) {
+  return db.prepare(`SELECT external_scope_json AS scope, updated_at AS updatedAt FROM workbench_follow_receipts
+    WHERE external_account_id = ? ORDER BY updated_at DESC, idempotency_key DESC LIMIT 160`).all(accountId) as
+    Array<{ scope: string; updatedAt: string }>;
 }
 
 export function releaseWorkbenchFollowPreflight(key: string, scopeHash: string, expiredBefore: string): boolean {

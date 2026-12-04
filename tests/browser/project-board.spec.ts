@@ -464,4 +464,31 @@ test("shows a native query receipt on its matching task and links to the source 
   await expect(page.getByRole("listitem").filter({ hasText: "另一设备的任务" }).getByText("原生查询回执", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "可交给 Agent 0", exact: true })).toBeVisible();
 });
+
+test("opens a Core receipt in its original Task conversation from the matching row", async ({ page }) => {
+  const projectId = "mirror";
+  const taskId = "tsk_1234567890abcdef";
+  const task = { projectId, taskId, title: "同步项目进度", status: "active", phase: "execute", completedSteps: 1, totalSteps: 2,
+    review: "not_started", available: true, enabled: false, officialProjectVerified: true };
+  const coordinationPath = "/g/g-p-012345678901234567890123456789ab/c/shared-task-conversation";
+  await page.route("**/api/workbench/board**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/official")) return route.fulfill({ json: { tasks: [{ ...task, nodeId: "node_h200" },
+      { ...task, nodeId: "node_other", title: "另一设备的任务" }] } });
+    if (pathname.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [{
+      projectId, nodeId: "node_h200", taskId, stepId: "check", batchId: "core-batch", source: "nexus_core",
+      state: "completed", reason: "verified_read_only", updatedAt: "2026-12-03T20:00:00Z", coordinationPath,
+      receipts: [{ resultId: "verified-core-result", callId: "core-call", action: "get" }],
+    }] } });
+    if (pathname.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false } });
+    return route.fulfill({ json: { projects: [{ id: projectId, name: "Mirror", threads: [] }], tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  const row = page.getByRole("listitem").filter({ hasText: "同步项目进度" });
+  await row.getByText("已收到任务查询回执", { exact: true }).click();
+  await expect(row.getByText("官方任务查询回执 · verified-core-result", { exact: true })).toBeVisible();
+  await expect(row.getByRole("link", { name: "查看本次调度对话" })).toHaveAttribute("href", coordinationPath);
+  await expect(row.getByText("进行中", { exact: true })).toBeVisible();
+  await expect(page.getByRole("listitem").filter({ hasText: "另一设备的任务" }).getByText(/verified-core-result/)).toHaveCount(0);
+});
 });

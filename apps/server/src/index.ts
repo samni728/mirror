@@ -9,7 +9,7 @@ import { registerWorkbenchDailyBrief } from "./workbench-daily-brief.js";
 import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
 import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
 import { registerLiveNexusBoard, startNexusTaskSync } from "./workbench-nexus-task-sync.js";
-import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute } from "./workbench-follow.js";
+import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute, servePrivateWorkbenchFollow } from "./workbench-follow.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
 import { apiError, recordFailure } from "./api-errors.js";
@@ -103,7 +103,13 @@ function isPublicApiPath(url: string): boolean {
 
 export async function buildApp() {
 const workbenchOnly = process.env.MIRROR_WORKBENCH_ONLY === "1";
-const followServiceToken = loadWorkbenchFollowToken(workbenchOnly);
+const followPortValue = workbenchOnly ? undefined : process.env.MIRROR_WORKBENCH_FOLLOW_PORT?.trim();
+const followPort = followPortValue ? Number(followPortValue) : undefined;
+if (followPortValue && (!/^\d+$/.test(followPortValue) || !Number.isInteger(followPort) || followPort! < 1024 || followPort! > 65535)) {
+  throw new Error("MIRROR_WORKBENCH_FOLLOW_PORT must be a TCP port between 1024 and 65535");
+}
+const followServiceToken = loadWorkbenchFollowToken(workbenchOnly || followPort !== undefined);
+if (followPort !== undefined && !followServiceToken) throw new Error("A private Follow port requires its dedicated service token file");
 const app = Fastify({
   trustProxy: process.env.MIRROR_TRUST_PROXY ? process.env.MIRROR_TRUST_PROXY.split(",").map(x => x.trim()).filter(Boolean) : false,
   logger: {
@@ -556,8 +562,10 @@ async function streamChat(req: FastifyRequest, reply: FastifyReply, options: Run
   }
 }
 
-const runFollow = registerWorkbenchFollowRoute(app, followServiceToken);
+const privateFollowIngress = followPort === undefined ? undefined : servePrivateWorkbenchFollow(app, followPort);
+const runFollow = registerWorkbenchFollowRoute(app, followServiceToken, privateFollowIngress);
 const { holdReason: boardScheduleHold, binding: boardFollowBinding, readFollowAttention } = registerBoardFollowScheduler(app, runFollow, accountKey);
+if (privateFollowIngress && boardFollowBinding) throw new Error("NexusDock Core Follow and Mirror's timer cannot both own continuation");
 registerWorkbenchRoutes(app, accountKey, streamChat, boardFollowBinding);
 registerBoardGitHub(app, accountKey);
 registerBoardNexusEvidence(app, accountKey);

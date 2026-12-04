@@ -203,6 +203,14 @@ const migrations = [
       );
     `);
   },
+  function workbenchExternalFollowScope(db: DatabaseSync): void {
+    db.exec(`
+      ALTER TABLE workbench_follow_receipts ADD COLUMN external_account_id TEXT;
+      ALTER TABLE workbench_follow_receipts ADD COLUMN external_scope_json TEXT;
+      CREATE INDEX workbench_external_follow_account_idx ON workbench_follow_receipts(external_account_id, updated_at DESC)
+        WHERE external_account_id IS NOT NULL;
+    `);
+  },
 ];
 
 export const DATABASE_SCHEMA_VERSION = migrations.length;
