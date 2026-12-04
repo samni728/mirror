@@ -114,12 +114,31 @@ function requestError(data: unknown, message: unknown): NexusDockStatusError {
   if (code === "MCP_SCOPE_DENIED") {
     return new NexusDockStatusError("NexusDock 当前连接缺少读取权限", "device_access");
   }
+  if (code === "FOLLOW_LINK_REQUIRED" || code === "FOLLOW_CHANGED") {
+    return new NexusDockStatusError("NexusDock 未核实任务原对话的项目绑定");
+  }
+  if (code === "FOLLOW_TASK_UNVERIFIED" || code === "FOLLOW_COORDINATION_REQUIRED") {
+    return new NexusDockStatusError("NexusDock 未核实官方任务或共享调度对话");
+  }
   return new NexusDockStatusError("NexusDock 未返回设备状态");
 }
 
+const coreFollowTask = z.object({
+  project_id: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  node_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/),
+  task_id: z.string().regex(/^tsk_[a-f0-9]{16}$/),
+}).strict();
+const coreFollowSelection = z.object({
+  coordination_url: z.string().regex(/^https:\/\/chatgpt\.com\/g\/g-p-[a-f0-9]{32}\/c\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/).optional(),
+  tasks: z.array(coreFollowTask.extend({ enabled: z.boolean() })).max(32),
+}).strict();
+export type CoreFollowTask = z.infer<typeof coreFollowTask>;
+export const coreFollowTaskKey = ({ project_id, node_id, task_id }: CoreFollowTask) => `${project_id}/${node_id}/${task_id}`;
+
 type NexusTool = { name: "agentdock_context"; arguments: Record<string, never> } |
   { name: "authorize_connection"; arguments: { authorization_url: string } } |
-  { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } };
+  { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } } |
+  { name: "project_follow_selection"; arguments: { tasks: CoreFollowTask[]; enabled?: boolean } };
 
 async function callNexusTool(config: NexusConnection, call: NexusTool, callerSignal?: AbortSignal) {
   const headers = new Headers({
@@ -127,7 +146,7 @@ async function callNexusTool(config: NexusConnection, call: NexusTool, callerSig
     authorization: `Bearer ${config.token}`,
     "content-type": "application/json",
   });
-  const timeout = AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(call.name === "project_follow_selection" ? 27_000 : timeoutMs);
   const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
   const post = (message: Record<string, unknown>) => fetch(config.url, {
     method: "POST",
@@ -194,6 +213,17 @@ export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes:
 export async function readOfficialNexusTask(config: NexusConnection, nodeId: string, taskId: string, signal?: AbortSignal): Promise<unknown> {
   const result = await callNexusTool(config, { name: "task_manage", arguments: { action: "get", node_id: nodeId, task_id: taskId } }, signal);
   return result.structuredContent;
+}
+
+export async function readOrSetCoreFollow(config: NexusConnection, tasks: CoreFollowTask[], enabled?: boolean) {
+  const result = await callNexusTool(config, { name: "project_follow_selection", arguments: { tasks, enabled } });
+  const parsed = coreFollowSelection.safeParse(result.structuredContent);
+  const expected = new Set(tasks.map(coreFollowTaskKey));
+  if (!parsed.success || parsed.data.tasks.length !== expected.size ||
+    parsed.data.tasks.some((task) => !expected.delete(coreFollowTaskKey(task)) || (enabled !== undefined && task.enabled !== enabled))) {
+    throw malformedResponse();
+  }
+  return parsed.data;
 }
 
 export async function redeemNexusDeviceAccess(config: NexusConnection, authorizationUrl: string): Promise<void> {

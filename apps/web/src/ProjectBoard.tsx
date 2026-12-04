@@ -36,7 +36,7 @@ type InventorySource = { nodeId: string; name: string; state: "read" | "offline"
 type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" | "task_access_denied" |
   "pending" | "authorization_required" | "configured" | "ready";
 type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
-type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review";
+type ScheduleHold = "scheduler_unconfigured" | "coordination_unverified" | "receipt_review" | "core_selection_unverified";
 type BoardRow = { id: string; projectId: string | null; title: string; state: TaskState | "unknown" | "cancelled";
   progress: number | null; threadId?: string | null; dueDate?: string | null; official?: OfficialTask; follow?: FollowTask;
   updatedAt?: string; discussionPending?: boolean; unassigned?: UnassignedTask };
@@ -49,6 +49,7 @@ type FollowTask = {
   reportedOutcome?: keyof typeof agentOutcomeLabels;
 };
 type FollowSnapshot = { configured: boolean; holdReason?: ScheduleHold; conversationId?: string; intervalSeconds?: number; tasks: FollowTask[] };
+type CoreFollowStatus = Pick<FollowSnapshot, "configured" | "holdReason">;
 type BriefItem = { id: string; projectId: string | null; title: string; status: string; dueDate?: string | null; threadId?: string | null;
   progress?: number | null; observedAt?: string; followReason?: "receipt_review" | keyof typeof agentOutcomeLabels;
   coordinationPath?: string | null };
@@ -536,6 +537,7 @@ const scheduleReasons: Record<ScheduleHold, string> = {
   scheduler_unconfigured: "自动巡检待配置",
   coordination_unverified: "共享 Task Thread 待核实",
   receipt_review: "等待核对上一次调度回执",
+  core_selection_unverified: "NexusDock 的自动跟进授权或勾选状态暂未核实",
 };
 
 function taskFollowHold(task: OfficialTask): TaskFollowHold | null {
@@ -660,7 +662,9 @@ export default function ProjectBoard() {
   const [unassigned, setUnassigned] = useState<UnassignedTask[]>([]);
   const [inventorySources, setInventorySources] = useState<InventorySource[]>([]);
   const [authorization, setAuthorization] = useState<NexusAuthorization>();
-  const [follow, setFollow] = useState<FollowSnapshot>();
+  const [followReceipts, setFollow] = useState<FollowSnapshot>();
+  const [coreFollow, setCoreFollow] = useState<CoreFollowStatus>();
+  const follow = coreFollow ? { tasks: [], ...followReceipts, ...coreFollow } : followReceipts;
   const [brief, setBrief] = useState<BriefSnapshot>();
   const [recent, setRecent] = useState<NativeConversation[]>([]);
   const [recentRevision, setRecentRevision] = useState(0);
@@ -798,7 +802,7 @@ export default function ProjectBoard() {
       running = true;
       const [taskResult, followResult, briefResult] = await Promise.allSettled([
         boardRequest<{ tasks: OfficialTask[]; unassigned?: UnassignedTask[]; inventorySources?: InventorySource[];
-          authorization?: NexusAuthorization }>("/official", options),
+          authorization?: NexusAuthorization; coreFollow?: CoreFollowStatus }>("/official", options),
         boardRequest<FollowSnapshot>("/follow-status", options),
         boardRequest<BriefSnapshot>("/daily-brief", options),
       ]);
@@ -808,6 +812,7 @@ export default function ProjectBoard() {
           setUnassigned(taskResult.value.unassigned ?? []);
           setInventorySources(taskResult.value.inventorySources ?? []);
           setAuthorization(taskResult.value.authorization);
+          setCoreFollow(taskResult.value.coreFollow);
         }
         if (followResult.status === "fulfilled") setFollow(followResult.value);
         if (briefResult.status === "fulfilled") setBrief(briefResult.value);
@@ -895,8 +900,9 @@ export default function ProjectBoard() {
             </div>
             {!project && inventorySources.length > 0 && <InventoryCoverage sources={inventorySources} />}
             {follow && <p className="pb-meta">{(authorization && authorizationLabels[authorization]) ??
-              (follow.holdReason ? "自动跟进已暂停" : follow.configured ?
-                `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检` : "自动跟进 · 实时连接待授权")}</p>}
+              (follow.holdReason ? scheduleReasons[follow.holdReason] : follow.configured ?
+                (coreFollow ? "NexusDock 负责自动跟进" : `每 ${Math.round((follow.intervalSeconds ?? 3_600) / 60)} 分钟巡检`) :
+                "自动跟进 · 实时连接待授权")}</p>}
             {followError && <p className="pb-error" role="alert">{followError}</p>}
             {visible.length === 0 && (filter !== "discussion" || discussions.length === 0) &&
               <p className="pb-meta">当前没有符合条件的任务。</p>}

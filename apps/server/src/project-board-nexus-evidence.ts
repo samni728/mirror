@@ -2,7 +2,9 @@ import { open } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
-import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+import { coreTask, nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, readCoreBoardFollow,
+  readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+import { coreFollowTaskKey } from "./workbench-nexus.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
@@ -62,10 +64,10 @@ const evidenceKey = ({ nodeId, taskId }: { nodeId?: string; taskId: string }) =>
 const projectEvidenceKey = (task: { projectId: string; nodeId?: string; taskId: string }) =>
   `${task.projectId}/${evidenceKey(task)}`;
 
-export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"]) {
+export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"], coreMode = false) {
   const allowed = new Map(projects.map(({ id, threads }) => [id, new Set(threads.map((thread) => thread.id))]));
   const history = await loadEvidence();
-  const tasks = readLiveBoardTasks(accountId, projects);
+  const tasks = readLiveBoardTasks(accountId, projects, coreMode);
   const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
   const historical = history.flatMap((item) => item.accountId === accountId && item.projectId && allowed.has(item.projectId)
     ? item.tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId: item.projectId, taskId, available: false,
@@ -126,13 +128,24 @@ export async function readOfficialBoardTasks(accountId: string, projects: Board[
   return (await readBoardTaskEvidence(accountId, projects, planned)).boardTasks;
 }
 
-export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () => string): void {
+export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () => string, coreMode = false): void {
   app.get("/api/workbench/board/official", async (_request, reply) => {
     const accountId = accountKey();
     const board = getWorkbenchBoard(accountId);
-    const { boardTasks: tasks, unassigned, inventorySources } = await readBoardTaskEvidence(accountId, board.projects, board.tasks);
+    const [evidence, core] = await Promise.all([
+      readBoardTaskEvidence(accountId, board.projects, board.tasks, coreMode),
+      coreMode ? readCoreBoardFollow(accountId, accountKey) : undefined,
+    ]);
+    const { boardTasks, unassigned, inventorySources } = evidence;
     if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
-    return reply.header("Cache-Control", "no-store").send({ tasks, unassigned, inventorySources, authorization: nexusBoardAuthorization(accountId) });
+    const tasks = core ? boardTasks.map((task) => {
+      const enabled = "nexusProject" in task && task.nodeId
+        ? core.states.get(coreFollowTaskKey(coreTask({ nexusProject: task.nexusProject, nodeId: task.nodeId, taskId: task.taskId }))) ?? false
+        : false;
+      return { ...task, enabled };
+    }) : boardTasks;
+    return reply.header("Cache-Control", "no-store").send({ tasks, unassigned, inventorySources,
+      authorization: nexusBoardAuthorization(accountId), ...(core && { coreFollow: core.status }) });
   });
   app.post("/api/workbench/board/official/assign", { bodyLimit: 1024 }, async (request, reply) => {
     const input = z.object({ nodeId, taskId, projectId: z.string().uuid(), localTaskId: z.string().uuid().optional() }).strict().parse(request.body);

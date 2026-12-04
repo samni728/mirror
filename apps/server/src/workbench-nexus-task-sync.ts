@@ -5,10 +5,11 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assessBoardFollowTask, type BoardScheduleHold } from "./board-follow-readiness.js";
 import {
-  fingerprintValue, getSession, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
+  findVerifiedWorkbenchThread, fingerprintValue, getSession, getWorkbenchBoard, getWorkbenchProject, getStoredLiveNexusTask, markLiveNexusTaskUnavailable,
   setLiveNexusTaskFollow, setLiveNexusTaskFollows, storeLiveNexusTask, type LiveNexusTask, type LiveNexusTaskEvidence, type LiveNexusTaskStorageScope,
 } from "./store.js";
-import { NexusDockStatusError, parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask, type NexusTaskAuthorization } from "./workbench-nexus.js";
+import { coreFollowTaskKey, NexusDockStatusError, parseNexusConnection, parseNexusEndpoint, readOfficialNexusTask, readOrSetCoreFollow,
+  type CoreFollowTask, type NexusTaskAuthorization } from "./workbench-nexus.js";
 import { nexusOAuthReadiness, readNexusOAuthConnection } from "./workbench-nexus-oauth.js";
 
 const configLimit = 64 * 1024;
@@ -271,7 +272,7 @@ export function listLiveNexusTasks(accountId: string): LiveNexusTask[] {
   return config ? readObservations(config, matchingTargets(config)).filter((task) => task.officialProjectVerified && task.available) : [];
 }
 
-export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeof getWorkbenchBoard>["projects"]) {
+export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeof getWorkbenchBoard>["projects"], coreMode = false) {
   const config = loadConfig(accountId);
   const threads = new Map(projects.map((project) => [project.id, new Set(project.threads.map((thread) => thread.id))]));
   if (!config) return [];
@@ -281,7 +282,7 @@ export function readLiveBoardTasks(accountId: string, projects: ReturnType<typeo
     const link = links.get(`${task.projectId}/${task.taskId}`);
     const threadId = link?.threadId;
     return { ...task, localTaskId: link?.localTaskId, threadId: threadId && threads.get(task.projectId)?.has(threadId) ? threadId : null,
-      followBlockedBy: assessBoardFollowTask(task, Date.now(), true).hold };
+      followBlockedBy: assessBoardFollowTask(task, Date.now(), true, coreMode).hold };
   });
 }
 
@@ -376,28 +377,80 @@ const scheduleErrors: Record<BoardScheduleHold, string> = {
   scheduler_unconfigured: "自动巡检尚未配置",
   coordination_unverified: "共享 Task Thread 待核实",
   receipt_review: "请先核对上一次调度回执",
+  core_selection_unverified: "NexusDock 的自动跟进授权或勾选状态暂未核实",
 };
 
-function taskFollowConflict(config: TaskSyncConfig, task: LiveNexusTask) {
-  const { hold: reason } = assessBoardFollowTask({ ...task, available: connectionReady(config) && isFresh(task) }, Date.now(), true);
+function taskFollowConflict(config: TaskSyncConfig, task: LiveNexusTask, coreMode: boolean) {
+  const { hold: reason } = assessBoardFollowTask({ ...task, available: connectionReady(config) && isFresh(task) }, Date.now(), true, coreMode);
   if (reason) return { error: "该任务的实时状态或执行步骤需重新核实", reason };
 }
 
+export function coreTask({ nexusProject, nodeId, taskId }: Pick<LiveNexusTaskStorageScope, "nexusProject" | "nodeId" | "taskId">): CoreFollowTask {
+  return { project_id: nexusProject, node_id: nodeId, task_id: taskId };
+}
+
+function coreCoordinationHold(accountId: string, address?: string): BoardScheduleHold | undefined {
+  const [, , projectId, , conversationId] = address ? new URL(address).pathname.split("/") : [];
+  if (!projectId || !conversationId || !findVerifiedWorkbenchThread(accountId, projectId, conversationId)) return "coordination_unverified";
+}
+
+async function requestCoreSelection(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[], accountKey: () => string, enabled?: boolean) {
+  const current = () => targets.every((target) => targetIsCurrent(config, target, accountKey));
+  if (!current()) throw new NexusDockStatusError("账户或任务绑定已变更");
+  const connection = config.credential.kind === "oauth"
+    ? await readNexusOAuthConnection(config.credential.value, config.url, config.accountId, config.deviceClientId)
+    : { url: config.url, token: config.credential.value };
+  if (!current()) throw new NexusDockStatusError("账户或任务绑定已变更");
+  const selection = await readOrSetCoreFollow(connection, targets.map(coreTask), enabled);
+  if (!current()) throw new NexusDockStatusError("账户或任务绑定已变更");
+  return selection;
+}
+
+export async function readCoreBoardFollow(accountId: string, accountKey: () => string) {
+  const states = new Map<string, boolean>();
+  const config = loadConfig(accountId);
+  const targets = config ? matchingTargets(config).filter((target) => /^[a-z][a-z0-9_-]{0,63}$/.test(target.nexusProject)) : [];
+  if (!config || !targets.length) return { states, status: { configured: false, holdReason: "core_selection_unverified" as const } };
+  try {
+    const selection = await requestCoreSelection(config, targets, accountKey);
+    for (const task of selection.tasks) states.set(coreFollowTaskKey(task), task.enabled);
+    const holdReason = coreCoordinationHold(accountId, selection.coordination_url);
+    return { states, status: { configured: true, ...(holdReason && { holdReason }) } };
+  } catch {
+    return { states, status: { configured: false, holdReason: "core_selection_unverified" as const } };
+  }
+}
+
+async function setCoreTaskFollow(config: TaskSyncConfig, targets: LiveNexusTaskStorageScope[], accountKey: () => string, enabled: boolean) {
+  if (enabled) {
+    const selection = await requestCoreSelection(config, targets, accountKey);
+    const hold = coreCoordinationHold(config.accountId, selection.coordination_url);
+    if (hold) throw new NexusDockStatusError(scheduleErrors[hold]);
+  }
+  return requestCoreSelection(config, targets, accountKey, enabled);
+}
+
 export function registerLiveNexusBoard(
-  app: FastifyInstance, accountKey: () => string, scheduleHold: (accountId: string) => BoardScheduleHold | undefined,
+  app: FastifyInstance, accountKey: () => string, scheduleHold: (accountId: string) => BoardScheduleHold | undefined, coreMode = false,
 ): void {
   const throttles = new Map<string, number>();
   function scheduleConflict(accountId: string) {
     const reason = scheduleHold(accountId);
     if (reason) return { error: scheduleErrors[reason], reason };
   }
-  app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, (request, reply) => {
+  async function followSnapshot(accountId: string, config: TaskSyncConfig | undefined, targets: LiveNexusTaskStorageScope[]) {
+    const view = snapshot(config, targets);
+    if (!coreMode) return view;
+    const { states } = await readCoreBoardFollow(accountId, accountKey);
+    return { ...view, tasks: view.tasks.map((task) => ({ ...task, enabled: states.get(coreFollowTaskKey(coreTask(task))) ?? false })) };
+  }
+  app.patch("/api/workbench/board/official/follow", { bodyLimit: 4096 }, async (request, reply) => {
     const selection = taskFollowSelection.parse(request.body);
     const accountId = accountKey();
     const config = loadConfig(accountId);
     reply.header("Cache-Control", "no-store");
     if (!config) return reply.code(409).send({ error: "NexusDock 实时连接待授权" });
-    if (selection.enabled) {
+    if (selection.enabled && !coreMode) {
       const conflict = scheduleConflict(accountId);
       if (conflict) return reply.code(409).send(conflict);
     }
@@ -408,25 +461,34 @@ export function registerLiveNexusBoard(
       const task = target && getStoredLiveNexusTask(accountId, target);
       if (!target || !task) return reply.code(404).send({ error: "找不到所选官方任务" });
       if (selection.enabled) {
-        const conflict = taskFollowConflict(config, task);
+        const conflict = taskFollowConflict(config, task, coreMode);
         if (conflict) return reply.code(409).send(conflict);
       }
       targets.push(target);
     }
-    if (!setLiveNexusTaskFollows(accountId, targets, selection.enabled)) {
+    if (coreMode) {
+      try {
+        await setCoreTaskFollow(config, targets, accountKey, selection.enabled);
+      } catch (error) {
+        return reply.code(409).send({ error: error instanceof NexusDockStatusError ? error.message : scheduleErrors.core_selection_unverified });
+      }
+    } else if (!setLiveNexusTaskFollows(accountId, targets, selection.enabled)) {
       return reply.code(409).send({ error: "所选任务状态已变化，请刷新后重试" });
     }
     return reply.code(204).send();
   });
-  app.get(route, (request, reply) => {
+  app.get(route, async (request, reply) => {
     const { id } = projectParam.parse(request.params);
     reply.header("Cache-Control", "no-store");
-    const scoped = projectLive(accountKey(), id);
+    const account = accountKey();
+    const scoped = projectLive(account, id);
     if (!scoped) return reply.code(404).send({ error: "Project not found" });
-    return snapshot(scoped.config, scoped.targets);
+    const view = await followSnapshot(account, scoped.config, scoped.targets);
+    if (accountKey() !== account) return reply.code(409).send({ error: "账户已切换" });
+    return view;
   });
 
-  app.patch(`${route}/:taskId`, { bodyLimit: 1024 }, (request, reply) => {
+  app.patch(`${route}/:taskId`, { bodyLimit: 1024 }, async (request, reply) => {
     const { id, taskId } = taskParam.parse(request.params);
     const { enabled } = followBody.parse(request.body);
     const accountId = accountKey();
@@ -436,8 +498,16 @@ export function registerLiveNexusBoard(
     const previous = target && getStoredLiveNexusTask(accountId, target);
     if (!target || !previous || !scoped?.config) return reply.code(404).send({ error: "Official task not found" });
     if (enabled) {
-      const conflict = scheduleConflict(accountId) ?? taskFollowConflict(scoped.config, previous);
+      const conflict = (coreMode ? undefined : scheduleConflict(accountId)) ?? taskFollowConflict(scoped.config, previous, coreMode);
       if (conflict) return reply.code(409).send(conflict);
+    }
+    if (coreMode) {
+      try {
+        await setCoreTaskFollow(scoped.config, [target], accountKey, enabled);
+        return { ...previous, enabled, available: connectionReady(scoped.config) && isFresh(previous) };
+      } catch (error) {
+        return reply.code(409).send({ error: error instanceof NexusDockStatusError ? error.message : scheduleErrors.core_selection_unverified });
+      }
     }
     const saved = setLiveNexusTaskFollow(accountId, target, enabled);
     if (!saved) return reply.code(409).send({ error: "Official task evidence changed" });
@@ -460,6 +530,9 @@ export function registerLiveNexusBoard(
     throttles.set(key, now + refreshWaitMs);
     await refresh(scoped.config, scoped.targets, accountKey);
     const current = accountKey() === accountId && projectLive(accountId, id);
-    return current ? snapshot(current.config, current.targets) : reply.code(404).send({ error: "Project not found" });
+    if (!current) return reply.code(404).send({ error: "Project not found" });
+    const view = await followSnapshot(accountId, current.config, current.targets);
+    if (accountKey() !== accountId) return reply.code(409).send({ error: "账户已切换" });
+    return view;
   });
 }

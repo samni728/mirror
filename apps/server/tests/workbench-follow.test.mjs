@@ -29,6 +29,13 @@ const payload = (key = "a", overrides = {}) => ({
 });
 const post = (app, body = payload(), headers = auth, url = route) => app.inject({ method: "POST", url, payload: body, headers });
 const status = (app, body) => post(app, { ...body, status_only: true });
+async function unusedLoopbackPort() {
+  const probe = createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = probe.address().port;
+  await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
 function reply(body, state, reason) {
   return { state, project_id: body.project_id, conversation_id: body.conversation_id, receipt_id: body.idempotency_key, ...(reason ? { reason } : {}) };
 }
@@ -347,10 +354,7 @@ test.describe("server / workbench scheduled continuation", () => {
     writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
     process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
     delete process.env.MIRROR_WORKBENCH_ONLY;
-    const probe = createServer();
-    await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
-    const port = probe.address().port;
-    await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+    const port = await unusedLoopbackPort();
     process.env.MIRROR_WORKBENCH_FOLLOW_PORT = String(port);
     const officialProject = store.createWorkbenchProject(account, {
       name: "Official project", model: "model-a", folder: "", instructions: "", memory: "",
@@ -429,6 +433,109 @@ test.describe("server / workbench scheduled continuation", () => {
       delete process.env.MIRROR_WORKBENCH_FOLLOW_PORT;
       process.env.MIRROR_WORKBENCH_ONLY = "1";
       restore();
+      await app.close();
+    }
+  });
+
+  test("board opt-ins read and update the Core selection in one authorized batch", async (t) => {
+    const shared = seed();
+    writeFileSync(tokenFile, serviceToken, { mode: 0o600 });
+    process.env.MIRROR_WORKBENCH_FOLLOW_TOKEN_FILE = tokenFile;
+    delete process.env.MIRROR_WORKBENCH_ONLY;
+    process.env.MIRROR_WORKBENCH_FOLLOW_PORT = String(await unusedLoopbackPort());
+    const endpoint = "https://nexus-board-operator.example/mcp";
+    const token = "board-operator-oauth-credential";
+    const configFile = path.join(dir, "core-selection-config.json");
+    const oauthFile = path.join(dir, "core-selection-oauth.json");
+    process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE = configFile;
+    const observedAt = new Date().toISOString();
+    const targets = ["official-first", "official-second"].map((nexusProject, index) => ({
+      projectId: store.createWorkbenchProject(account, { name: nexusProject, model: "model-a", folder: "", memory: "", instructions: "" }).id,
+      nexusProject, nodeId: `node_partition_${index}`, taskId: `tsk_1234567890abcde${index}`,
+    }));
+    const scope = ({ projectId, nexusProject, nodeId, taskId }) => ({
+      projectId, nexusProject, nodeId, taskId, endpointFingerprint: store.fingerprintValue([endpoint, oauthFile]),
+    });
+    for (const target of targets) {
+      store.storeLiveNexusTask(account, scope(target), { title: target.nexusProject, status: "active", phase: "execute",
+        stepId: "next", stepStatus: "pending", checkpointVersion: observedAt, checkpointAt: observedAt, officialProjectVerified: true,
+        completedSteps: 0, totalSteps: 1, progress: 0, review: "not_started", observedAt, updatedAt: observedAt }, observedAt);
+    }
+    store.setLiveNexusTaskFollow(account, scope(targets[0]), true);
+    writeFileSync(oauthFile, JSON.stringify({ accountId: account, url: endpoint, clientId: "operator-client",
+      accessToken: token, refreshToken: "operator-refresh", expiresAt: Date.now() + 3_600_000 }), { mode: 0o600 });
+    writeFileSync(configFile, JSON.stringify({ accountId: account, url: endpoint, oauthSessionFile: oauthFile, targets }), { mode: 0o600 });
+    const selections = new Set();
+    const writes = [];
+    let rejectWrites = false;
+    let tamperReads = false;
+    const wire = ({ nexusProject, nodeId, taskId }) => ({ project_id: nexusProject, node_id: nodeId, task_id: taskId });
+    const coordination = `https://chatgpt.com/g/${projectId}/c/${upstreamId}`;
+    t.mock.method(globalThis, "fetch", async (url, settings) => {
+      assert.equal(String(url), endpoint);
+      assert.equal(settings.headers.get("authorization"), `Bearer ${token}`);
+      const request = JSON.parse(settings.body);
+      if (request.method === "notifications/initialized") return new Response(null, { status: 202 });
+      const response = (result) => Response.json({ jsonrpc: "2.0", id: request.id, result });
+      if (request.method === "initialize") return response({ protocolVersion: "2025-11-25", capabilities: { tools: {} } });
+      assert.equal(request.method, "tools/call");
+      const args = request.params.arguments;
+      if (request.params.name === "task_manage") {
+        const target = targets.find(({ nodeId, taskId }) => nodeId === args.node_id && taskId === args.task_id);
+        assert.ok(target);
+        return response({ structuredContent: { action: "get", node_id: target.nodeId, task: {
+          id: target.taskId, project: target.nexusProject, title: target.nexusProject, status: "active", phase: "execute",
+          updated_at: observedAt, steps: [{ id: "next", phase: "execute", status: "pending", updated_at: observedAt }],
+        } } });
+      }
+      assert.equal(request.params.name, "project_follow_selection");
+      assert.deepEqual(args.tasks, targets.map(wire));
+      if (typeof args.enabled === "boolean") {
+        writes.push(args);
+        if (rejectWrites) return response({ isError: true, content: [{ type: "text", text: "FOLLOW_CHANGED: binding changed" }] });
+        for (const task of args.tasks) args.enabled ? selections.add(task.task_id) : selections.delete(task.task_id);
+      }
+      return response({ structuredContent: { coordination_url: coordination, tasks: args.tasks.map((task, index) => ({
+        ...task, node_id: tamperReads && index === 1 ? "different_node" : task.node_id, enabled: selections.has(task.task_id),
+      })) } });
+    });
+    const app = await buildApp();
+    const route = "/api/workbench/board/official";
+    const get = async () => {
+      const result = await app.inject({ url: route, headers: control });
+      assert.equal(result.statusCode, 200, result.body);
+      return result.json();
+    };
+    const set = (enabled, entries = targets) => app.inject({ method: "PATCH", url: route + "/follow", headers: control,
+      payload: { enabled, tasks: entries.map(({ projectId, taskId }) => ({ projectId, taskId })) } });
+    try {
+      const before = await get();
+      assert.deepEqual(before.coreFollow, { configured: true });
+      assert.deepEqual(before.tasks.map(({ enabled, followBlockedBy }) => [enabled, followBlockedBy]), [[false, null], [false, null]]);
+      assert.equal((await set(true, [...targets, { ...targets[0], projectId: "99999999-9999-4999-8999-999999999999" }])).statusCode, 404);
+      assert.equal(writes.length, 0);
+      assert.equal((await set(true)).statusCode, 204);
+      assert.deepEqual(writes, [{ enabled: true, tasks: targets.map(wire) }]);
+      assert.deepEqual((await get()).tasks.map(({ enabled }) => enabled), [true, true]);
+      assert.equal(store.getStoredLiveNexusTask(account, scope(targets[1])).enabled, false);
+      tamperReads = true;
+      assert.deepEqual((await get()).coreFollow, { configured: false, holdReason: "core_selection_unverified" });
+      assert.equal((await set(true)).statusCode, 409);
+      assert.equal(writes.length, 1);
+      tamperReads = false;
+      rejectWrites = true;
+      assert.equal((await set(false)).statusCode, 409);
+      assert.deepEqual((await get()).tasks.map(({ enabled }) => enabled), [true, true]);
+      rejectWrites = false;
+      store.setWorkbenchVerifiedProject(shared, null);
+      assert.deepEqual((await get()).coreFollow, { configured: true, holdReason: "coordination_unverified" });
+      assert.equal((await set(false)).statusCode, 204, "revocation still works with a missing local coordination binding");
+      assert.deepEqual((await get()).tasks.map(({ enabled }) => enabled), [false, false]);
+      assert.equal(store.getStoredLiveNexusTask(account, scope(targets[0])).enabled, true);
+    } finally {
+      delete process.env.MIRROR_BOARD_NEXUS_CONFIG_FILE;
+      delete process.env.MIRROR_WORKBENCH_FOLLOW_PORT;
+      process.env.MIRROR_WORKBENCH_ONLY = "1";
       await app.close();
     }
   });

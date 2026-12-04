@@ -491,4 +491,37 @@ test("opens a Core receipt in its original Task conversation from the matching r
   await expect(row.getByText("进行中", { exact: true })).toBeVisible();
   await expect(page.getByRole("listitem").filter({ hasText: "另一设备的任务" }).getByText(/verified-core-result/)).toHaveCount(0);
 });
+
+test("groups pending Core tasks when the board manages automatic follow through NexusDock", async ({ page }) => {
+  const writes = [];
+  let enabled = false;
+  const targets = [
+    { projectId: "alpha", nodeId: "node_first", taskId: "tsk_0000000000000001", title: "项目一的待执行任务" },
+    { projectId: "beta", nodeId: "node_second", taskId: "tsk_0000000000000002", title: "项目二的待执行任务" },
+  ];
+  await page.route("**/api/workbench/board**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/official/follow")) {
+      const selection = route.request().postDataJSON();
+      writes.push(selection);
+      enabled = selection.enabled;
+      return route.fulfill({ status: 204 });
+    }
+    if (path.endsWith("/official")) return route.fulfill({ json: { coreFollow: { configured: true }, tasks: targets.map((target) => ({
+      ...target, status: "active", phase: "execute", stepStatus: "pending", stepId: "next", available: true,
+      completedSteps: 0, totalSteps: 1, review: "not_started", enabled, officialProjectVerified: true, followBlockedBy: null,
+    })) } });
+    if (path.endsWith("/follow-status")) return route.fulfill({ json: { configured: false, tasks: [] } });
+    if (path.endsWith("/daily-brief")) return route.fulfill({ json: { configured: false } });
+    return route.fulfill({ json: { projects: targets.map(({ projectId }) => ({ id: projectId, name: projectId, threads: [] })),
+      tasks: [], relations: [] } });
+  });
+  await page.goto("/mirror/project-board");
+  await expect(page.getByText("NexusDock 负责自动跟进")).toBeVisible();
+  await page.getByRole("button", { name: "可交给 Agent 2", exact: true }).click();
+  await page.getByRole("button", { name: "全部跟进", exact: true }).click();
+  await page.getByRole("button", { name: "已交给 Agent 2", exact: true }).click();
+  for (const { title } of targets) await expect(page.getByRole("checkbox", { name: `自动跟进 ${title}` })).toBeChecked();
+  expect(writes).toEqual([{ enabled: true, tasks: targets.map(({ projectId, taskId }) => ({ projectId, taskId })) }]);
+});
 });

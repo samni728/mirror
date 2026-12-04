@@ -568,11 +568,11 @@ const { holdReason: boardScheduleHold, binding: boardFollowBinding, readFollowAt
 if (privateFollowIngress && boardFollowBinding) throw new Error("NexusDock Core Follow and Mirror's timer cannot both own continuation");
 registerWorkbenchRoutes(app, accountKey, streamChat, boardFollowBinding);
 registerBoardGitHub(app, accountKey);
-registerBoardNexusEvidence(app, accountKey);
+registerBoardNexusEvidence(app, accountKey, Boolean(privateFollowIngress));
 registerNexusEnrollmentCallback(app);
 registerWorkbenchDailyBrief(app, accountKey, readFollowAttention);
 registerLocalAgentProfileRoutes(app, accountKey);
-registerLiveNexusBoard(app, accountKey, boardScheduleHold);
+registerLiveNexusBoard(app, accountKey, boardScheduleHold, Boolean(privateFollowIngress));
 let stopNexusSync: (() => void) | undefined;
 app.addHook("onReady", async () => { stopNexusSync = startNexusTaskSync(accountKey); });
 app.addHook("onClose", async () => { stopNexusSync?.(); });
