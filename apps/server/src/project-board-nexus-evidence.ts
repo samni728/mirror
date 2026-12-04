@@ -91,26 +91,38 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
   }
   const tasks = readLiveBoardTasks(accountId, projects, Boolean(coreAccountKey))
     .map((task) => ({ ...task, ...(!task.available && newerInventory(task)), ...(core && projectCoreFollowSelection(task, core)) }));
-  const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
   const historical = history.flatMap((item) => item.accountId === accountId && item.projectId && allowed.has(item.projectId)
     ? item.tasks.map(({ id: taskId, ...task }) => {
       return { ...task, ...newerInventory({ ...task, taskId }), projectId: item.projectId, taskId, available: false,
         enabled: false, officialProjectVerified: false, followBlockedBy: "evidence_unavailable" as const };
     }) : []);
-  const retained = new Map(historical.map((task) => [`${task.projectId}/${task.taskId}`, task]));
+  const linked = new Map(listWorkbenchNexusTaskLinks(accountId).map((link) => [evidenceKey(link), link]));
+  const nodesByTask = new Map<string, Set<string>>();
+  for (const { nodeId, taskId } of [...candidates.values(), ...tasks, ...historical, ...linked.values()]) {
+    if (!nodeId) continue;
+    const nodes = nodesByTask.get(taskId) ?? new Set<string>();
+    nodes.add(nodeId);
+    nodesByTask.set(taskId, nodes);
+  }
+  const retained = new Map<string, (typeof historical)[number]>();
+  for (const task of historical) {
+    const nodes = nodesByTask.get(task.taskId);
+    const nodeId = task.nodeId ?? (nodes?.size === 1 ? nodes.values().next().value : undefined);
+    const key = projectEvidenceKey({ ...task, nodeId });
+    // Older snapshots without a node may supply a link only when its device is unambiguous.
+    if (task.nodeId || !retained.has(key)) retained.set(key, task);
+  }
+  const live = new Set(tasks.map(projectEvidenceKey));
   const projected = [
     ...tasks.map((task) => {
-      const prior = retained.get(`${task.projectId}/${task.taskId}`);
+      const prior = retained.get(projectEvidenceKey(task));
       return { ...task, localTaskId: task.localTaskId ?? prior?.localTaskId, threadId: task.threadId ?? prior?.threadId };
     }),
-    ...historical.filter(({ projectId, taskId }) => !live.has(`${projectId}/${taskId}`)),
+    ...[...retained].flatMap(([key, task]) => live.has(key) ? [] : [task]),
   ];
-  const nodeCounts = new Map<string, number>();
-  for (const task of candidates.values()) nodeCounts.set(task.taskId, (nodeCounts.get(task.taskId) ?? 0) + 1);
   const configured = new Set(projected.map(evidenceKey));
   const alreadyProjected = (task: { nodeId: string; taskId: string }) => configured.has(evidenceKey(task)) ||
-    ((nodeCounts.get(task.taskId) ?? 0) <= 1 && configured.has(evidenceKey({ taskId: task.taskId })));
-  const linked = new Map(listWorkbenchNexusTaskLinks(accountId).map((link) => [evidenceKey(link), link]));
+    (nodesByTask.get(task.taskId)?.size === 1 && configured.has(evidenceKey({ taskId: task.taskId })));
   const projectedInventory = [...linked.values()].flatMap(({ observedSummary, ...link }) => {
     if (!allowed.has(link.projectId) || alreadyProjected(link)) return [];
     let task = candidates.get(evidenceKey(link));

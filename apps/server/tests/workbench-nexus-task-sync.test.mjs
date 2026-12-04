@@ -27,7 +27,7 @@ const official = (patch = {}) => ({
 
 function writeConfig(value = config) { writeFileSync(file, JSON.stringify(value), { mode: 0o600 }); }
 
-function installMcp(task, events = []) {
+function installMcp(task, events = [], scopedTarget = target) {
   const saved = globalThis.fetch;
   globalThis.fetch = async (url, request) => {
     assert.equal(String(url), config.url);
@@ -38,7 +38,8 @@ function installMcp(task, events = []) {
     if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
     const result = rpc.method === "initialize" ? { protocolVersion: "2025-11-25", capabilities: { tools: {} } }
       : { structuredContent: { action: "get", task: task() } };
-    if (rpc.method !== "initialize") assert.deepEqual(rpc.params, { name: "task_manage", arguments: { action: "get", node_id: target.nodeId, task_id: target.taskId } });
+    if (rpc.method !== "initialize") assert.deepEqual(rpc.params, { name: "task_manage",
+      arguments: { action: "get", node_id: scopedTarget.nodeId, task_id: scopedTarget.taskId } });
     return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
   };
   return () => { globalThis.fetch = saved; };
@@ -140,6 +141,49 @@ test.describe("server / live Workbench Nexus task evidence", () => {
       stop();
       restore();
       writeConfig();
+    }
+  });
+
+  test("preserves project task history and conversation links on the matching node", async () => {
+    const board = createWorkbenchProject(account, { name: "Replicated tasks", model: "auto", folder: "", instructions: "", memory: "" });
+    const original = createWorkbenchThread(account, board.id, "Original device conversation");
+    const replica = createWorkbenchThread(account, board.id, "Other device conversation");
+    const replicaNode = "node_replica";
+    const evidenceFile = path.join(temp, "node-scoped-history.json");
+    const oldEvidenceFile = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+    const scopedTarget = { ...target, projectId: board.id, taskId: "tsk_abcd00330033abcd" };
+    const history = { id: scopedTarget.taskId, title: "Old task", status: "blocked", review: "unknown",
+      completedSteps: 0, totalSteps: 2, observedAt: upstreamAt };
+    const saveHistory = (tasks) => writeFileSync(evidenceFile, JSON.stringify([{ accountId: account, projectId: board.id, tasks }]), { mode: 0o600 });
+    const readBoard = async () => (await app.inject({ url: "/api/workbench/board/official" })).json().tasks
+      .filter(({ projectId }) => projectId === board.id);
+    process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = evidenceFile;
+    writeConfig({ ...config, targets: [scopedTarget] });
+    const restore = installMcp(() => official({ id: scopedTarget.taskId }), [], scopedTarget);
+    try {
+      saveHistory([
+        { ...history, nodeId: target.nodeId, threadId: original.id },
+        { ...history, nodeId: replicaNode, threadId: replica.id },
+      ]);
+      const response = await app.inject({ method: "POST", url: `/api/workbench/board/projects/${board.id}/live/refresh` });
+      assert.equal(response.statusCode, 200, response.body);
+      assert.deepEqual((await readBoard()).map(({ nodeId, threadId, status }) => [nodeId, threadId, status]), [
+        [target.nodeId, original.id, "active"],
+        [replicaNode, replica.id, "blocked"],
+      ]);
+
+      saveHistory([{ ...history, threadId: original.id }, { ...history, nodeId: replicaNode, threadId: replica.id }]);
+      const ambiguous = await readBoard();
+      assert.equal(ambiguous.find(({ nodeId }) => nodeId === target.nodeId).threadId, null);
+      assert.equal(ambiguous.find(({ nodeId }) => nodeId === replicaNode).threadId, replica.id);
+
+      saveHistory([{ ...history, threadId: original.id }]);
+      assert.deepEqual((await readBoard()).map(({ nodeId, threadId }) => [nodeId, threadId]), [[target.nodeId, original.id]]);
+    } finally {
+      restore();
+      writeConfig();
+      if (oldEvidenceFile === undefined) delete process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE;
+      else process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE = oldEvidenceFile;
     }
   });
 
