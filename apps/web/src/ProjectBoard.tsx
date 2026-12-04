@@ -32,7 +32,8 @@ type OfficialTask = OfficialSummary & { projectId: string; nodeId?: string; thre
   connectionAuthorization?: "device_access" | "connection";
   available: boolean; enabled: boolean; officialProjectVerified: boolean; followBlockedBy?: TaskFollowHold | null; executorCheckAt?: string; };
 type UnassignedTask = OfficialSummary & { nodeId: string; nodeName: string };
-type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean };
+type InventorySource = { nodeId: string; name: string; state: "read" | "offline" | "unavailable"; observedAt: string; limitReached: boolean;
+  authorization?: "device_access" | "connection" };
 type NexusAuthorization = "account_unverified" | "not_configured" | "device_authorization_required" | "verifying_device_access" | "task_access_denied" |
   "pending" | "authorization_required" | "configured" | "ready";
 type TaskFollowHold = "approval_required" | "evidence_unavailable" | "project_unverified" | "checkpoint_unavailable";
@@ -648,13 +649,20 @@ function InventoryCoverage({ sources }: { sources: InventorySource[] }) {
   const reads = sources.filter((source) => source.state === "read");
   const limited = reads.filter((source) => source.limitReached);
   return <details className="pb-inventory-coverage">
-    <summary>正式任务快照 · 已读取 {reads.length}/{sources.length} 台设备{limited.length > 0 && ` · ${limited.length} 台仅最近 100 条`}</summary>
+    <summary>正式任务快照 · 已读取 {reads.length}/{sources.length} 台设备{limited.length > 0 && ` · ${limited.length} 台有读取上限`}</summary>
     <ul className="pb-threads">{sources.map((source) => <li key={source.nodeId}>
       {source.name} · {source.state === "read" ?
-        `${new Date(source.observedAt).toLocaleString()}${source.limitReached ? " · 最近 100 条" : ""}` :
-        source.state === "offline" ? "离线" : "读取失败"}
+        `${new Date(source.observedAt).toLocaleString()}${source.limitReached ? " · 任务列表有返回上限" : ""}` :
+        (approvalLabel(source.authorization) ?? (source.state === "offline" ? "离线" : "本轮未读到 · 保留已有记录"))}
     </li>)}</ul>
   </details>;
+}
+
+function taskFreshness(evidence: OfficialSummary): string | undefined {
+  if (evidence.status !== "active" && evidence.status !== "blocked") return;
+  const fourHours = 4 * 60 * 60 * 1000;
+  if (evidence.observedAt && Date.now() - Date.parse(evidence.observedAt) > fourHours) return "超过 4 小时未核实状态";
+  if (evidence.updatedAt && Date.now() - Date.parse(evidence.updatedAt) > fourHours) return "超过 4 小时无正式进展记录";
 }
 
 export default function ProjectBoard() {
@@ -916,6 +924,7 @@ export default function ProjectBoard() {
               const task = row.official;
               const incoming = row.unassigned;
               const evidence = task ?? incoming;
+              const freshness = evidence && taskFreshness(evidence);
               const localTaskId = task?.localTaskId ?? (!evidence ? row.id : undefined);
               const rowProject = row.projectId ? projects.get(row.projectId) : undefined;
               const receipt = row.follow;
@@ -967,6 +976,7 @@ export default function ProjectBoard() {
                     onCancel={() => setLinkingTask(undefined)} onSave={() => { setLinkingTask(undefined); reload(); }} />}
                 {explanation && <small id={explanationId} className="pb-task-evidence">{explanation}</small>}
                 {evidence?.stepTitle && <small className="pb-task-evidence">{evidence.stepTitle}</small>}
+                {freshness && <small className="pb-task-evidence">{freshness}</small>}
                 {evidence?.observedAt && !task?.available && <small className="pb-task-evidence">上次核实 · {new Date(evidence.observedAt).toLocaleString()}</small>}
                 {receipt && receiptNotice?.batchId === receipt.batchId &&
                   <small className="pb-task-evidence" role="status">{receiptNotice.message}</small>}

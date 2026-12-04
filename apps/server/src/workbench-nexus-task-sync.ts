@@ -37,7 +37,7 @@ type TaskTarget = LiveNexusTaskStorageScope & { threadId?: string; localTaskId?:
 type TaskSyncConfig = { url: URL; accountId: string; credential: { kind: "static" | "oauth"; value: string };
   targets: TaskTarget[]; configurationFingerprint: string; deviceClientId?: string };
 
-function readPrivateJson(file: string, limit: number) {
+export function readPrivateJson(file: string, limit: number) {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -208,7 +208,7 @@ function projectEvidence(value: unknown, target: LiveNexusTaskStorageScope): Liv
   };
 }
 
-function sourceVersion(timestamp: string): string {
+export function sourceVersion(timestamp: string): string {
   return `${timestamp.slice(0, 19)}${timestamp.slice(19, -1).slice(1).padEnd(9, "0")}`;
 }
 

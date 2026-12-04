@@ -139,15 +139,17 @@ export const coreFollowTaskKey = ({ project_id, node_id, task_id }: CoreFollowTa
 type NexusTool = { name: "agentdock_context"; arguments: Record<string, never> } |
   { name: "authorize_connection"; arguments: { authorization_url: string } } |
   { name: "task_manage"; arguments: { action: "get"; node_id: string; task_id: string } } |
+  { name: "task_manage"; arguments: { action: "list"; node_id: string; limit: number; status?: "active" | "blocked" } } |
   { name: "project_follow_selection"; arguments: { tasks: CoreFollowQuery[]; enabled?: boolean } };
 
-async function callNexusTool(config: NexusConnection, call: NexusTool, callerSignal?: AbortSignal) {
+async function withNexusToolSession<T>(config: NexusConnection, duration: number,
+  run: (call: (tool: NexusTool) => Promise<Record<string, unknown>>) => Promise<T>, callerSignal?: AbortSignal) {
   const headers = new Headers({
     accept: "application/json, text/event-stream",
     authorization: `Bearer ${config.token}`,
     "content-type": "application/json",
   });
-  const timeout = AbortSignal.timeout(call.name === "project_follow_selection" ? 27_000 : timeoutMs);
+  const timeout = AbortSignal.timeout(duration);
   const signal = callerSignal ? AbortSignal.any([timeout, callerSignal]) : timeout;
   const post = (message: Record<string, unknown>) => fetch(config.url, {
     method: "POST",
@@ -190,17 +192,55 @@ async function callNexusTool(config: NexusConnection, call: NexusTool, callerSig
     void notice.body?.cancel().catch(() => {});
     if (notice.status !== 202) throw new NexusDockStatusError("NexusDock 无法建立 MCP 会话");
 
-    const { result } = await request(2, "tools/call", call);
-    if (result.isError) {
-      const firstContent = Array.isArray(result.content) ? object(result.content[0]) : {};
-      throw requestError(result.structuredContent, firstContent.text);
-    }
-    return result;
+    let nextId = 2;
+    return await run(async (call) => {
+      const { result } = await request(nextId++, "tools/call", call);
+      if (result.isError) {
+        const firstContent = Array.isArray(result.content) ? object(result.content[0]) : {};
+        throw requestError(result.structuredContent, firstContent.text);
+      }
+      return result;
+    });
   } catch (error) {
     if (error instanceof NexusDockStatusError) throw error;
     if (signal.aborted) throw new NexusDockStatusError("NexusDock 状态检查超时");
     throw new NexusDockStatusError("无法连接 NexusDock");
   }
+}
+
+function callNexusTool(config: NexusConnection, call: NexusTool, signal?: AbortSignal) {
+  return withNexusToolSession(config, call.name === "project_follow_selection" ? 27_000 : timeoutMs,
+    (invoke) => invoke(call), signal);
+}
+
+export type NexusInventoryPages = { pages: unknown[]; limited: boolean; authorization?: NexusTaskAuthorization };
+
+export function readNexusTaskInventories(config: NexusConnection, nodes: string[], signal?: AbortSignal) {
+  return withNexusToolSession(config, 120_000, async (invoke) => {
+    const results = new Map<string, NexusInventoryPages>();
+    async function readNode(node_id: string) {
+      const list = async (status?: "active" | "blocked") => (await invoke({ name: "task_manage", arguments: {
+        action: "list", node_id, limit: 100, ...(status && { status }),
+      } })).structuredContent;
+      let recent: unknown;
+      try { recent = await list(); }
+      catch (error) {
+        results.set(node_id, { pages: [], limited: false, authorization: error instanceof NexusDockStatusError ? error.authorization : undefined });
+        return;
+      }
+      const limited = object(recent).count === 100;
+      const pages = [recent];
+      if (limited) {
+        const active = await Promise.allSettled([list("active"), list("blocked")]);
+        pages.push(...active.flatMap((page) => page.status === "fulfilled" ? [page.value] : []));
+      }
+      results.set(node_id, { pages, limited });
+    }
+    for (let index = 0; index < nodes.length && !signal?.aborted; index += 4) {
+      await Promise.allSettled(nodes.slice(index, index + 4).map(readNode));
+    }
+    return results;
+  }, signal);
 }
 
 export async function readNexusDockStatus(): Promise<{ checkedAt: string; nodes: Array<{ name: string; online: boolean }> }> {

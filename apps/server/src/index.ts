@@ -9,6 +9,7 @@ import { registerWorkbenchDailyBrief } from "./workbench-daily-brief.js";
 import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
 import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
 import { registerLiveNexusBoard, startNexusTaskSync } from "./workbench-nexus-task-sync.js";
+import { startNexusInventorySync } from "./workbench-nexus-inventory.js";
 import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute, servePrivateWorkbenchFollow } from "./workbench-follow.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
@@ -574,8 +575,12 @@ registerWorkbenchDailyBrief(app, accountKey, readFollowAttention, Boolean(privat
 registerLocalAgentProfileRoutes(app, accountKey);
 registerLiveNexusBoard(app, accountKey, boardScheduleHold, Boolean(privateFollowIngress));
 let stopNexusSync: (() => void) | undefined;
-app.addHook("onReady", async () => { stopNexusSync = startNexusTaskSync(accountKey); });
-app.addHook("onClose", async () => { stopNexusSync?.(); });
+let stopNexusInventory: (() => void) | undefined;
+app.addHook("onReady", async () => {
+  stopNexusSync = startNexusTaskSync(accountKey);
+  stopNexusInventory = startNexusInventorySync(accountKey);
+});
+app.addHook("onClose", async () => { stopNexusSync?.(); stopNexusInventory?.(); });
 await registerOpenAiRoutes(app);
 await registerAssetContentRoute(app);
 await registerInsightRoutes(app);

@@ -3,11 +3,11 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { assignWorkbenchNexusTask, getWorkbenchBoard, listWorkbenchNexusTaskLinks } from "./store.js";
 import { nexusBoardAuthorization, nexusExecutionReadyForReview, pendingBoardTaskAuthorization, projectCoreFollowSelection, readCoreBoardFollow,
-  readLiveBoardTasks } from "./workbench-nexus-task-sync.js";
+  readLiveBoardTasks, sourceVersion } from "./workbench-nexus-task-sync.js";
 
 const taskId = z.string().regex(/^tsk_[a-f0-9]{16}$/);
 const nodeId = z.string().regex(/^node_[A-Za-z0-9_-]{1,80}$/);
-const summaryFields = z.object({
+export const inventoryTaskSummary = z.object({
   id: taskId,
   title: z.string().min(1).max(200),
   status: z.enum(["active", "completed", "blocked", "cancelled", "unknown"]),
@@ -21,40 +21,50 @@ const summaryFields = z.object({
   stepTitle: z.string().min(1).max(200).optional(),
 });
 const validProgress = ({ completedSteps, totalSteps }: { completedSteps: number; totalSteps: number }) => completedSteps <= totalSteps;
-function projectSnapshotPhase<T extends Omit<z.infer<typeof summaryFields>, "id">>(task: T): T {
+function projectSnapshotPhase<T extends Omit<z.infer<typeof inventoryTaskSummary>, "id">>(task: T): T {
   return nexusExecutionReadyForReview(task.status, task.phase, task.completedSteps, task.totalSteps) ? { ...task, phase: "review" } : task;
 }
-const taskEvidence = summaryFields.extend({
+const taskEvidence = inventoryTaskSummary.extend({
   nodeId: nodeId.optional(),
   localTaskId: z.string().uuid().optional(),
   threadId: z.string().uuid().optional(),
 }).refine(validProgress).transform(projectSnapshotPhase);
-const source = z.object({
+export const inventoryNode = z.object({
   nodeId,
   name: z.string().min(1).max(120),
+});
+const source = inventoryNode.extend({
   state: z.enum(["read", "offline", "unavailable"]),
+  authorization: z.enum(["device_access", "connection"]).optional(),
   observedAt: z.string().datetime(),
   limitReached: z.boolean(),
-  tasks: z.array(summaryFields.refine(validProgress).transform(projectSnapshotPhase)).max(100),
-}).refine(({ state, tasks }) => state === "read" || tasks.length === 0);
+  tasks: z.array(inventoryTaskSummary.refine(validProgress).transform(projectSnapshotPhase)).max(300),
+});
 const projectedProject = z.object({ accountId: z.string().min(1), projectId: z.string().uuid(), tasks: z.array(taskEvidence).max(30) });
 const inventory = z.object({ accountId: z.string().min(1), projectId: z.null(), sources: z.array(source).max(40) });
-const evidenceFile = z.array(z.union([projectedProject, inventory])).max(101);
-const inventoryTask = summaryFields.omit({ id: true }).extend({
+export const boardEvidenceSchema = z.array(z.union([projectedProject, inventory])).max(101);
+export type BoardInventorySource = z.infer<typeof source>;
+export const boardEvidenceLimit = 4 * 1024 * 1024;
+const inventoryTask = inventoryTaskSummary.omit({ id: true }).extend({
   taskId, nodeId, nodeName: z.string().min(1).max(120),
 }).refine(validProgress).transform(projectSnapshotPhase);
+let cachedEvidence: { fingerprint: string; data: z.infer<typeof boardEvidenceSchema> } | undefined;
 
-async function loadEvidence(): Promise<z.infer<typeof evidenceFile>> {
+export async function loadBoardEvidence(): Promise<z.infer<typeof boardEvidenceSchema> | undefined> {
   const filename = process.env.MIRROR_BOARD_NEXUS_EVIDENCE_FILE?.trim();
   if (!filename) return [];
   const handle = await open(filename, "r").catch(() => null);
-  if (!handle) return [];
+  if (!handle) return;
   try {
     const stats = await handle.stat();
-    if (!stats.isFile() || stats.size > 256 * 1024) return [];
-    const parsed = evidenceFile.safeParse(JSON.parse(await handle.readFile("utf8")));
-    return parsed.success ? parsed.data : [];
-  } catch { return []; }
+    if (!stats.isFile() || stats.size > boardEvidenceLimit) return;
+    const fingerprint = JSON.stringify([filename, stats.dev, stats.ino, stats.mtimeMs, stats.size]);
+    if (cachedEvidence?.fingerprint === fingerprint) return cachedEvidence.data;
+    const parsed = boardEvidenceSchema.safeParse(JSON.parse(await handle.readFile("utf8")));
+    if (!parsed.success) return;
+    cachedEvidence = { fingerprint, data: parsed.data };
+    return parsed.data;
+  } catch { return; }
   finally { await handle.close(); }
 }
 
@@ -65,13 +75,25 @@ const projectEvidenceKey = (task: { projectId: string; nodeId?: string; taskId: 
 
 export async function readBoardTaskEvidence(accountId: string, projects: Board["projects"], planned: Board["tasks"], coreAccountKey?: () => string) {
   const allowed = new Map(projects.map(({ id, threads }) => [id, new Set(threads.map((thread) => thread.id))]));
-  const [history, core] = await Promise.all([loadEvidence(), coreAccountKey ? readCoreBoardFollow(accountId, coreAccountKey) : undefined]);
+  const [stored, core] = await Promise.all([loadBoardEvidence(), coreAccountKey ? readCoreBoardFollow(accountId, coreAccountKey) : undefined]);
+  const history = stored ?? [];
+  const sources = history.find((item) => item.accountId === accountId && item.projectId === null);
+  const inventorySources = sources && sources.projectId === null ? sources.sources : [];
+  const candidates = new Map(inventorySources.flatMap(({ name, nodeId, tasks }) =>
+    tasks.map(({ id: taskId, ...task }) => [evidenceKey({ nodeId, taskId }), { ...task, taskId, nodeId, nodeName: name }] as const)));
+  function newerInventory(task: { nodeId?: string; taskId: string; updatedAt?: string; observedAt: string }) {
+    const observation = candidates.get(evidenceKey(task));
+    if (observation?.updatedAt && (!task.updatedAt || sourceVersion(observation.updatedAt) >= sourceVersion(task.updatedAt)) &&
+      Date.parse(observation.observedAt) >= Date.parse(task.observedAt)) return observation;
+  }
   const tasks = readLiveBoardTasks(accountId, projects, Boolean(coreAccountKey))
-    .map((task) => core ? { ...task, ...projectCoreFollowSelection(task, core) } : task);
+    .map((task) => ({ ...task, ...(!task.available && newerInventory(task)), ...(core && projectCoreFollowSelection(task, core)) }));
   const live = new Set(tasks.map(({ projectId, taskId }) => `${projectId}/${taskId}`));
   const historical = history.flatMap((item) => item.accountId === accountId && item.projectId && allowed.has(item.projectId)
-    ? item.tasks.map(({ id: taskId, ...task }) => ({ ...task, projectId: item.projectId, taskId, available: false,
-      enabled: false, officialProjectVerified: false, followBlockedBy: "evidence_unavailable" as const })) : []);
+    ? item.tasks.map(({ id: taskId, ...task }) => {
+      return { ...task, ...newerInventory({ ...task, taskId }), projectId: item.projectId, taskId, available: false,
+        enabled: false, officialProjectVerified: false, followBlockedBy: "evidence_unavailable" as const };
+    }) : []);
   const retained = new Map(historical.map((task) => [`${task.projectId}/${task.taskId}`, task]));
   const projected = [
     ...tasks.map((task) => {
@@ -80,10 +102,6 @@ export async function readBoardTaskEvidence(accountId: string, projects: Board["
     }),
     ...historical.filter(({ projectId, taskId }) => !live.has(`${projectId}/${taskId}`)),
   ];
-  const sources = history.find((item) => item.accountId === accountId && item.projectId === null);
-  const inventorySources = sources && sources.projectId === null ? sources.sources : [];
-  const candidates = new Map(inventorySources.flatMap(({ name, nodeId, tasks }) =>
-    tasks.map(({ id: taskId, ...task }) => [evidenceKey({ nodeId, taskId }), { ...task, taskId, nodeId, nodeName: name }] as const)));
   const nodeCounts = new Map<string, number>();
   for (const task of candidates.values()) nodeCounts.set(task.taskId, (nodeCounts.get(task.taskId) ?? 0) + 1);
   const configured = new Set(projected.map(evidenceKey));
@@ -168,7 +186,7 @@ export function registerBoardNexusEvidence(app: FastifyInstance, accountKey: () 
     if (!getWorkbenchBoard(accountId).projects.some((project) => project.id === id)) {
       return reply.code(404).send({ error: "Project not found" });
     }
-    const observed = (await loadEvidence()).find((item) => item.accountId === accountId && item.projectId === id);
+    const observed = (await loadBoardEvidence())?.find((item) => item.accountId === accountId && item.projectId === id);
     reply.header("Cache-Control", "no-store");
     return { source: "nexusdock_snapshot", tasks: observed && observed.projectId !== null ? observed.tasks : [] };
   });
