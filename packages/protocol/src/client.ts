@@ -41,6 +41,27 @@ function safeJson(text: string): unknown {
   }
 }
 
+export interface AuthenticatedWorkspaceOwner {
+  ownerId: string;
+  workspaceId: string;
+}
+
+function workspaceOwnerForAuthenticatedUser(accessToken: string, meId: unknown): AuthenticatedWorkspaceOwner | undefined {
+  if (typeof meId !== "string" || !/^user-[A-Za-z0-9_-]{1,200}$/.test(meId)) return;
+  const parts = accessToken.split(".");
+  if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return;
+  const header = safeJson(Buffer.from(parts[0], "base64url").toString("utf8"));
+  const payload = safeJson(Buffer.from(parts[1], "base64url").toString("utf8"));
+  if (!isObject(header) || typeof header.alg !== "string" || header.alg.toLowerCase() === "none" || !isObject(payload)) return;
+  const auth = payload["https://api.openai.com/auth"];
+  if (!isObject(auth) || (auth.chatgpt_user_id ?? auth.user_id) !== meId) return;
+  const ownerId = auth.chatgpt_account_user_id;
+  const workspaceId = auth.chatgpt_account_id;
+  if (typeof ownerId !== "string" || ownerId === meId || !/^user-[A-Za-z0-9_-]{1,240}$/.test(ownerId) ||
+    typeof workspaceId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(workspaceId)) return;
+  return { ownerId, workspaceId: workspaceId.toLowerCase() };
+}
+
 function modeFor(
   gizmoId: string | null | undefined,
   gizmoPayload?: Record<string, unknown> | null,
@@ -91,6 +112,8 @@ export interface SendMessageOptions {
   turnstileToken?: string | null;
   onDelta?: (text: string, full: string) => void;
   onEvent?: (event: NormalizedConversationEvent) => void;
+  /** Invoked immediately before the request that can create an upstream turn. */
+  onDispatch?: (userMessageId: string) => void;
   signal?: AbortSignal;
 }
 
@@ -118,6 +141,8 @@ function assetDownload(json: Record<string, unknown>): AssetDownload {
 
 export class ChatGptBackendClient {
   public accountId: string | null = null;
+  private tokenWorkspaceOwner?: AuthenticatedWorkspaceOwner;
+  private scopedWorkspaceId?: string;
   public turnstileSolver?: ((challenge: TurnstileChallenge) => Promise<string | null> | string | null) | null;
 
   constructor(private readonly creds: SessionCredentials) {}
@@ -126,6 +151,7 @@ export class ChatGptBackendClient {
     path: string,
     extra: Record<string, string> = {},
   ): Record<string, string> {
+    const workspaceId = this.scopedWorkspaceId ?? this.creds.workspaceId;
     return {
       accept: "*/*",
       "accept-language": "en-US,en;q=0.9",
@@ -139,6 +165,7 @@ export class ChatGptBackendClient {
       "user-agent": USER_AGENT,
       "x-openai-target-path": `/backend-api${path}`,
       "x-openai-target-route": `/backend-api${path}`,
+      ...(workspaceId ? { "chatgpt-account-id": workspaceId } : {}),
       ...extra,
     };
   }
@@ -208,6 +235,9 @@ export class ChatGptBackendClient {
   }
 
   async fetchMe(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    this.accountId = null;
+    this.tokenWorkspaceOwner = undefined;
+    this.scopedWorkspaceId = undefined;
     const json = await this.getJson("/me", signal);
     const account = isObject(json.account) ? json.account : null;
     const orgs = isObject(json.orgs) && Array.isArray(json.orgs.data)
@@ -222,7 +252,24 @@ export class ChatGptBackendClient {
     ) {
       this.accountId = orgs[0].id;
     }
+    // ChatGPT authenticated this same credential and returned the matching user.
+    this.tokenWorkspaceOwner = workspaceOwnerForAuthenticatedUser(this.creds.accessToken, json.id);
     return json;
+  }
+
+  get authenticatedWorkspaceOwner(): Readonly<AuthenticatedWorkspaceOwner> | undefined {
+    return this.tokenWorkspaceOwner;
+  }
+
+  /** Verify an existing local owner before making a workspace-scoped request. */
+  confirmAccountOwner(existingOwnerId: string, workspaceId?: string): boolean {
+    this.scopedWorkspaceId = undefined;
+    if (!workspaceId && this.accountId) return this.accountId === existingOwnerId;
+    const claim = this.tokenWorkspaceOwner;
+    if (claim?.ownerId !== existingOwnerId || (workspaceId && claim.workspaceId !== workspaceId)) return false;
+    if (this.accountId && this.accountId !== existingOwnerId) return false;
+    this.scopedWorkspaceId = claim.workspaceId;
+    return true;
   }
 
   async fetchModels(signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -270,7 +317,7 @@ export class ChatGptBackendClient {
   }
 
   async fetchConversations(
-    opts: { offset?: number; limit?: number; archived?: boolean } = {},
+    opts: { offset?: number; limit?: number; archived?: boolean; requireActivityTime?: boolean } = {},
     signal?: AbortSignal,
   ): Promise<{ items: RemoteConversationSummary[]; total: number }> {
     const params = new URLSearchParams({
@@ -282,11 +329,13 @@ export class ChatGptBackendClient {
     return {
       items: items.filter(isObject).flatMap((item) => {
         if (typeof item.id !== "string") return [];
+        const activityTime = item.update_time ?? item.create_time;
+        if (opts.requireActivityTime && (typeof activityTime !== "string" || !Number.isFinite(Date.parse(activityTime)))) return [];
         return [{
           id: item.id,
           title: typeof item.title === "string" ? item.title : "New chat",
           createTime: String(item.create_time ?? new Date().toISOString()),
-          updateTime: String(item.update_time ?? item.create_time ?? new Date().toISOString()),
+          updateTime: String(activityTime ?? new Date().toISOString()),
           currentNodeId: typeof item.current_node === "string" ? item.current_node : null,
           gizmoId: typeof item.gizmo_id === "string" ? item.gizmo_id : null,
           isArchived: item.is_archived === true,
@@ -735,6 +784,8 @@ export class ChatGptBackendClient {
       ...(opts.historyAndTrainingDisabled ? { history_and_training_disabled: true } : {}),
     };
 
+    opts.signal?.throwIfAborted();
+    opts.onDispatch?.(userMessageId);
     const res = await this.request("POST", "/f/conversation", {
       body,
       signal: opts.signal,

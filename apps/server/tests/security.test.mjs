@@ -79,8 +79,6 @@ test("OPENAI_API_KEY works alone and alongside Mirror keys while ignoring blanks
   assert.deepEqual(configuredApiKeys({ MIRROR_API_KEY: "mirror", MIRROR_API_KEYS: "second", OPENAI_API_KEY: "compat" }), ["mirror", "second", "compat"]);
   assert.deepEqual(configuredApiKeys({ OPENAI_API_KEY: "   " }), []);
 });
-});
-
 test("project landing and conversation permalinks use the existing HTML bootstrap rule", () => {
   const project = "/g/g-p-0123456789abcdef0123456789abcdef-fixture-project";
   const chat = project + "/c/01234567-89ab-cdef-0123-456789abcdef";
@@ -106,4 +104,5 @@ test("Usage bookmarks bootstrap as browser pages and keep Usage APIs behind the 
   assert.equal(mayBootstrapBrowser("GET", usage, { ...headers, "sec-fetch-site": "cross-site" }), false);
   assert.equal(mayBootstrapBrowser("GET", "/__codex-api/wham/usage", headers), false);
   assert.equal(mayBootstrapBrowser("GET", usage + "/extra", headers), false);
+});
 });

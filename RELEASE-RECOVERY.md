@@ -6,7 +6,7 @@ never be the target of a restore test.
 
 ## Database compatibility
 
-The current schema version is **1**, stored in SQLite's `PRAGMA user_version`
+The current schema version is **2**, stored in SQLite's `PRAGMA user_version`
 and exposed as `storage.schemaVersion` by `/api/diagnostics`. Version 0 means
 the historical unversioned SQLite schema. The baseline supports that schema,
 including databases lacking `attachments_json`, `is_private`, or `is_branch`.

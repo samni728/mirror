@@ -133,16 +133,19 @@ for (const failure of ["idle deadline", "heartbeat write"]) {
         body: JSON.stringify({ messages: [{ role: "user", content: "silent turn" }], metadata: { conversation_id: failure }, stream: true }),
       });
       reader = response.body.getReader();
-      await reader.read();
+      const decoder = new TextDecoder();
+      // The first transport read can contain both the opening frame and the
+      // terminal error. Preserve it; one read is not one SSE event.
+      let output = decoder.decode((await reader.read()).value, { stream: true });
       await entered.promise;
       failWrite = failure === "heartbeat write";
       t.mock.timers.tick(10000);
-      let output = "";
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
-        output += new TextDecoder().decode(chunk.value);
+        output += decoder.decode(chunk.value, { stream: true });
       }
+      output += decoder.decode();
       assert.match(output, failure === "idle deadline" ? /deadline_exceeded/ : /upstream_failure/);
       assert.doesNotMatch(output, /\[DONE\]|fixture write failure/);
       assert.equal(upstreamSignal.aborted, true);

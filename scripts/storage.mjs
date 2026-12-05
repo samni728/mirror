@@ -20,6 +20,16 @@ if (command === "backup" && argument) {
   try { if (db.prepare("PRAGMA integrity_check").get().integrity_check !== "ok") throw new Error("Backup integrity check failed"); db.prepare("SELECT count(*) FROM conversations").get(); } finally { db.close(); }
   mkdirSync(dir, {recursive:true, mode:0o700});
   copyFileSync(path.join(source,"mirror.db"), dbPath); chmodSync(dbPath,0o600);
+  // A snapshot can predate a send. Process recovery requires the current live receipt database.
+  const restored = new DatabaseSync(dbPath);
+  try {
+    if (restored.prepare("PRAGMA table_info(workbench_follow_receipts)").all().some(({ name }) => name === "dispatch_owner")) {
+      restored.exec(`
+        UPDATE workbench_follow_receipts SET dispatch_owner = NULL
+        WHERE state = 'entered' AND (dispatch_owner = 'released' OR dispatch_owner LIKE 'preflight:%')
+      `);
+    }
+  } finally { restored.close(); }
   if (existsSync(path.join(source,"master.key"))) { copyFileSync(path.join(source,"master.key"),path.join(dir,"master.key")); chmodSync(path.join(dir,"master.key"),0o600); }
   console.log("Restored. If the backup used MIRROR_STORE_KEY, supply the same key before startup.");
 } else if (command === "prune" && /^\d+$/.test(argument ?? "") && Number(argument) > 0 && ["--offline", "--dry-run"].includes(confirmation)) {

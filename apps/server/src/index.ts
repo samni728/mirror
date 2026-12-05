@@ -1,14 +1,25 @@
 import { registerInsightRoutes } from "./insights.js";
 import { registerDecoderChallengeRoutes } from "./decoder-challenges.js";
 import { registerConversionRoutes } from "./conversion-routes.js";
+import { registerWorkbenchRoutes } from "./workbench-routes.js";
+import { registerBoardGitHub } from "./project-board-github.js";
+import { registerBoardNexusEvidence } from "./project-board-nexus-evidence.js";
+import { nexusDeviceAccessPath, nexusEnrollmentCallbackPath, registerNexusEnrollmentCallback } from "./workbench-nexus-enrollment.js";
+import { registerWorkbenchDailyBrief } from "./workbench-daily-brief.js";
+import { registerLocalAgentProfileRoutes } from "./local-agent-profile.js";
+import { registerBoardFollowScheduler } from "./project-board-follow-scheduler.js";
+import { registerLiveNexusBoard, startNexusTaskSync } from "./workbench-nexus-task-sync.js";
+import { startNexusInventorySync } from "./workbench-nexus-inventory.js";
+import { followResumePath, loadWorkbenchFollowToken, registerWorkbenchFollowRoute, servePrivateWorkbenchFollow } from "./workbench-follow.js";
 import { uploadMimeType } from "./upload-mime.js";
 import { registerAssetContentRoute } from "./asset-content.js";
 import { apiError, recordFailure } from "./api-errors.js";
 import { formatStartupFailure } from "./preflight.js";
+import { createWebTotp, securityApi, securityPath, sendSecurityPage } from "./web-totp.js";
 import { syncConversationPage, hasRemoteHistory } from "./conversation-sync.js";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import Fastify, { type FastifyRequest } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
@@ -35,7 +46,7 @@ import {
   type NormalizedConversationEvent,
 } from "@mirror/protocol";
 import { getValidCredentials, verifyCandidateSessionToken } from "./auth.js";
-import { runChat, stopConversation } from "./chat-service.js";
+import { runChat, stopConversation, type RunChatOptions } from "./chat-service.js";
 import { registerOpenAiRoutes } from "./openai.js";
 import {
   injectionCss,
@@ -70,6 +81,7 @@ import {
   databaseHealthy,
   deleteConversation,
   getConversation,
+  getWorkbenchConversationProject,
   getConversationSyncCursor,
   getSession,
   importRemoteConversation,
@@ -92,6 +104,15 @@ function isPublicApiPath(url: string): boolean {
 }
 
 export async function buildApp() {
+const workbenchOnly = process.env.MIRROR_WORKBENCH_ONLY === "1";
+const browserAuth = createWebTotp();
+const followPortValue = workbenchOnly ? undefined : process.env.MIRROR_WORKBENCH_FOLLOW_PORT?.trim();
+const followPort = followPortValue ? Number(followPortValue) : undefined;
+if (followPortValue && (!/^\d+$/.test(followPortValue) || !Number.isInteger(followPort) || followPort! < 1024 || followPort! > 65535)) {
+  throw new Error("MIRROR_WORKBENCH_FOLLOW_PORT must be a TCP port between 1024 and 65535");
+}
+const followServiceToken = loadWorkbenchFollowToken(workbenchOnly || followPort !== undefined);
+if (followPort !== undefined && !followServiceToken) throw new Error("A private Follow port requires its dedicated service token file");
 const app = Fastify({
   trustProxy: process.env.MIRROR_TRUST_PROXY ? process.env.MIRROR_TRUST_PROXY.split(",").map(x => x.trim()).filter(Boolean) : false,
   logger: {
@@ -120,8 +141,8 @@ await app.register(cors, {
   delegator: async (req: FastifyRequest) => ({
     // API clients authenticate with explicit bearer keys, not ambient cookies.
     // Preflight has no key; the actual request is authenticated below.
-    origin: isAllowedRequestHost(req.headers.host) &&
-      (isPublicApiPath(req.url) || isAllowedOrigin(req.headers.origin, req.headers.host))
+    origin: req.url.split("?", 1)[0] !== followResumePath && isAllowedRequestHost(req.headers.host) &&
+      (isPublicApiPath(req.url) || isAllowedOrigin(req.headers.origin, req.headers.host) || browserAuth?.sameOrigin(req.headers.origin))
       ? (req.headers.origin || false) : false,
     credentials: false,
     methods: ["GET", "POST", "OPTIONS"],
@@ -142,13 +163,28 @@ const apiKeys = configuredApiKeys();
 const accountKey = () => getSession()?.accountId ?? "default";
 app.addHook("onRequest", async (req, reply) => {
   reply.header("x-request-id", req.id);
+  const requestPath = req.url.split("?", 1)[0]!;
   if (!isAllowedRequestHost(req.headers.host)) {
     return reply.code(421).send({ error: "Untrusted Host header" });
+  }
+  // The service credential is accepted only by this route's prehandler.
+  if (req.method === "POST" && req.url === followResumePath) return;
+  // The cross-origin NexusDock redirect authenticates with its one-time state
+  // and an unchanged Mirror session. Other browser routes still need a cookie.
+  if (req.method === "GET" && req.url.split("?", 1)[0] === nexusEnrollmentCallbackPath) return;
+  // This exact operator route checks the staged key and the enrollment origin.
+  if (["GET", "POST"].includes(req.method) && req.url === nexusDeviceAccessPath) return;
+  if (followServiceToken && tokenMatches(bearerToken(req.headers.authorization), [followServiceToken])) {
+    return reply.code(401).send({ error: { message: "Invalid Mirror API credential", type: "authentication_error" } });
   }
   // Image tags and new-tab downloads cannot attach a Mirror bearer header.
   // This exact read-only route validates its own sealed, file-scoped ticket.
   if (["GET", "HEAD"].includes(req.method) && req.url.split("?", 1)[0] === "/api/asset-content") return;
-  if (isPublicApiPath(req.url) && !isAllowedOrigin(req.headers.origin, req.headers.host)) {
+  const origin = req.headers.origin;
+  const conventionalOrigin = isAllowedOrigin(origin, req.headers.host);
+  const webOrigin = browserAuth?.sameOrigin(origin);
+  const hasApiKey = Boolean(browserAuth && tokenMatches(bearerToken(req.headers.authorization), configuredApiKeys()));
+  if (isPublicApiPath(req.url) && !conventionalOrigin && !webOrigin) {
     if (!tokenMatches(bearerToken(req.headers.authorization), configuredApiKeys())) {
       return reply.code(401).send({ error: {
         message: "Cross-origin API requests require a configured Mirror API key",
@@ -158,13 +194,29 @@ app.addHook("onRequest", async (req, reply) => {
     return;
   }
   const mutating = !["GET", "HEAD", "OPTIONS"].includes(req.method);
-  if (mutating && !isAllowedOrigin(req.headers.origin, req.headers.host)) {
+  const allowedOrigin = !origin || webOrigin || ((!browserAuth || hasApiKey) && conventionalOrigin);
+  if (mutating && !allowedOrigin) {
     return reply
       .code(403)
       .send({ error: "Cross-origin control request rejected" });
   }
-  if (req.headers.origin && !isAllowedOrigin(req.headers.origin, req.headers.host))
+  if (!allowedOrigin)
     return reply.code(403).send({error: "Origin rejected"});
+  if (browserAuth) {
+    const reading = req.method === "GET" || req.method === "HEAD";
+    if (reading && requestPath === "/api/health") return;
+    const isSecurity = (reading && requestPath === securityPath) ||
+      (req.method === "POST" && ["setup", "confirm", "login", "logout"].some((action) => requestPath === `${securityApi}/${action}`));
+    // Explicit server credentials only authorize their own API request.
+    if (!isSecurity && hasApiKey) return;
+    if (!browserAuth.trustedRequest(req)) return reply.code(403).send({ error: "Use the configured Mirror browser origin" });
+    if (isSecurity || browserAuth.authorized(req.headers.cookie)) return;
+    if (req.method === "GET" && req.headers.accept?.includes("text/html") && req.headers["sec-fetch-site"] !== "cross-site") {
+      const query = new URLSearchParams({ next: req.url });
+      return reply.header("Cache-Control", "no-store").redirect(`${securityPath}?${query}`, 303);
+    }
+    return reply.code(401).send({ error: { message: "Web sign-in required", type: "authentication_error" } });
+  }
   if (mayBootstrapBrowser(req.method, req.url, req.headers)) {
     req.log.info({ url: req.url }, "setting control cookie for bootstrap");
     reply.header("Set-Cookie", controlCookie());
@@ -175,6 +227,9 @@ app.addHook("onRequest", async (req, reply) => {
     return reply.code(401).send({ error: { message: "Open Mirror in your browser or supply a configured Mirror API key", type: "authentication_error" } });
   }
 });
+
+if (browserAuth) browserAuth.register(app);
+else app.get(securityPath, (_req, reply) => sendSecurityPage(reply, "off"));
 
 app.addHook("onSend", async (req, reply, payload) => {
   if (req.url.startsWith("/v1/") && reply.statusCode >= 400) {
@@ -227,13 +282,14 @@ app.post("/api/session", async (req) => {
   const client = new ChatGptBackendClient(candidate.credentials);
   const me = await client.fetchMe();
   assertSessionRevision(revision);
+  const workspaceOwner = workbenchOnly && !client.accountId ? client.authenticatedWorkspaceOwner : undefined;
   saveVerifiedSession(
     candidate.persistedSessionToken,
-    client.accountId ?? undefined,
+    workspaceOwner ?? client.accountId ?? undefined,
     candidate.credentials.deviceId,
     body.turnstileToken ?? candidate.turnstileToken,
   );
-  if (client.accountId) claimDefaultAccountData(client.accountId);
+  if (client.accountId && !workbenchOnly) claimDefaultAccountData(client.accountId);
   updateMintedToken(
     candidate.credentials.accessToken,
     candidate.expiresAt,
@@ -241,7 +297,7 @@ app.post("/api/session", async (req) => {
   );
   return {
     ok: true,
-    accountId: client.accountId,
+    accountId: workspaceOwner?.ownerId ?? client.accountId,
     email: typeof me.email === "string" ? me.email : null,
   };
 });
@@ -331,7 +387,8 @@ app.get("/api/conversations/:id", async (req, reply) => {
   let conversation = getConversation(id);
   if (conversation?.accountId !== accountKey())
     return reply.code(404).send({ error: "Conversation not found" });
-  if (conversation.conversationId && listMessages(id).length === 0) {
+  if (conversation.conversationId && listMessages(id).length === 0 &&
+    !getWorkbenchConversationProject(conversation.accountId, id)?.upstreamProjectId) {
     const client = new ChatGptBackendClient(await getValidCredentials());
     conversation = importRemoteConversation(
       id,
@@ -472,6 +529,10 @@ app.post("/api/chat", async (req, reply) => {
       .code(404)
       .send({ error: "One or more attachments do not belong to this account" });
   }
+  await streamChat(req, reply, body);
+});
+
+async function streamChat(req: FastifyRequest, reply: FastifyReply, options: RunChatOptions) {
   const controller = new AbortController();
   req.raw.once("aborted", () => controller.abort());
   reply.raw.once("close", () => {
@@ -490,7 +551,7 @@ app.post("/api/chat", async (req, reply) => {
 
   try {
     const turnstileToken =
-      body.turnstileToken ??
+      options.turnstileToken ??
       (typeof req.headers["openai-sentinel-turnstile-token"] === "string"
         ? req.headers["openai-sentinel-turnstile-token"]
         : undefined) ??
@@ -498,7 +559,7 @@ app.post("/api/chat", async (req, reply) => {
         ? req.headers["x-turnstile-token"]
         : undefined);
     const { conversation, result, storedAssistantMessageId } = await runChat({
-      ...body,
+      ...options,
       turnstileToken,
       signal: controller.signal,
       onDelta: (delta) => send("delta", { delta }),
@@ -526,8 +587,26 @@ app.post("/api/chat", async (req, reply) => {
   } finally {
     reply.raw.end();
   }
-});
+}
 
+const privateFollowIngress = followPort === undefined ? undefined : servePrivateWorkbenchFollow(app, followPort);
+const runFollow = registerWorkbenchFollowRoute(app, followServiceToken, privateFollowIngress);
+const { holdReason: boardScheduleHold, binding: boardFollowBinding, readFollowAttention } = registerBoardFollowScheduler(app, runFollow, accountKey);
+if (privateFollowIngress && boardFollowBinding) throw new Error("NexusDock Core Follow and Mirror's timer cannot both own continuation");
+registerWorkbenchRoutes(app, accountKey, streamChat, boardFollowBinding);
+registerBoardGitHub(app, accountKey);
+registerBoardNexusEvidence(app, accountKey, Boolean(privateFollowIngress));
+registerNexusEnrollmentCallback(app);
+registerWorkbenchDailyBrief(app, accountKey, readFollowAttention, Boolean(privateFollowIngress));
+registerLocalAgentProfileRoutes(app, accountKey);
+registerLiveNexusBoard(app, accountKey, boardScheduleHold, Boolean(privateFollowIngress));
+let stopNexusSync: (() => void) | undefined;
+let stopNexusInventory: (() => void) | undefined;
+app.addHook("onReady", async () => {
+  stopNexusSync = startNexusTaskSync(accountKey);
+  stopNexusInventory = startNexusInventorySync(accountKey);
+});
+app.addHook("onClose", async () => { stopNexusSync?.(); stopNexusInventory?.(); });
 await registerOpenAiRoutes(app);
 await registerAssetContentRoute(app);
 await registerInsightRoutes(app);
@@ -569,6 +648,9 @@ await app.register(fastifyStatic, {
   decorateReply: true,
 });
 app.get("/mirror/playground", (_req, reply) => reply.sendFile("index.html"));
+app.get("/mirror/workbench", (_req, reply) => reply.sendFile("index.html"));
+app.get("/mirror/project-board", (_req, reply) => reply.sendFile("index.html"));
+if (workbenchOnly) app.get("/", (_req, reply) => reply.redirect("/mirror/workbench"));
 app.get("/mirror/inject.css", (_req, reply) =>
   reply.type("text/css").send(injectionCss),
 );
@@ -578,9 +660,25 @@ app.get("/mirror/inject.js", (_req, reply) =>
 app.setNotFoundHandler(async (req, reply) => {
   // Every Mirror-owned /api route is registered above. Any remaining route may
   // belong to the official ChatGPT frontend and must be proxied upstream.
-  if (req.url.startsWith("/v1/"))
+  if (workbenchOnly || req.url.startsWith("/v1/") || req.url.split("?", 1)[0].startsWith("/api/workbench") ||
+      req.url.split("?", 1)[0].startsWith(securityApi))
     return reply.code(404).send({ error: "Not found" });
   return proxyChatGpt(req, reply);
+});
+
+// The native browser can also open realtime connections through an upgrade.
+app.server.on("upgrade", (req, socket, head) => {
+  if (workbenchOnly) {
+    socket.destroy();
+    return;
+  }
+  void proxyWebSocketUpgrade(req, socket, head, browserAuth ? (request) =>
+    tokenMatches(bearerToken(request.headers.authorization), configuredApiKeys()) ||
+      (browserAuth.sameOrigin(request.headers.origin) && new URL(browserAuth.origin).host === request.headers.host &&
+        browserAuth.authorized(request.headers.cookie)) : undefined).catch((error) => {
+    app.log.error({ err: error }, "mirror websocket proxy failed");
+    socket.destroy();
+  });
 });
 
 return app;
@@ -603,16 +701,6 @@ try {
   console.error(formatStartupFailure(error));
   process.exit(1);
 }
-// The frontend also opens a raw WebSocket (realtime notifications) straight
-// to the upstream host; Fastify itself has no built-in WebSocket support, so
-// this proxies the HTTP upgrade through by hand, the same way every other
-// request is proxied through proxyChatGpt().
-app.server.on("upgrade", (req, socket, head) => {
-  void proxyWebSocketUpgrade(req, socket, head).catch((error) => {
-    app.log.error({ err: error }, "mirror websocket proxy failed");
-    socket.destroy();
-  });
-});
 monitorRequiredEgress((error) => {
   app.log.error(
     { err: error },

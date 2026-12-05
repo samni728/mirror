@@ -1,6 +1,7 @@
 import { EARLY_PATCH } from "./browser-patch.js";
 export { injectionCss, injectionJs } from "./mirror-controls.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import type { SessionCredentials } from "@mirror/protocol";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
@@ -230,7 +231,8 @@ async function mirrorAuthSession(reply: FastifyReply): Promise<void> {
  * multi-workspace calls (conversations, models) don't silently fall back
  * to a default/limited view.
  */
-async function resolveAccountId(credentials: { accessToken: string; deviceId: string }): Promise<string | null> {
+async function resolveAccountId(credentials: SessionCredentials): Promise<string | null> {
+  if (credentials.workspaceId) return credentials.workspaceId;
   const session = getSession();
   if (session?.accountId) return session.accountId;
   try {
@@ -270,8 +272,10 @@ async function resolveAccountId(credentials: { accessToken: string; deviceId: st
  * proxies ordinary HTTP requests: same auth headers, same path+query,
  * bytes piped through unmodified in both directions.
  */
-export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
-  if (!authorizedLocalRequest(req.headers) || !isAllowedRequestHost(req.headers.host) || !isAllowedOrigin(req.headers.origin, req.headers.host)) {
+export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer,
+  authorized = (request: IncomingMessage) => authorizedLocalRequest(request.headers) &&
+    isAllowedOrigin(request.headers.origin, request.headers.host)): Promise<void> {
+  if (!authorized(req) || !isAllowedRequestHost(req.headers.host)) {
     socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     return;
   }
@@ -329,6 +333,7 @@ export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex
       pendingBytes = 0;
     });
     clientSocket.on("message", (data, isBinary) => {
+      if (!authorized(req)) { closeBoth(); return; }
       if (upstreamOpen) upstreamSocket.send(data, { binary: isBinary });
       else {
         const bytes = typeof data === "string" ? Buffer.byteLength(data) : data instanceof ArrayBuffer ? data.byteLength : Array.isArray(data) ? data.reduce((sum, part) => sum + part.byteLength, 0) : data.byteLength;
@@ -342,6 +347,7 @@ export async function proxyWebSocketUpgrade(req: IncomingMessage, socket: Duplex
       }
     });
     upstreamSocket.on("message", (data, isBinary) => {
+      if (!authorized(req)) { closeBoth(); return; }
       if (clientSocket.readyState === clientSocket.OPEN) clientSocket.send(data, { binary: isBinary });
     });
 

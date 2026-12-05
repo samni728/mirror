@@ -90,6 +90,35 @@ test("getValidCredentials returns an already-cached token with no network call",
   }
 });
 
+test("verified workspace credentials share the proof for one unchanged session and access token", async (t) => {
+  const owner = { ownerId: "user-workbench-owner", workspaceId: "07aff353-8025-4fa5-a1af-c02346b97931" };
+  const user = "user-workbench-login";
+  const encoded = (part) => Buffer.from(JSON.stringify(part)).toString("base64url");
+  const token = `${encoded({ alg: "RS256" })}.${encoded({
+    "https://api.openai.com/auth": {
+      chatgpt_user_id: user, chatgpt_account_user_id: owner.ownerId, chatgpt_account_id: owner.workspaceId,
+    },
+  })}.fixture`;
+  store.saveVerifiedSession("workspace-existing-session", owner, "workspace-device");
+  store.updateMintedToken(token, Date.now() + 3600_000, null);
+  let proofs = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(new URL(String(url)).pathname, "/backend-api/me");
+    proofs++;
+    return Response.json({ id: user });
+  });
+  const simultaneous = await Promise.all([auth.getValidCredentials(), auth.getValidCredentials()]);
+  assert.ok(simultaneous.every(({ workspaceId }) => workspaceId === owner.workspaceId));
+  assert.equal((await auth.getValidCredentials()).workspaceId, owner.workspaceId);
+  assert.equal(proofs, 1);
+
+  const other = { ...owner, workspaceId: "18e72799-d434-484f-9e34-b2b81069d7cb" };
+  store.saveVerifiedSession("workspace-new-session", other, "workspace-device");
+  store.updateMintedToken(token, Date.now() + 3600_000, null);
+  await assert.rejects(auth.getValidCredentials(), { statusCode: 409 });
+  assert.equal(proofs, 2);
+});
+
 test("getValidCredentials marks a rejected session token as a 401", async () => {
   const originalFetch = globalThis.fetch;
   try {

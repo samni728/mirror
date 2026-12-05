@@ -1,6 +1,7 @@
 import { decoderChallengeCss, decoderChallengeJs } from "./decoder-challenge-ui.js";
+import { nativeProjectBoardCss, nativeProjectBoardJs } from "./native-project-board-ui.js";
 
-export const injectionCss = decoderChallengeCss + `
+export const injectionCss = decoderChallengeCss + nativeProjectBoardCss + `
 #mirror-launcher{font:13px/1.4 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#ececec;width:100%;position:relative;z-index:2147483647;pointer-events:auto}
 #mirror-launcher *{box-sizing:border-box}
 #mirror-launcher button{font:inherit}
@@ -44,7 +45,7 @@ export const injectionCss = decoderChallengeCss + `
  * Also forces the sidebar open once per page load (leaving the user's
  * normal manual collapse/expand alone afterward).
  */
-export const injectionJs = decoderChallengeJs + `\n(()=>{
+export const injectionJs = decoderChallengeJs + nativeProjectBoardJs + `\n(()=>{
 var widgetRoot=null;
 function buildWidget(){
   var root=document.createElement('div');
@@ -52,7 +53,11 @@ function buildWidget(){
   root.innerHTML='<button type="button" class="mirror-row"><span class="mirror-dot"></span><span>Mirror controls</span></button>'
     +'<div class="mirror-panel"><strong>Mirror controls</strong><p>Connect with a sessionToken. <a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">Get it from ChatGPT</a>. The credential stays encrypted on this server and is never inserted into ChatGPT page scripts.</p><label>sessionToken</label><textarea autocomplete="off" spellcheck="false" placeholder="Paste sessionToken"></textarea><div class="mirror-actions"><button class="mirror-save">Save &amp; reload</button><a class="mirror-play" href="/mirror/playground" target="_blank" rel="noopener noreferrer">API tester</a><a class="mirror-docs" href="/mirror/api-docs" target="_blank" rel="noopener noreferrer">API docs</a></div><div class="mirror-status"></div><div class="mirror-egress">Egress: checking…</div></div>';
   var decoder=document.createElement('button');
-  decoder.type='button';decoder.className='mirror-docs';decoder.textContent='Decoder challenges';
+  var board=document.createElement('button');
+  board.type='button';board.className='mirror-board mirror-docs';board.textContent='Project board';
+  board.onclick=function(){root.querySelector('.mirror-panel').classList.remove('open');window.dispatchEvent(new Event('mirror:show-project-board'));};
+  root.querySelector('.mirror-actions').appendChild(board);
+  decoder.type='button';decoder.className='mirror-docs mirror-decoder-control';decoder.textContent='Decoder challenges';
   decoder.onclick=function(){root.querySelector('.mirror-panel').classList.remove('open');window.dispatchEvent(new Event('mirror:decoder-open'));};
   root.querySelector('.mirror-actions').appendChild(decoder);
   var locale=document.createElement('select');
@@ -73,6 +78,7 @@ function applyLanguage(root){
   root.dataset.lang=lang;
   var zh=lang==='zh',title=zh?'Mirror 控制台':'Mirror controls';
   root.querySelector('.mirror-row span:last-child').textContent=title;
+  root.querySelector('.mirror-board').textContent=zh?'项目总览':'Project board';
   root.querySelector('.mirror-panel strong').textContent=title;
   root.querySelector('.mirror-panel p').innerHTML=zh
     ?'使用 Session Token 连接。<a class="mirror-session-link" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">查看 ChatGPT 会话页面</a>。凭据仅在服务器上加密保存。'
@@ -82,7 +88,7 @@ function applyLanguage(root){
   root.querySelector('.mirror-save').textContent=zh?'保存并重新加载':'Save & reload';
   root.querySelector('.mirror-play').textContent=zh?'API 测试':'API tester';
   root.querySelector('.mirror-docs').textContent=zh?'API 文档':'API docs';
-  root.querySelector('.mirror-actions button.mirror-docs').textContent=zh?'解码挑战':'Decoder challenges';
+  root.querySelector('.mirror-decoder-control').textContent=zh?'解码挑战':'Decoder challenges';
 }
 function getWidget(){if(!widgetRoot)widgetRoot=buildWidget();return widgetRoot;}
 function positionPanel(row,panel){

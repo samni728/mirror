@@ -29,7 +29,7 @@ import {
   firstHistoryDifference,
 } from "./conversation-context.js";
 import { getValidCredentials } from "./auth.js";
-import { runChat } from "./chat-service.js";
+import { assertConversationNotSynchronizing, runChat, withConversationLock } from "./chat-service.js";
 import { validateToolDefinitions, toolBridgePrompt, parseToolBridgeAnswer } from "./tool-bridge.js";
 import {
   updateMessage,
@@ -332,34 +332,6 @@ export function sse(reply: FastifyReply, data: unknown, now: number = Date.now()
   raw.write(
     `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`,
   );
-}
-
-/**
- * Serializes overlapping /v1/chat/completions calls that target the same
- * explicit metadata.conversation_id - a double-click, a retry fired before
- * the first request's response landed, an eager client, etc - so a second
- * concurrent call waits for the first to finish instead of racing it. Left
- * unserialized, both calls independently read the same "current head" and
- * each branch off it, sending two sibling messages under the same parent to
- * the real upstream conversation at once: this is what produces "two
- * assistant replies in a row with no user message in between" and a GPT
- * noticing a partial/garbled follow-up.
- */
-const conversationLocks = new Map<string, Promise<unknown>>();
-function withConversationLock<T>(
-  key: string | null,
-  fn: () => Promise<T>,
-): Promise<T> {
-  if (!key) return fn();
-  const prior = conversationLocks.get(key) ?? Promise.resolve();
-  const queued = prior.catch(() => undefined);
-  const settled = queued.then(fn);
-  const tracked = settled.catch(() => undefined);
-  conversationLocks.set(key, tracked);
-  tracked.finally(() => {
-    if (conversationLocks.get(key) === tracked) conversationLocks.delete(key);
-  });
-  return settled;
 }
 
 /**
@@ -751,6 +723,7 @@ export async function registerOpenAiRoutes(
         }
 
         const activeConversation = explicitConversation ?? inferredConversation;
+        if (activeConversation) assertConversationNotSynchronizing(activeConversation.id);
 
         // An explicit conversation_id whose resent prior transcript no
         // longer matches what we have on record means the caller edited an
